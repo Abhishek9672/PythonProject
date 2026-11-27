@@ -2,11 +2,13 @@
 + React/TypeScript/Vite + Docker/systemd architecture."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import shutil
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -15,16 +17,27 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+_HAS_MODERN_STACK = all(
+    importlib.util.find_spec(mod) is not None
+    for mod in ("fastapi", "pydantic", "apscheduler", "duckdb", "pyarrow", "httpx")
+)
+
 import nifty50_bot as _b_mod  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
-from niftybot.api_server import FRONTEND_DIST_DIR, create_app  # noqa: E402
-from niftybot.lakehouse import ParquetLakehouse  # noqa: E402
-from niftybot.scheduler import TradingScheduler  # noqa: E402
-from niftybot.worker_service import verify_live_worker_authorization  # noqa: E402
 
 b: Any = _b_mod
 
+if _HAS_MODERN_STACK:
+    from fastapi.testclient import TestClient
+    from niftybot.api_server import FRONTEND_DIST_DIR, create_app
+    from niftybot.lakehouse import ParquetLakehouse
+    from niftybot.scheduler import TradingScheduler
+    from niftybot.worker_service import (
+        check_worker_heartbeat_health,
+        verify_live_worker_authorization,
+    )
 
+
+@unittest.skipUnless(_HAS_MODERN_STACK, "FastAPI/DuckDB/APScheduler optional stack not installed")
 class TestModernStackUpgrade(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
@@ -220,6 +233,15 @@ class TestModernStackUpgrade(unittest.TestCase):
             env={"NIFTYBOT_LIVE_CONFIRM": "YES", "ANGEL_STATIC_IP": "203.0.113.10"},
             public_ip_fn=lambda: "203.0.113.10",
         )
+
+        # Worker Docker healthcheck verifies bot_heartbeat.json age during market hours
+        hb_file = self.tmp / "hb.json"
+        open_ep = datetime(2026, 11, 26, 11, 0, 0, tzinfo=b.IST).timestamp()
+        self.assertFalse(check_worker_heartbeat_health(hb_file, now_ts=open_ep)[0])
+        hb_file.write_text(json.dumps({"pid": 1234, "status": "running", "ts": open_ep - 20.0}))
+        self.assertTrue(check_worker_heartbeat_health(hb_file, now_ts=open_ep)[0])
+        hb_file.write_text(json.dumps({"pid": 1234, "status": "running", "ts": open_ep - 250.0}))
+        self.assertFalse(check_worker_heartbeat_health(hb_file, now_ts=open_ep)[0])
 
 
 if __name__ == "__main__":

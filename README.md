@@ -3,12 +3,13 @@
 Paper trading with ₹1,00,000 by default. Live trading uses Angel One. Not investment advice.
 
 
-## Start everything with one command
+## Start & stop everything with one command (macOS / Laptop)
 
 ```bash
-python nifty50_bot.py dashboard
+./bot start   # starts FastAPI + 4-Workspace React UI + 1m Scalper + DuckDB + Paper Bot (opens http://127.0.0.1:8050)
+./bot stop    # gracefully drains in-flight steps (up to 30s) and stops everything
 ```
-(or just `python nifty50_bot.py`). This opens `http://127.0.0.1:8050` and runs, in one local process:
+(Or run in the foreground with `python nifty50_bot.py dashboard` / `python nifty50_bot.py`.) This opens `http://127.0.0.1:8050` and runs:
 - the **paper trading bot** (if the 9:05 AM auto-start already runs it, the dashboard attaches to and displays that instance instead of starting a duplicate),
 - the **1-minute institutional scalper (`s1-v3`)**: 68 causal microstructure & session-regime features, multi-target Ridge regression with monotone PAVA tail calibration, purged & embargoed walk-forward validation, Deflated Sharpe / PBO / block-bootstrap bias audit, 7-gate live execution protection, realistic bid/ask + gamma/theta + time-of-day slippage + partial/reject fill simulation, and 2-step confirmed manual paper orders,
 - the **5-minute intraday & 30-minute option advisor** (`NOW / NEXT / 30 MIN` probability cones, 8-factor checklist, HOLD/EXIT tracker), **overnight gap & carry** view, **candlestick patterns & support/resistance levels**, **global cross-asset matrix**, and **unified 6-hour financial wire**,
@@ -86,12 +87,14 @@ The first start after updating moves old files from the project folder into `dat
 
 ## Setup
 ```bash
-pip install -r requirements.txt
+pip install -e .                             # installs all dependencies from pyproject.toml (or: uv pip install -e ".[dev]")
+npm --prefix frontend install && npm --prefix frontend run build
 python nifty50_bot.py selfcheck              # pre-market checks
 python nifty50_bot.py backtest --period 3y   # how the stock rules did historically
 python nifty50_bot.py scan                   # today's score, safety checklist, signals
-bash install_autostart_mac.sh                # run automatically every trading day
+./bot start                                  # launch local laptop terminal & paper bot
 ```
+> **Deployment note (Mac vs Linux VPS)**: On a macOS laptop, always use `./bot start` / `./bot stop` (do **not** use Docker Desktop on macOS, because bind-mounted folders on macOS Docker Desktop do not propagate POSIX `flock` and SQLite WAL locks reliably across containers). Use `docker-compose.yml` or `deploy/systemd/niftybot-api.service` + `niftybot-worker.timer` only on a **Linux VPS**.
 
 ## Commands
 | Command | What it does |

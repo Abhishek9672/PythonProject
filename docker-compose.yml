@@ -1,3 +1,7 @@
+# LINUX VPS DEPLOYMENT ONLY:
+# Do NOT run multi-container bind-mounts on macOS Docker Desktop (POSIX flock and SQLite WAL
+# shared-memory locks are not reliable across macOS VM bind mounts). On a Mac laptop, use `./bot start`.
+
 services:
   niftybot-api:
     build: .
@@ -29,3 +33,9 @@ services:
       - path: .env
         required: false
     restart: on-failure:3
+    healthcheck:
+      test: ["CMD", "python", "-m", "niftybot.worker_service", "--healthcheck"]
+      interval: 20s
+      timeout: 5s
+      start_period: 60s
+      retries: 3

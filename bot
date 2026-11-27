@@ -89,9 +89,18 @@ case "$CMD" in
       exit 0
     fi
 
-    if [[ ! -f "$ROOT_DIR/frontend/dist/index.html" ]] && command -v npm >/dev/null 2>&1; then
-      echo "Building 4-workspace React UI once..."
-      npm --prefix "$ROOT_DIR/frontend" run build
+    DIST_INDEX="$ROOT_DIR/frontend/dist/index.html"
+    if command -v npm >/dev/null 2>&1; then
+      NEEDS_BUILD=0
+      if [[ ! -f "$DIST_INDEX" ]]; then
+        NEEDS_BUILD=1
+      elif [[ -n "$(find "$ROOT_DIR/frontend/src" "$ROOT_DIR/frontend/index.html" "$ROOT_DIR/frontend/package.json" "$ROOT_DIR/frontend/vite.config.ts" -newer "$DIST_INDEX" 2>/dev/null)" ]]; then
+        NEEDS_BUILD=1
+      fi
+      if [[ "$NEEDS_BUILD" -eq 1 ]]; then
+        echo "Building 4-workspace React UI..."
+        npm --prefix "$ROOT_DIR/frontend" run build
+      fi
     fi
 
     nohup "$PY" -m niftybot.api_server --host 127.0.0.1 --port "$PORT" --no-browser >"$LOG_FILE" 2>&1 &

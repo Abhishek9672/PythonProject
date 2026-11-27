@@ -7,12 +7,18 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import json
 import logging
 import os
 import signal
+import sys
+import time
 import urllib.request
+from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
+from . import config as _cfg
 from .lakehouse import LAKEHOUSE
 from .scheduler import TradingScheduler
 
@@ -110,16 +116,50 @@ def run_worker_service(
         sched.shutdown()
 
 
+def check_worker_heartbeat_health(
+    hb_path: Optional[Path] = None,
+    max_age_s: float = 180.0,
+    now_ts: Optional[float] = None,
+) -> tuple[bool, str]:
+    """Verify `bot_heartbeat.json` freshness for container/service HEALTHCHECK probes."""
+    nb = _nb()
+    target = hb_path if hb_path is not None else Path(nb.BOT_HEARTBEAT_FILE)
+    if not target.exists():
+        return False, f"heartbeat file missing: {target}"
+    try:
+        raw = json.loads(target.read_text())
+    except Exception as exc:
+        return False, f"heartbeat unreadable: {exc}"
+    ts_val = float(raw.get("ts") or 0.0)
+    if ts_val <= 0:
+        return False, "heartbeat missing timestamp"
+    cur_t = float(now_ts if now_ts is not None else time.time())
+    age = max(0.0, cur_t - ts_val)
+    now_ist = datetime.fromtimestamp(cur_t, _cfg.IST)
+    in_session = bool(nb.is_nse_trading_session(now_ist, nb.CFG.market_open, nb.CFG.market_close))
+    if in_session and age > max_age_s:
+        return False, f"worker heartbeat stale ({age:.0f}s > {max_age_s:.0f}s)"
+    return True, f"ok (status={raw.get('status', 'unknown')}, age={age:.1f}s)"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="NIFTY 50 Standalone Trading Worker Service")
     ap.add_argument("--live", action="store_true", help="Place REAL broker orders (requires NIFTYBOT_LIVE_CONFIRM=YES + ANGEL_STATIC_IP)")
     ap.add_argument("--broker", choices=["angel", "zerodha"], default="angel")
     ap.add_argument("--auto", action="store_true", help="Exit cleanly on holidays and after market close (paper only)")
+    ap.add_argument("--healthcheck", action="store_true", help="Verify bot_heartbeat.json health and exit 0/1")
     args = ap.parse_args()
+    if args.healthcheck:
+        ok, msg = check_worker_heartbeat_health()
+        if not ok:
+            print(f"UNHEALTHY: {msg}", file=sys.stderr)
+            sys.exit(1)
+        print(msg)
+        return
     run_worker_service(live=args.live, broker=args.broker, auto=args.auto)
 
 
-__all__ = ["main", "run_worker_service", "verify_live_worker_authorization"]
+__all__ = ["check_worker_heartbeat_health", "main", "run_worker_service", "verify_live_worker_authorization"]
 
 if __name__ == "__main__":
     main()
