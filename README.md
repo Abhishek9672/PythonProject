@@ -19,7 +19,7 @@ python nifty50_bot.py dashboard
 
 <!-- AUTO-DOC:START -->
 ### Live Code & Validation Snapshot (Auto-Synced by `python nifty50_bot.py docs`)
-- **Scalper Version & Config Fingerprint**: `s1-v3` (`s1-v3:production:fac6568:e962173688`) · Mode: `PAPER SIMULATION`
+- **Scalper Version & Config Fingerprint**: `s1-v3` (`s1-v3:production:c08ce20:ad91901c9f`) · Mode: `PAPER SIMULATION`
 - **Causal 1m Inputs & Automated Tests**: `68` features · `257` unit & integration tests
 - **Purged Walk-Forward (`1208`d, Purge `30` bars, Embargo `1`d)**: Selection `321` tr (`+2.47p`, PF `1.2`) · Untouched Holdout `14` tr (`64.3%` win, **`+7.58p`**, **PF `3.24`**)
 - **Selection-Bias Audit (`48` trials)**: Deflated Sharpe `DSR = 0.348` · `PBO = 27.3%` · Holdout 95% Block-Bootstrap CI `[-6.6, 18.3]p` (`P(>0) = 0.852`)

@@ -2,6 +2,7 @@
 data/
 backups/
 backups_live/
+*.log
 
 # Virtual environments & Python bytecode
 .venv/

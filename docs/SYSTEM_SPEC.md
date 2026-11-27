@@ -7,9 +7,9 @@
 | Parameter | Live Code Value |
 | :--- | :--- |
 | **Execution Mode** | `PAPER SIMULATION` (`IS_LIVE = False`) |
-| **Git Commit SHA** | `fac65685ed` |
+| **Git Commit SHA** | `c08ce209f6` |
 | **Scalper Model Version** | `s1-v3` |
-| **Production Config Fingerprint** | `s1-v3:production:fac6568:e962173688` |
+| **Production Config Fingerprint** | `s1-v3:production:c08ce20:ad91901c9f` |
 | **1-Minute Feature Count** | `68` strictly causal features |
 | **Discovered Automated Tests** | `257` unit & integration tests |
 | **Paper Capital & Lot Size** | `₹100,000` · Lot `65` |
