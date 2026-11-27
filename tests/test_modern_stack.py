@@ -115,7 +115,11 @@ class TestModernStackUpgrade(unittest.TestCase):
     def test_fastapi_pydantic_endpoints_csrf_and_spa_serving(self) -> None:
         app = create_app(start_workers=False)
         tok = b._DASH["token"]
-        with TestClient(app) as client:
+        with TestClient(app, base_url="http://127.0.0.1:8050") as client:
+            # DNS rebinding protection: untrusted Host header is rejected with HTTP 400
+            rebind_res = client.get("/api/state", headers={"Host": "evil.attacker-rebind.com"})
+            self.assertEqual(rebind_res.status_code, 400)
+
             h = client.get("/health")
             self.assertIn(h.status_code, (200, 503))
             hj = h.json()
@@ -164,6 +168,7 @@ class TestModernStackUpgrade(unittest.TestCase):
             "docker-compose.yml",
             "deploy/systemd/niftybot-api.service",
             "deploy/systemd/niftybot-worker.service",
+            "deploy/systemd/niftybot-worker.timer",
             "frontend/package.json",
             "frontend/src/App.tsx",
             "frontend/src/components/PriceChart.tsx",

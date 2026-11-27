@@ -16,10 +16,11 @@ import webbrowser
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional, Sequence
 
 import uvicorn
 from fastapi import FastAPI, Header, Query, Request, Response
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -39,6 +40,8 @@ from .schemas import (
 log = logging.getLogger("niftybot.api_server")
 
 FRONTEND_DIST_DIR = Path(_cfg.ROOT_DIR) / "frontend" / "dist"
+BOT_STOP_TIMEOUT_S = 30.0
+DEFAULT_ALLOWED_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
 
 
 def _nb() -> Any:
@@ -146,17 +149,23 @@ def _start_live_runtime(spawn_worker: bool = True) -> TradingScheduler:
         nb._BOT_PROC = res["proc"]
 
     sched = TradingScheduler()
+    # When spawn_worker=False (external worker service running), let the worker own periodic Parquet sync
     sched.configure_dashboard_jobs(
         step_fn=_step_job,
         watchdog_fn=_watchdog_job,
         save_fn=nb.dash_save_last,
+        enable_parquet_sync=spawn_worker,
     )
     sched.start()
     return sched
 
 
-def create_app(start_workers: bool = False, spawn_worker: bool = True) -> FastAPI:
-    """Create the FastAPI ASGI application."""
+def create_app(
+    start_workers: bool = False,
+    spawn_worker: bool = True,
+    allowed_hosts: Optional[Sequence[str]] = None,
+) -> FastAPI:
+    """Create the FastAPI ASGI application with TrustedHost DNS-rebinding protection."""
     sched_holder: Dict[str, Optional[TradingScheduler]] = {"sched": None}
 
     @asynccontextmanager
@@ -175,7 +184,7 @@ def create_app(start_workers: bool = False, spawn_worker: bool = True) -> FastAP
                 if proc is not None and proc.poll() is None:
                     try:
                         proc.terminate()
-                        proc.wait(timeout=4)
+                        proc.wait(timeout=BOT_STOP_TIMEOUT_S)
                     except Exception:
                         proc.kill()
 
@@ -184,6 +193,8 @@ def create_app(start_workers: bool = False, spawn_worker: bool = True) -> FastAP
         version="3.1.0",
         lifespan=lifespan,
     )
+    hosts = list(allowed_hosts) if allowed_hosts is not None else list(DEFAULT_ALLOWED_HOSTS)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
 
     assets_dir = FRONTEND_DIST_DIR / "assets"
     if assets_dir.exists():

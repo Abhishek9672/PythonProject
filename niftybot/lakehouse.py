@@ -8,6 +8,7 @@ import logging
 import os
 import threading
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -33,10 +34,16 @@ def parquet_dir() -> Path:
 
 
 def _atomic_write_parquet(df: pd.DataFrame, target: Path) -> None:
+    """Write Parquet to a unique per-process/per-call temp path before atomic rename so concurrent
+    API and worker processes can never clobber the same `.tmp` file."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(".parquet.tmp")
-    df.to_parquet(tmp, index=False, compression="zstd")
-    os.replace(tmp, target)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        df.to_parquet(tmp, index=False, compression="zstd")
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _needs_sync(src: Path, dst: Path) -> bool:

@@ -31,6 +31,7 @@ class TradingScheduler:
         step_fn: Callable[[], None],
         watchdog_fn: Callable[[], None],
         save_fn: Callable[[], None],
+        enable_parquet_sync: bool = True,
     ) -> None:
         self.scheduler.add_job(
             step_fn,
@@ -44,22 +45,23 @@ class TradingScheduler:
             id="bot_supervisor_watchdog",
             replace_existing=True,
         )
-        self.scheduler.add_job(
-            lambda: LAKEHOUSE.sync_all(force=False),
-            trigger=IntervalTrigger(seconds=30.0, timezone=_cfg.IST),
-            id="parquet_lakehouse_sync",
-            replace_existing=True,
-        )
+        if enable_parquet_sync:
+            self.scheduler.add_job(
+                lambda: LAKEHOUSE.sync_all(force=False),
+                trigger=IntervalTrigger(seconds=30.0, timezone=_cfg.IST),
+                id="parquet_lakehouse_sync",
+                replace_existing=True,
+            )
+            self.scheduler.add_job(
+                lambda: LAKEHOUSE.sync_all(force=True),
+                trigger=CronTrigger(day_of_week="mon-fri", hour=15, minute=32, timezone=_cfg.IST),
+                id="eod_parquet_compaction",
+                replace_existing=True,
+            )
         self.scheduler.add_job(
             save_fn,
             trigger=IntervalTrigger(seconds=60.0, timezone=_cfg.IST),
             id="state_snapshot_persist",
-            replace_existing=True,
-        )
-        self.scheduler.add_job(
-             lambda: LAKEHOUSE.sync_all(force=True),
-            trigger=CronTrigger(day_of_week="mon-fri", hour=15, minute=32, timezone=_cfg.IST),
-            id="eod_parquet_compaction",
             replace_existing=True,
         )
 

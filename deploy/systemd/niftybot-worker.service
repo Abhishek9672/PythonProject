@@ -1,5 +1,5 @@
 [Unit]
-Description=NIFTY 50 Order Execution & Risk Engine Worker
+Description=NIFTY 50 Order Execution & Risk Engine Worker (started daily by niftybot-worker.timer)
 After=network-online.target
 Wants=network-online.target
 
