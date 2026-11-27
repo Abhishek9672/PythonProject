@@ -1,0 +1,12 @@
+pandas>=2.0
+numpy>=1.24
+yfinance>=0.2.40
+requests>=2.31
+# Angel One SmartAPI (live trading):
+smartapi-python>=1.4
+pyotp>=2.9
+logzero
+websocket-client
+pycryptodome
+# only if you use --broker zerodha:
+# kiteconnect>=5.0

@@ -1,0 +1,100 @@
+"""Position sizing and Angel One instrument list.
+
+Part of the niftybot package - every module sees every name, exactly as when this
+was one file (see niftybot/__init__.py)."""
+from __future__ import annotations
+
+from .config import *  # noqa: F401,F403
+from .logs import *  # noqa: F401,F403
+from .indicators import *  # noqa: F401,F403
+from .data import *  # noqa: F401,F403
+from .signals import *  # noqa: F401,F403
+from .options import *  # noqa: F401,F403
+
+
+# ---------------------------------------------------------------------------
+# POSITION SIZING
+# ---------------------------------------------------------------------------
+
+
+def vix_multiplier(vix: float | None, rc: RiskConfig = CFG.risk) -> float:
+    if vix is None:
+        return 1.0
+    for upto, mult in rc.vix_size_steps:
+        if vix <= upto:
+            return mult
+    return rc.vix_size_steps[-1][1]
+
+
+def position_size(price: float, capital: float, rc: RiskConfig = CFG.risk,
+                  vix: float | None = None, atr_pct: float | None = None) -> int:
+    atr_mult = 1.0 if not atr_pct else max(0.4, min(1.0, rc.atr_ref_pct / atr_pct))
+    risk_amt = capital * rc.risk_per_trade_pct / 100 * vix_multiplier(vix, rc) * atr_mult
+    per_share_risk = price * rc.stop_loss_pct / 100
+    qty_risk = math.floor(risk_amt / per_share_risk)
+    qty_cap = math.floor(capital * rc.max_position_pct / 100 / price)
+    return max(0, min(qty_risk, qty_cap))
+
+
+# ---------------------------------------------------------------------------
+# INSTRUMENTS (Angel One public scrip master - no login needed)
+# ---------------------------------------------------------------------------
+
+SCRIP_MASTER_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
+
+
+_INST_CACHE: dict = {"path": None, "day": None, "data": None}
+
+
+def load_instruments(force: bool = False) -> dict:
+    """
+    NSE equity tokens + tick sizes and the current NIFTY option lot size,
+    cached once per day in memory and on disk. Returns {} if it cannot be downloaded.
+    """
+    today_s = today_ist().isoformat()
+    if (not force and _INST_CACHE["data"] is not None
+            and _INST_CACHE["day"] == today_s and _INST_CACHE["path"] == str(INSTRUMENTS_FILE)):
+        return _INST_CACHE["data"]
+    if INSTRUMENTS_FILE.exists() and not force:
+        try:
+            d = json.loads(INSTRUMENTS_FILE.read_text())
+            if d.get("day") == today_s:
+                _INST_CACHE.update(path=str(INSTRUMENTS_FILE), day=today_s, data=d)
+                return d
+        except Exception as e:
+            log.warning("Instrument master cache unreadable (%s) - re-downloading", e)
+    try:
+        import requests
+        log.info("Downloading instrument master (once per day)...")
+        rows = requests.get(SCRIP_MASTER_URL, timeout=90).json()
+    except Exception as e:
+        log.warning("Instrument master unavailable (%s) - using config lot/tick sizes", e)
+        fallback = json.loads(INSTRUMENTS_FILE.read_text()) if INSTRUMENTS_FILE.exists() else {}
+        _INST_CACHE.update(path=str(INSTRUMENTS_FILE), day=today_s, data=fallback)
+        return fallback
+    eq, lots = {}, []
+    for r in rows:
+        seg, sym = r.get("exch_seg"), str(r.get("symbol", ""))
+        if seg == "NSE" and sym.endswith("-EQ"):
+            eq[sym[:-3]] = {"token": r["token"], "tick": float(r.get("tick_size") or 5) / 100}
+        elif seg == "NFO" and r.get("name") == "NIFTY" and r.get("instrumenttype") == "OPTIDX":
+            try:
+                lots.append(int(float(r["lotsize"])))
+            except Exception as e:
+                log.debug("Invalid NIFTY lotsize entry in scrip master (%s): %s", r.get("lotsize"), e)
+    d = {"day": today_s, "eq": eq,
+         "nifty_option_lot": max(set(lots), key=lots.count) if lots else None}
+    INSTRUMENTS_FILE.write_text(json.dumps(d))
+    _INST_CACHE.update(path=str(INSTRUMENTS_FILE), day=today_s, data=d)
+    return d
+
+
+def nifty_lot_size() -> int:
+    lot = (load_instruments() or {}).get("nifty_option_lot")
+    if lot and lot != CFG.options.lot_size:
+        log.warning("NIFTY lot size is %d per exchange data (config says %d) - using %d",
+                    lot, CFG.options.lot_size, lot)
+    return int(lot or CFG.options.lot_size)
+
+
+__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

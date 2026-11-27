@@ -1,0 +1,21 @@
+date,time,event,block_before_min,block_after_min
+# No new trades from (time - before) to (time + after), IST.
+# time = after_close: the event happens after Indian market hours (US data, Fed); the block
+#        applies to the NEXT trading session, from 09:15 for block_after_min minutes.
+# Lines starting with # are ignored. Sources: rbi.org.in, federalreserve.gov, bls.gov.
+2026-12-04,10:00,RBI MPC policy decision,60,120
+2026-12-04,after_close,US jobs report (Employment Situation),0,45
+2026-12-09,after_close,US Fed (FOMC) decision,0,45
+2026-12-10,after_close,US CPI inflation,0,45
+2027-01-08,after_close,US jobs report (Employment Situation),0,45
+2027-01-13,after_close,US CPI inflation,0,45
+2027-01-27,after_close,US Fed (FOMC) decision,0,45
+2027-02-05,10:00,RBI MPC policy decision,60,120
+2027-02-05,after_close,US jobs report (Employment Situation),0,45
+2027-02-11,after_close,US CPI inflation,0,45
+2027-03-05,after_close,US jobs report (Employment Situation),0,45
+2027-03-10,after_close,US CPI inflation,0,45
+2027-03-17,after_close,US Fed (FOMC) decision,0,45
+# Union Budget 2027-28 is expected on 2027-02-01 (convention since 2017) but NOT yet confirmed.
+# Uncomment once announced:
+# 2027-02-01,11:00,Union Budget,120,300

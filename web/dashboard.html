@@ -1,0 +1,2627 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>NIFTY 50 · Pro Scalping Terminal</title>
+<style>
+  :root, [data-theme="dark"] {
+    --bg-0: #060911;
+    --bg-1: #0b101d;
+    --bg-2: #11192c;
+    --bg-3: #18233d;
+    --ink: #f1f5f9;
+    --ink-2: #cbd5e1;
+    --muted: #7689a8;
+    --border: #1b2742;
+    --border-hi: #2b3e66;
+    --up: #00d48a;
+    --up-txt: #2df0a8;
+    --up-dim: rgba(0, 212, 138, 0.13);
+    --up-line: rgba(0, 212, 138, 0.36);
+    --down: #ff3b69;
+    --down-txt: #ff6e90;
+    --down-dim: rgba(255, 59, 105, 0.13);
+    --down-line: rgba(255, 59, 105, 0.36);
+    --warn: #f5a623;
+    --warn-dim: rgba(245, 166, 35, 0.14);
+    --accent: #38bdf8;
+    --accent-dim: rgba(56, 189, 248, 0.14);
+    --gold: #fbbf24;
+    --violet: #a78bfa;
+    --grid-stroke: rgba(148, 163, 184, 0.09);
+    --shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  }
+  [data-theme="light"] {
+    --bg-0: #f1f5f9;
+    --bg-1: #ffffff;
+    --bg-2: #f8fafc;
+    --bg-3: #e8eef6;
+    --ink: #0f172a;
+    --ink-2: #334155;
+    --muted: #64748b;
+    --border: #e2e8f0;
+    --border-hi: #cbd5e1;
+    --up: #059669;
+    --up-txt: #047857;
+    --up-dim: rgba(5, 150, 105, 0.11);
+    --up-line: rgba(5, 150, 105, 0.34);
+    --down: #e11d48;
+    --down-txt: #be123c;
+    --down-dim: rgba(225, 29, 72, 0.10);
+    --down-line: rgba(225, 29, 72, 0.34);
+    --warn: #d97706;
+    --warn-dim: rgba(217, 119, 6, 0.11);
+    --accent: #0284c7;
+    --accent-dim: rgba(2, 132, 199, 0.11);
+    --gold: #d97706;
+    --violet: #7c3aed;
+    --grid-stroke: rgba(15, 23, 42, 0.07);
+    --shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; min-height: 100%; background: var(--bg-0); color: var(--ink); }
+  body {
+    font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+  button { font-family: inherit; touch-action: manipulation; user-select: none; }
+  .mono { font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  .num { font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1; }
+  .up { color: var(--up-txt); }
+  .down { color: var(--down-txt); }
+  .mut { color: var(--muted); }
+  .warn-txt { color: var(--warn); }
+
+  /* ================= TOP HEADER + FLUID NAVIGATION ================= */
+  .app-header {
+    position: sticky;
+    top: 0;
+    z-index: 50;
+    background: var(--bg-1);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 0 14px;
+    min-height: 52px;
+    flex-wrap: wrap;
+  }
+  .brand-ticker {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+  .brand-mark {
+    width: 32px;
+    height: 32px;
+    border-radius: 7px;
+    background: var(--accent-dim);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    color: var(--accent);
+    font-weight: 900;
+    font-size: 12.5px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    letter-spacing: -0.03em;
+  }
+  .spot-group {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .sym-title { font-weight: 800; font-size: 13px; letter-spacing: 0.03em; }
+  .spot-px {
+    font-size: 20px;
+    font-weight: 850;
+    letter-spacing: -0.03em;
+    padding: 1px 6px;
+    border-radius: 5px;
+    transition: background-color 0.16s ease;
+  }
+  .spot-chg { font-size: 12.5px; font-weight: 750; }
+  .tick-pill {
+    font-size: 11px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--bg-2);
+    border: 1px solid var(--border);
+  }
+  .hdr-metrics {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding-left: 12px;
+    border-left: 1px solid var(--border);
+  }
+  .hm-item { display: flex; flex-direction: column; line-height: 1.15; }
+  .hm-k { font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 700; }
+  .hm-v { font-size: 12px; font-weight: 750; margin-top: 2px; white-space: nowrap; }
+
+  /* Center Page Switcher */
+  .page-nav {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    background: var(--bg-0);
+    padding: 3px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    overflow-x: auto;
+    scrollbar-width: none;
+    max-width: 100%;
+  }
+  .page-nav::-webkit-scrollbar { display: none; }
+  .page-nav a {
+    text-decoration: none;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 750;
+    padding: 5px 11px;
+    border-radius: 6px;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: background-color 0.12s ease, color 0.12s ease;
+  }
+  .page-nav a:hover { color: var(--ink); background: var(--bg-2); }
+  .page-nav a.on { background: var(--accent-dim); color: var(--accent); }
+  .nav-dot {
+    width: 6px; height: 6px; border-radius: 50%; background: var(--up);
+    display: none;
+  }
+  .nav-dot.show { display: inline-block; }
+
+  /* Right Controls */
+  .hdr-right {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-shrink: 0;
+  }
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 700;
+    background: var(--bg-2);
+    border: 1px solid var(--border);
+    color: var(--ink-2);
+    white-space: nowrap;
+  }
+  .status-pill.live { background: var(--up-dim); border-color: var(--up-line); color: var(--up-txt); }
+  .status-pill.err { background: var(--down-dim); border-color: var(--down-line); color: var(--down-txt); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+  .dot.on { background: var(--up); box-shadow: 0 0 8px var(--up); }
+  .dot.slow { background: var(--warn); }
+  .dot.off { background: var(--down); }
+
+  .icon-btn {
+    height: 30px;
+    min-width: 30px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg-2);
+    color: var(--ink-2);
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: border-color 0.12s, background-color 0.12s;
+  }
+  .icon-btn:hover { border-color: var(--border-hi); color: var(--ink); }
+  .icon-btn.active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); }
+
+  .flash-up { animation: fup 0.35s ease-out; }
+  .flash-down { animation: fdn 0.35s ease-out; }
+  @keyframes fup { 0% { background: var(--up-dim); color: var(--up-txt); } 100% { background: transparent; } }
+  @keyframes fdn { 0% { background: var(--down-dim); color: var(--down-txt); } 100% { background: transparent; } }
+
+  /* ================= PAGE SHELL & TRANSITIONS ================= */
+  .alert-strip {
+    display: none;
+    padding: 7px 16px;
+    background: var(--down-dim);
+    border-bottom: 1px solid var(--down-line);
+    color: var(--down-txt);
+    font-size: 12px;
+    font-weight: 650;
+  }
+  .degraded-strip {
+    display: none;
+    padding: 8px 16px;
+    background: var(--warn-dim);
+    border-bottom: 1px solid rgba(245, 166, 35, 0.45);
+    color: var(--warn);
+    font-size: 12px;
+    font-weight: 750;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .degraded-strip.on { display: flex; }
+  .confirm-drawer {
+    display: none;
+    margin-top: 10px;
+    padding: 11px 12px;
+    border-radius: 8px;
+    background: var(--bg-0);
+    border: 1.5px solid var(--warn);
+  }
+  .confirm-drawer.on { display: block; }
+  .qual-meter {
+    height: 6px;
+    border-radius: 3px;
+    background: var(--bg-0);
+    border: 1px solid var(--border);
+    overflow: hidden;
+    margin-top: 4px;
+  }
+  .qual-fill { height: 100%; transition: width 0.2s ease; }
+  .page { display: none; width: 100%; max-width: 1920px; margin: 0 auto; }
+  .page.on { display: block; animation: fadeIn 0.12s ease-out; }
+  @keyframes fadeIn { from { opacity: 0.65; } to { opacity: 1; } }
+
+  /* ================= PAGE 1: SCALPER DESK (CLEAN 2-COLUMN FLUID GRID) ================= */
+  .scalp-desk {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 356px;
+    min-height: calc(100vh - 53px);
+    align-items: start;
+  }
+  .desk-main {
+    min-width: 0;
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    min-height: calc(100vh - 53px);
+  }
+  .desk-side {
+    min-width: 0;
+    background: var(--bg-1);
+    position: sticky;
+    top: 53px;
+    min-height: calc(100vh - 53px);
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Architectural Section Bar */
+  .bar-head {
+    min-height: 38px;
+    padding: 6px 14px;
+    background: var(--bg-1);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .bar-title {
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: var(--ink-2);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .seg {
+    display: inline-flex;
+    background: var(--bg-0);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .seg button {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    padding: 3px 9px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 750;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .seg button:hover { color: var(--ink); }
+  .seg button.on { background: var(--accent-dim); color: var(--accent); }
+
+  /* HiDPI Canvas Chart Stage */
+  .chart-wrap {
+    background: var(--bg-0);
+    border-bottom: 1px solid var(--border);
+    padding: 8px 12px 10px;
+  }
+  .chart-hud {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 11.5px;
+    color: var(--muted);
+    min-height: 20px;
+    margin-bottom: 6px;
+  }
+  .legend-dots { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .lg-item { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; }
+  .lg-sw { width: 10px; height: 2.5px; border-radius: 2px; display: inline-block; }
+
+  .canvas-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+  .canvas-grid.split {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .canvas-panel {
+    position: relative;
+    width: 100%;
+    height: 292px;
+    background: var(--bg-1);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .canvas-panel canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: crosshair;
+  }
+  .canvas-tag {
+    position: absolute;
+    top: 7px;
+    left: 10px;
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    color: var(--ink-2);
+    pointer-events: none;
+    background: rgba(6, 9, 17, 0.55);
+    padding: 2px 6px;
+    border-radius: 4px;
+  }
+  [data-theme="light"] .canvas-tag { background: rgba(255, 255, 255, 0.82); }
+
+  /* 4-Horizon Forecast Strip */
+  .hz-strip {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    background: var(--bg-1);
+    border-bottom: 1px solid var(--border);
+  }
+  .hz-cell {
+    padding: 10px 12px;
+    border-right: 1px solid var(--border);
+    min-width: 0;
+  }
+  .hz-cell:last-child { border-right: 0; }
+  .hz-top { display: flex; justify-content: space-between; align-items: baseline; gap: 4px; margin-bottom: 5px; }
+  .hz-lbl { font-size: 10.5px; font-weight: 800; letter-spacing: 0.06em; color: var(--ink-2); }
+  .prob-bar {
+    display: flex;
+    height: 18px;
+    border-radius: 4px;
+    overflow: hidden;
+    font-size: 10.5px;
+    font-weight: 750;
+    border: 1px solid var(--border);
+    background: var(--bg-2);
+  }
+  .prob-bar div { display: flex; align-items: center; padding: 0 6px; white-space: nowrap; transition: width 0.2s ease; }
+  .prob-bar .d { background: var(--down-dim); color: var(--down-txt); }
+  .prob-bar .u { background: var(--up-dim); color: var(--up-txt); justify-content: flex-end; }
+  .prob-bar .n { width: 100%; justify-content: center; color: var(--muted); font-weight: 600; }
+  .hz-foot { display: flex; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--muted); margin-top: 5px; }
+
+  /* Desk Bottom Ledger & Practice Tabs */
+  .ledger-wrap { flex: 1; background: var(--bg-1); display: flex; flex-direction: column; }
+  .sub-tabs {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 12px;
+    background: var(--bg-2);
+    border-bottom: 1px solid var(--border);
+    min-height: 36px;
+    flex-wrap: wrap;
+  }
+  .sub-tab-list { display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+  .sub-tab-list::-webkit-scrollbar { display: none; }
+  .s-tab {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    height: 36px;
+    padding: 0 12px;
+    font-size: 11.5px;
+    font-weight: 750;
+    border-bottom: 2px solid transparent;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .s-tab:hover { color: var(--ink); }
+  .s-tab.on { color: var(--accent); border-bottom-color: var(--accent); }
+  .s-pane { display: none; padding: 12px 14px; }
+  .s-pane.on { display: block; }
+
+  /* ================= PERSISTENT RIGHT ORDER TICKET ================= */
+  .ticket-body { padding: 14px; border-bottom: 1px solid var(--border); transition: background 0.2s ease; }
+  .ticket-body.sig-call { background: linear-gradient(180deg, rgba(0, 212, 138, 0.11), transparent 85%); }
+  .ticket-body.sig-put { background: linear-gradient(180deg, rgba(255, 59, 105, 0.11), transparent 85%); }
+
+  .sig-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 14px;
+    background: var(--bg-2);
+    border: 1px solid var(--border-hi);
+    border-radius: 8px;
+  }
+  .sig-main { font-size: 23px; font-weight: 900; letter-spacing: 0.01em; line-height: 1.1; margin: 2px 0; }
+  .sig-main.wait { color: var(--muted); }
+
+  .order-pad {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-top: 12px;
+  }
+  .order-btn {
+    border-radius: 8px;
+    padding: 12px 10px;
+    border: 1px solid transparent;
+    font-weight: 850;
+    font-size: 13.5px;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    transition: transform 0.06s ease, filter 0.12s ease, opacity 0.12s ease;
+  }
+  .order-btn .sub-lbl { font-size: 10.5px; font-weight: 650; opacity: 0.86; }
+  .order-btn.call { background: var(--up); color: #031a10; border-color: var(--up); }
+  .order-btn.put { background: var(--down); color: #ffffff; border-color: var(--down); }
+  .order-btn:not(:disabled):hover { filter: brightness(1.07); }
+  .order-btn:not(:disabled):active { transform: scale(0.97); }
+  .order-btn:disabled { opacity: 0.36; cursor: not-allowed; }
+
+  .ctrl-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+  .btn {
+    background: var(--bg-2);
+    border: 1px solid var(--border-hi);
+    color: var(--ink);
+    border-radius: 6px;
+    padding: 7px 10px;
+    font-size: 12px;
+    font-weight: 750;
+    cursor: pointer;
+    transition: background-color 0.12s, transform 0.06s;
+  }
+  .btn:not(:disabled):hover { background: var(--bg-3); }
+  .btn:not(:disabled):active { transform: scale(0.98); }
+  .btn:disabled { opacity: 0.38; cursor: not-allowed; }
+  .btn.flat { background: var(--warn-dim); color: var(--warn); border-color: rgba(245, 166, 35, 0.4); }
+  .btn.active { background: var(--accent-dim); color: var(--accent); border-color: var(--accent); }
+  .btn.CALL { background: var(--up-dim); color: var(--up-txt); border-color: var(--up-line); }
+  .btn.PUT { background: var(--down-dim); color: var(--down-txt); border-color: var(--down-line); }
+  .btn.sm { padding: 4px 9px; font-size: 11px; }
+
+  .live-pos-card {
+    display: none;
+    margin-top: 12px;
+    padding: 11px 12px;
+    border-radius: 8px;
+    background: var(--bg-2);
+    border: 1px solid var(--accent);
+  }
+  .live-pos-card.on { display: block; }
+
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 5px 10px; font-size: 12px; align-items: baseline; }
+  .kv span:nth-child(odd) { color: var(--muted); }
+  .kv span:nth-child(even) { text-align: right; font-weight: 650; }
+
+  .drv-row { display: grid; grid-template-columns: minmax(0, 1fr) auto 52px; gap: 7px; align-items: center; font-size: 11.5px; margin-top: 5px; }
+  .drv-bar { height: 4px; background: var(--bg-0); border-radius: 2px; overflow: hidden; }
+  .drv-fill { height: 100%; }
+
+  .tape-compact { padding: 10px 14px; flex: 1; }
+  .tape-list { max-height: 165px; overflow-y: auto; margin-top: 6px; }
+  .tape-line {
+    display: grid;
+    grid-template-columns: 62px 1fr auto;
+    gap: 8px;
+    padding: 3px 0;
+    border-bottom: 1px solid var(--grid-stroke);
+    font-size: 11.5px;
+  }
+
+  /* ================= SECONDARY MULTI-PAGES (OPTIONS, BOT, MACRO, QUANT) ================= */
+  .kpi-row {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    background: var(--bg-1);
+    border-bottom: 1px solid var(--border);
+  }
+  .kpi-cell { padding: 13px 16px; border-right: 1px solid var(--border); min-width: 0; }
+  .kpi-cell:last-child { border-right: 0; }
+  .kpi-cell .k { font-size: 10px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); font-weight: 750; }
+  .kpi-cell .v { font-size: 19px; font-weight: 850; margin-top: 3px; }
+  .kpi-cell .s { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+
+  .page-grid-2 { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); min-height: calc(100vh - 115px); }
+  .page-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); min-height: calc(100vh - 53px); }
+  .p-col { border-right: 1px solid var(--border); background: var(--bg-1); display: flex; flex-direction: column; min-width: 0; }
+  .p-col:last-child { border-right: 0; }
+  .p-pad { padding: 14px 16px; overflow-x: auto; }
+
+  .greeks-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin: 10px 0; }
+  .g-card { background: var(--bg-2); border: 1px solid var(--border); border-radius: 6px; padding: 7px 8px; text-align: center; }
+  .g-card .gk { font-size: 10px; color: var(--muted); font-weight: 700; }
+  .g-card .gv { font-size: 13.5px; font-weight: 800; margin-top: 2px; }
+
+  .table-scroll { width: 100%; overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { padding: 7px 8px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
+  th { font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 750; background: var(--bg-2); }
+  td.r, th.r { text-align: right; }
+  tr.atm-row { background: var(--accent-dim); font-weight: 800; }
+  .oi-meter { height: 4px; border-radius: 2px; margin-top: 3px; }
+
+  .flow-cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 10px; }
+  .flow-card { background: var(--bg-2); border: 1px solid var(--border); border-radius: 7px; padding: 10px 12px; }
+
+  .chip {
+    display: inline-block;
+    background: var(--bg-2);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 2px 7px;
+    margin: 3px 4px 0 0;
+    font-size: 11px;
+    font-weight: 650;
+  }
+  .chip.ok, .chip.CALL { background: var(--up-dim); color: var(--up-txt); border-color: var(--up-line); }
+  .chip.bad, .chip.PUT { background: var(--down-dim); color: var(--down-txt); border-color: var(--down-line); }
+  .chip.warn { background: var(--warn-dim); color: var(--warn); }
+  .chip.none { color: var(--muted); }
+
+  .news-list { margin: 0; padding: 0; list-style: none; }
+  .news-list li {
+    padding: 8px 0;
+    border-bottom: 1px solid var(--border);
+    display: grid;
+    grid-template-columns: 50px 40px minmax(0, 1fr);
+    gap: 8px;
+    align-items: start;
+  }
+  .news-list a { color: var(--ink); text-decoration: none; font-weight: 550; white-space: normal; }
+  .news-list a:hover { color: var(--accent); text-decoration: underline; }
+  .news-src { color: var(--muted); font-size: 11px; margin-top: 2px; }
+
+  .row-c { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .win { font-weight: 750; color: var(--ink); }
+  .sub { color: var(--muted); font-size: 12px; }
+  .note { color: var(--muted); font-size: 11.5px; margin-top: 6px; }
+
+  .toast {
+    position: fixed;
+    bottom: 18px;
+    right: 18px;
+    z-index: 100;
+    background: var(--bg-2);
+    border: 1px solid var(--border-hi);
+    box-shadow: var(--shadow);
+    color: var(--ink);
+    padding: 9px 15px;
+    border-radius: 7px;
+    font-size: 12.5px;
+    font-weight: 750;
+    display: none;
+  }
+
+  /* ================= FLUID RESPONSIVE BREAKPOINTS ================= */
+  @media (max-width: 1180px) {
+    .hdr-metrics .hide-md { display: none; }
+    .scalp-desk { grid-template-columns: minmax(0, 1fr) 330px; }
+  }
+  @media (max-width: 980px) {
+    .app-header { padding: 8px 12px; gap: 8px; }
+    .page-nav { order: 3; width: 100%; justify-content: flex-start; }
+    .scalp-desk { grid-template-columns: 1fr; min-height: 0; }
+    .desk-main { border-right: 0; min-height: 0; }
+    .desk-side { position: static; min-height: 0; border-top: 1px solid var(--border); }
+    /* Put Order Ticket right below Charts on compact/DevTools viewports */
+    .page-grid-2, .page-grid-3 { grid-template-columns: 1fr; min-height: 0; }
+    .p-col { border-right: 0; border-bottom: 1px solid var(--border); }
+    .kpi-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .kpi-cell { border-bottom: 1px solid var(--border); }
+  }
+  @media (max-width: 680px) {
+    .hdr-metrics { display: none; }
+    .canvas-grid.split { grid-template-columns: 1fr; }
+    .canvas-panel { height: 245px; }
+    .hz-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .hz-cell { border-bottom: 1px solid var(--border); }
+    .flow-cols { grid-template-columns: 1fr; }
+    .kpi-row { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+
+<header class="app-header">
+  <div class="brand-ticker">
+    <div class="brand-mark" title="NIFTY 50 Pro Scalping Terminal">N50</div>
+    <div class="spot-group">
+      <span class="sym-title">NIFTY 50</span>
+      <span class="spot-px mono" id="price">—</span>
+      <span class="spot-chg mono" id="chg"></span>
+      <span class="tick-pill mono" id="tickDelta" style="display:none"></span>
+    </div>
+    <div class="hdr-metrics">
+      <div class="hm-item"><span class="hm-k">Regime</span><span class="hm-v mono" id="hdrRegime">—</span></div>
+      <div class="hm-item"><span class="hm-k">VWAP Δ</span><span class="hm-v mono" id="hdrVwap">—</span></div>
+      <div class="hm-item hide-md"><span class="hm-k">1m ATR / Cost</span><span class="hm-v mono" id="hdrAtr">—</span></div>
+      <div class="hm-item hide-md"><span class="hm-k">Straddle</span><span class="hm-v mono" id="hdrStrad">—</span></div>
+    </div>
+  </div>
+
+  <nav class="page-nav" id="tabs" aria-label="Workspace Pages">
+    <a href="#trade" data-t="trade">⚡ Scalper <span class="nav-dot" id="posDot"></span></a>
+    <a href="#options" data-t="options">⛓ Options &amp; Flow</a>
+    <a href="#bot" data-t="bot">◈ Swing Bot</a>
+    <a href="#markets" data-t="markets">🌐 Macro &amp; Wire</a>
+    <a href="#model" data-t="model">📊 Quant &amp; Research</a>
+    <a href="#ops" data-t="ops">🛡 Ops &amp; Reconcile</a>
+  </nav>
+
+  <div class="hdr-right">
+    <span class="status-pill mono" id="statusPill">
+      <span class="dot" id="liveDot"></span>
+      <span id="status">connecting…</span>
+    </span>
+    <button class="icon-btn" id="btnSound" title="Audio signal alerts (Key M)">🔕</button>
+    <button class="icon-btn" id="btnTheme" title="Toggle Dark / Light theme (Key T)">◐</button>
+  </div>
+</header>
+
+<div id="degradedBanner" class="degraded-strip mono"></div>
+<div id="error" class="alert-strip"></div>
+
+<!-- ==================== PAGE 1: PRO SCALPER DESK ==================== -->
+<section class="page on" id="pane-trade">
+  <div class="scalp-desk">
+    <!-- MAIN LEFT COLUMN: CANVAS CHARTS + HORIZONS + LEDGER -->
+    <div class="desk-main">
+      <div class="bar-head">
+        <div class="bar-title">
+          <span>PRICE ACTION &amp; VWAP</span>
+          <span class="sub mono" id="scalpStatus" style="text-transform:none;font-weight:600">loading…</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <div class="seg" id="zoomBar" title="1-Minute Candle Zoom">
+            <button data-zm="60">60m</button>
+            <button data-zm="120" class="on">120m</button>
+            <button data-zm="180">All</button>
+          </div>
+          <div class="seg" id="chartModeBar">
+            <button data-cm="1m">1M Micro</button>
+            <button data-cm="5m">5M Cone</button>
+            <button data-cm="split" class="on">Split 1M+5M</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="chart-wrap">
+        <div class="chart-hud mono">
+          <div class="legend-dots">
+            <span class="lg-item"><span class="lg-sw" style="background:var(--gold)"></span>Session VWAP</span>
+            <span class="lg-item"><span class="lg-sw" style="background:var(--accent)"></span>EMA 20</span>
+            <span class="lg-item"><span class="lg-sw" style="background:var(--violet)"></span>5m 70% Cone</span>
+          </div>
+          <span id="hoverHud" class="mono">Hover chart to inspect OHLC · Keys: [C] Call · [P] Put · [X] Flatten</span>
+        </div>
+
+        <div class="canvas-grid split" id="canvasGrid">
+          <div class="canvas-panel" id="wrap1m">
+            <div class="canvas-tag mono" id="tag1m">1M SCALPER</div>
+            <canvas id="cv1m"></canvas>
+          </div>
+          <div class="canvas-panel" id="wrap5m">
+            <div class="canvas-tag mono" id="tag5m">5M SESSION CONE</div>
+            <canvas id="cv5m"></canvas>
+          </div>
+        </div>
+      </div>
+
+      <!-- 4-HORIZON PROBABILITY BAR -->
+      <div class="hz-strip" id="horizons"></div>
+
+      <!-- CLEAN EXECUTION LEDGER (PRACTICE QUARANTINED TO QUANT/RESEARCH PAGE) -->
+      <div class="ledger-wrap">
+        <div class="sub-tabs">
+          <div class="sub-tab-list" id="ledgerTabs">
+            <button class="s-tab on" data-lt="paper">Execution &amp; Shadow Ledger</button>
+            <button class="s-tab" data-lt="portfolio">Cross-Book Risk</button>
+          </div>
+          <button class="btn sm" id="btnClearManual" style="display:none">Clear Manual Test Trades</button>
+        </div>
+
+        <div class="s-pane on" id="lt-paper"></div>
+        <div class="s-pane" id="lt-portfolio"></div>
+      </div>
+    </div>
+
+    <!-- RIGHT COLUMN: PERSISTENT ZERO-JITTER EXECUTION TICKET -->
+    <aside class="desk-side" id="scalpTop">
+      <div class="bar-head">
+        <span class="bar-title">⚡ SCALP EXECUTION TICKET</span>
+        <span class="sub mono" id="ticketMeta">CALIBRATING</span>
+      </div>
+
+      <div class="ticket-body" id="ticketBody">
+        <div class="sig-card">
+          <div>
+            <div class="sub mono" id="sigBarLabel">SIGNAL STANDBY</div>
+            <div class="sig-main wait" id="sigMainText">WAIT</div>
+            <div class="sub mono" id="sigEvLine">Calibrating live EV…</div>
+          </div>
+          <div id="sigRingWrap"></div>
+        </div>
+
+        <!-- PRE-ENTRY QUALITY SCORE & LIVE QUOTE CHECK -->
+        <div id="qualityBox" style="margin-top:8px"></div>
+
+        <div id="sigLivePreview" class="note mono" style="display:none"></div>
+        <div id="sigWhyChips" style="margin-top:6px"></div>
+
+        <!-- PERSISTENT 2-STEP ARM BUTTONS (NO RISK BYPASS) -->
+        <div class="order-pad">
+          <button class="order-btn call" id="btnBuyCall" type="button">
+            <span id="txtBuyCall">ARM CALL</span>
+            <span class="sub-lbl mono" id="lblBuyCall">[C]</span>
+          </button>
+          <button class="order-btn put" id="btnBuyPut" type="button">
+            <span id="txtBuyPut">ARM PUT</span>
+            <span class="sub-lbl mono" id="lblBuyPut">[P]</span>
+          </button>
+        </div>
+
+        <!-- DELIBERATE 2-STEP MANUAL CONFIRMATION DRAWER -->
+        <div class="confirm-drawer" id="confirmDrawer">
+          <div class="row-c">
+            <span class="win warn-txt" id="confirmTitle">CONFIRM MANUAL PAPER ORDER</span>
+            <span class="sub mono" id="confirmTtl">15s</span>
+          </div>
+          <div id="confirmSpecs" style="margin-top:6px"></div>
+          <div class="ctrl-row" style="margin-top:8px">
+            <button class="btn CALL" id="btnConfirmExec" type="button">✓ CONFIRM ORDER [Enter]</button>
+            <button class="btn" id="btnCancelArm" type="button">✕ Cancel [Esc]</button>
+          </div>
+        </div>
+
+        <div class="ctrl-row">
+          <button class="btn flat" id="btnFlatten" type="button" disabled>✕ FLATTEN [X]</button>
+          <button class="btn" id="btnTrail" type="button">🔒 Trail ON</button>
+        </div>
+
+        <!-- LIVE OPEN POSITION BANNER -->
+        <div class="live-pos-card" id="openPosCard">
+          <div class="row-c">
+            <span class="win" id="posSideTitle">—</span>
+            <span class="mono win" id="posPnlTitle">—</span>
+          </div>
+          <div id="posSpecs" style="margin-top:6px"></div>
+        </div>
+
+        <!-- BRACKET PLAN & ALPHA DRIVERS -->
+        <div id="ticketSpecs" style="margin-top:12px"></div>
+        <div id="ticketDrivers" style="margin-top:12px"></div>
+      </div>
+
+      <div class="tape-compact">
+        <div class="row-c">
+          <span class="bar-title" style="font-size:10px">LIVE INDEX TAPE</span>
+          <span class="sub mono" id="liveAge">linking…</span>
+        </div>
+        <div class="tape-list mono" id="tapeFeed"></div>
+      </div>
+    </aside>
+  </div>
+</section>
+
+<!-- ==================== PAGE 2: OPTIONS, GREEKS & MONEY FLOW ==================== -->
+<section class="page" id="pane-options">
+  <div class="kpi-row">
+    <div class="kpi-cell"><div class="k">ATM Strike &amp; Expiry</div><div class="v mono" id="optKpiAtm">—</div><div class="s mono" id="optKpiExp">—</div></div>
+    <div class="kpi-cell"><div class="k">ATM Straddle</div><div class="v mono" id="optKpiStrad">—</div><div class="s mono" id="optKpiMove">—</div></div>
+    <div class="kpi-cell"><div class="k">PCR / ATM IV</div><div class="v mono" id="optKpiPcr">—</div><div class="s mono" id="optKpiCost">—</div></div>
+    <div class="kpi-cell"><div class="k">OI Call / Put Walls</div><div class="v mono" id="optKpiWalls">—</div><div class="s mono" id="optKpiPain">—</div></div>
+  </div>
+
+  <div class="page-grid-2">
+    <div class="p-col">
+      <div class="bar-head">
+        <span class="bar-title">OPTION CHAIN DOM &amp; BLACK-SCHOLES GREEKS</span>
+        <span class="sub mono" id="domStamp">—</span>
+      </div>
+      <div class="p-pad" id="domChainBox"></div>
+
+      <div class="bar-head" style="border-top:1px solid var(--border)">
+        <span class="bar-title">50-STOCK &amp; DERIVATIVES ORDERFLOW</span>
+      </div>
+      <div class="p-pad" id="scalpFlow"></div>
+    </div>
+
+    <div class="p-col">
+      <div class="bar-head">
+        <span class="bar-title">30-MINUTE OPTION ADVISOR &amp; CHECKLIST</span>
+      </div>
+      <div class="p-pad">
+        <div id="optionAdvisor"></div>
+        <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
+          <div class="bar-title" style="margin-bottom:8px">30-MINUTE PAPER POSITION TRACKER</div>
+          <div class="ctrl-row" id="pos30Btns">
+            <button class="btn CALL" id="btn30Call" type="button">Track 30m CALL</button>
+            <button class="btn PUT" id="btn30Put" type="button">Track 30m PUT</button>
+          </div>
+          <div id="position30Card" style="margin-top:8px"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== PAGE 3: SWING & OPTION BOT ==================== -->
+<section class="page" id="pane-bot">
+  <div class="kpi-row">
+    <div class="kpi-cell"><div class="k">Bot Engine</div><div class="v" id="botStatus" style="font-size:15px">—</div></div>
+    <div class="kpi-cell"><div class="k">15-Min Market Regime</div><div class="v mono" id="view" style="font-size:15px">—</div></div>
+    <div class="kpi-cell"><div class="k">Realised / Open P&amp;L</div><div class="v mono" id="botKpiPnl">—</div></div>
+    <div class="kpi-cell"><div class="k">Safety &amp; Risk Switches</div><div class="v mono" id="botKpiSafety" style="font-size:15px">—</div></div>
+  </div>
+  <div class="page-grid-2">
+    <div class="p-col">
+      <div class="bar-head"><span class="bar-title">OPEN EQUITY &amp; OPTION POSITIONS</span></div>
+      <div class="p-pad" id="botPositions"></div>
+    </div>
+    <div class="p-col">
+      <div class="bar-head"><span class="bar-title">CLOSED TRADES &amp; 15-MIN SCAN AUDIT</span></div>
+      <div class="p-pad">
+        <div id="botTrades"></div>
+        <div class="bar-title" style="margin:16px 0 8px">RECENT 15-MIN DECISIONS</div>
+        <div id="botDecisions"></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== PAGE 4: GLOBAL MACRO, LEVELS & WIRE ==================== -->
+<section class="page" id="pane-markets">
+  <div class="page-grid-3">
+    <div class="p-col">
+      <div class="bar-head"><span class="bar-title">GLOBAL CROSS-ASSET MATRIX</span></div>
+      <div class="p-pad" id="global"></div>
+    </div>
+    <div class="p-col">
+      <div class="bar-head"><span class="bar-title">KEY LEVELS &amp; CANDLE PATTERNS</span></div>
+      <div class="p-pad" id="patterns"></div>
+      <div class="bar-head" style="border-top:1px solid var(--border)"><span class="bar-title">OVERNIGHT GAP &amp; CARRY DESK</span></div>
+      <div class="p-pad" id="overnight"></div>
+    </div>
+    <div class="p-col">
+      <div class="bar-head"><span class="bar-title">UNIFIED 6-HOUR FINANCIAL WIRE</span></div>
+      <div class="p-pad">
+        <div id="newsSum" style="margin-bottom:8px"></div>
+        <ul class="news-list" id="news"></ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== PAGE 5: QUANT PROOF & RESEARCH QUARANTINE ==================== -->
+<section class="page" id="pane-model">
+  <div class="page-grid-3">
+    <div class="p-col">
+      <div class="bar-head"><span class="bar-title">1M PURGED WALK-FORWARD &amp; BIAS AUDIT</span></div>
+      <div class="p-pad" id="quantScalpProof"></div>
+    </div>
+    <div class="p-col">
+      <div class="bar-head"><span class="bar-title">5M OUT-OF-SAMPLE BRIER SKILL &amp; DRIVERS</span></div>
+      <div class="p-pad">
+        <div id="skill"></div>
+        <div class="bar-title" style="margin:16px 0 8px">5M MODEL FEATURE DRIVERS</div>
+        <div id="drivers"></div>
+      </div>
+    </div>
+    <div class="p-col">
+      <div class="bar-head">
+        <span class="bar-title">RESEARCH-ONLY TELEMETRY (NON-EXECUTION)</span>
+        <span class="chip bad">NOT TRADED</span>
+      </div>
+      <div class="p-pad">
+        <div class="note" style="margin-bottom:8px">Quarantined research baseline: recorded for statistical study only. Never presented on the execution desk and never influences position sizing.</div>
+        <div class="row-c">
+          <span class="win">Practice scalps · paper · only after the profit check</span>
+          <div class="seg" id="practiceModeBar">
+            <button data-pm="sniper">SNIPER</button>
+            <button data-pm="trend">TREND</button>
+            <button data-pm="model">MODEL</button>
+            <button data-pm="off">OFF</button>
+          </div>
+        </div>
+        <div id="practiceBody" style="margin-top:8px"></div>
+        <div id="practiceLedgerBox" style="margin-top:12px"></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== PAGE 6: INCIDENT OBSERVABILITY, DRIFT & RECONCILIATION ==================== -->
+<section class="page" id="pane-ops">
+  <div class="kpi-row">
+    <div class="kpi-cell"><div class="k">System Health Probe</div><div class="v mono" id="opsHealthStatus">—</div><div class="s mono" id="opsConfigId">—</div></div>
+    <div class="kpi-cell"><div class="k">Inference p50 / p95 / p99</div><div class="v mono" id="opsInfLat">—</div><div class="s mono" id="opsInfCount">0 measured samples</div></div>
+    <div class="kpi-cell"><div class="k">Browser Render p50 / p95 / p99</div><div class="v mono" id="opsRenderLat">—</div><div class="s mono" id="opsSseLat">SSE wire: measuring…</div></div>
+    <div class="kpi-cell"><div class="k">Continuous Drift Guard</div><div class="v mono" id="opsDriftVerdict">—</div><div class="s mono" id="opsClients">—</div></div>
+  </div>
+  <div class="page-grid-3">
+    <div class="p-col">
+      <div class="bar-head"><span class="bar-title">MEASURED LATENCY (P50 / P95 / P99) &amp; HEALTH</span></div>
+      <div class="p-pad">
+        <div id="opsLatencyTable"></div>
+        <div class="bar-title" style="margin:16px 0 8px">FEED FRESHNESS, ERRORS &amp; WORKER LAG</div>
+        <div id="health"></div>
+      </div>
+    </div>
+    <div class="p-col">
+      <div class="bar-head"><span class="bar-title">DRIFT MONITOR &amp; CROSS-BOOK EXPOSURE</span></div>
+      <div class="p-pad">
+        <div id="opsDriftBox"></div>
+        <div class="bar-title" style="margin:16px 0 8px">AGGREGATED PORTFOLIO RISK BY BOOK</div>
+        <div id="opsPortfolioBox"></div>
+      </div>
+    </div>
+    <div class="p-col">
+      <div class="bar-head">
+        <span class="bar-title">DAILY RECONCILIATION &amp; BLOCKED TRADES</span>
+        <button class="btn sm" id="btnRefreshRecon" type="button">Refresh</button>
+      </div>
+      <div class="p-pad" id="opsReconcileBox"></div>
+    </div>
+  </div>
+</section>
+
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function el(tag, clsName, text) {
+  const e = document.createElement(tag);
+  if (clsName) e.className = clsName;
+  if (text !== undefined && text !== null) e.textContent = String(text);
+  return e;
+}
+function svgEl(tag, attrs, parent) {
+  const e = document.createElementNS(SVG_NS, tag);
+  for (const k in attrs) e.setAttribute(k, String(attrs[k]));
+  if (parent) parent.append(e);
+  return e;
+}
+function clear(n) {
+  if (!n) return n;
+  while (n.firstChild) n.removeChild(n.firstChild);
+  return n;
+}
+function setTxt(id, txt, clsName) {
+  const n = typeof id === "string" ? $(id) : id;
+  if (!n) return;
+  const s = String(txt);
+  if (n.textContent !== s) n.textContent = s;
+  if (clsName !== undefined && n.className !== clsName) n.className = clsName;
+}
+const sgn = (v, d = 2) => (Number(v) > 0 ? "+" : "") + Number(v).toFixed(d);
+const cls = v => Number(v) > 0 ? "up" : Number(v) < 0 ? "down" : "mut";
+function money(v) {
+  if (v === null || v === undefined || v === "") return "—";
+  const n = Number(v);
+  return (n > 0 ? "+" : n < 0 ? "−" : "") + "₹" + Math.abs(Math.round(n)).toLocaleString("en-IN");
+}
+function kvBox(pairs) {
+  const kv = el("div", "kv num");
+  pairs.forEach(([k, v, c]) => kv.append(el("span", null, k), el("span", c || null, v)));
+  return kv;
+}
+function table(cols, rows) {
+  const wrap = el("div", "table-scroll");
+  const t = el("table"), thead = el("thead"), tbody = el("tbody"), h = el("tr");
+  cols.forEach((c, i) => h.append(el("th", i ? "r" : null, c[0])));
+  thead.append(h); t.append(thead);
+  (rows || []).forEach(r => {
+    const tr = el("tr");
+    cols.forEach((c, i) => tr.append(el("td", (i ? "r num " : "") + (c[2] ? c[2](r) : ""), c[1](r))));
+    tbody.append(tr);
+  });
+  t.append(tbody);
+  wrap.append(t);
+  return wrap;
+}
+function shareBar(share, lb, ls) {
+  const bar = el("div", "prob-bar");
+  if (share === null || share === undefined) { bar.append(el("div", "n", "—")); return bar; }
+  const b = Math.round(share * 100), wb = Math.min(84, Math.max(16, b));
+  const d = el("div", "d", (ls || "SELL") + " " + (100 - b) + "%");
+  const u = el("div", "u", (lb || "BUY") + " " + b + "%");
+  d.style.width = (100 - wb) + "%"; u.style.width = wb + "%";
+  bar.append(d, u);
+  return bar;
+}
+function showToast(msg, isErr = false) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.style.borderColor = isErr ? "var(--down)" : "var(--up)";
+  t.style.display = "block";
+  clearTimeout(t._tm);
+  t._tm = setTimeout(() => { t.style.display = "none"; }, 2600);
+}
+
+// ================= PREFERENCES, THEME, SOUND & NAVIGATION =================
+let soundOn = false, chartMode = "split", zoomBars = 120;
+let state = null, scalp = null, healthData = null, reconData = null, fetchedAt = 0, lastConfKey = "";
+let metrics = { scalp_ms: null, sse_clients: 1, ticks: 0, latency_ms: {} };
+let hashes = { ledger: "", proof: "", dom: "", flow: "", ring: "" };
+let armedOrder = null, clockOffsetMs = 0;
+const clientLat = { render: [], sse: [], pendingRender: [], pendingSse: [] };
+
+function recClientLat(arr, pending, ms) {
+  if (!Number.isFinite(ms) || ms < 0 || ms > 30000) return;
+  const v = Math.round(ms * 100) / 100;
+  arr.push(v);
+  if (arr.length > 300) arr.shift();
+  pending.push(v);
+  if (pending.length > 32) pending.shift();
+}
+function pctiles(arr) {
+  if (!arr.length) return null;
+  const s = [...arr].sort((a, b) => a - b);
+  const pick = q => s[Math.min(s.length - 1, Math.floor((s.length - 1) * q))].toFixed(2);
+  return { n: s.length, p50: pick(0.50), p95: pick(0.95), p99: pick(0.99) };
+}
+
+(function initPrefs() {
+  try {
+    const th = localStorage.getItem("agy_theme");
+    if (th === "light" || th === "dark") document.documentElement.dataset.theme = th;
+    soundOn = localStorage.getItem("agy_sound") === "1";
+    chartMode = localStorage.getItem("agy_cm2") || "split";
+    zoomBars = Number(localStorage.getItem("agy_zm")) || 120;
+  } catch (e) {}
+  $("btnSound").textContent = soundOn ? "🔔" : "🔕";
+  $("btnSound").classList.toggle("active", soundOn);
+})();
+
+function activePage() {
+  const raw = (location.hash || "").slice(1);
+  return ["trade", "options", "bot", "markets", "model", "ops"].includes(raw) ? raw : "trade";
+}
+function syncNav() {
+  const p = activePage();
+  document.querySelectorAll(".page").forEach(sec => sec.classList.toggle("on", sec.id === "pane-" + p));
+  document.querySelectorAll("#tabs a").forEach(a => a.classList.toggle("on", a.dataset.t === p));
+  if (p === "trade") requestAnimationFrame(drawCharts);
+  if (p === "ops") fetchOpsData();
+  if (scalp) queueScalpRender();
+  if (state) queueRender();
+}
+window.addEventListener("hashchange", syncNav);
+
+function applyChartMode(m) {
+  chartMode = m;
+  try { localStorage.setItem("agy_cm2", m); } catch (e) {}
+  document.querySelectorAll("#chartModeBar button").forEach(b => b.classList.toggle("on", b.dataset.cm === m));
+  const g = $("canvasGrid"), w1 = $("wrap1m"), w5 = $("wrap5m");
+  g.classList.toggle("split", m === "split");
+  w1.style.display = (m === "split" || m === "1m") ? "block" : "none";
+  w5.style.display = (m === "split" || m === "5m") ? "block" : "none";
+  requestAnimationFrame(drawCharts);
+}
+document.querySelectorAll("#chartModeBar button").forEach(b => { b.onclick = () => applyChartMode(b.dataset.cm); });
+
+document.querySelectorAll("#zoomBar button").forEach(b => {
+  b.classList.toggle("on", Number(b.dataset.zm) === zoomBars);
+  b.onclick = () => {
+    zoomBars = Number(b.dataset.zm);
+    try { localStorage.setItem("agy_zm", String(zoomBars)); } catch (e) {}
+    document.querySelectorAll("#zoomBar button").forEach(x => x.classList.toggle("on", x === b));
+    requestAnimationFrame(drawCharts);
+  };
+});
+
+document.querySelectorAll("#ledgerTabs .s-tab").forEach(b => {
+  b.onclick = () => {
+    document.querySelectorAll("#ledgerTabs .s-tab").forEach(x => x.classList.toggle("on", x === b));
+    document.querySelectorAll(".ledger-wrap .s-pane").forEach(p => p.classList.toggle("on", p.id === "lt-" + b.dataset.lt));
+  };
+});
+
+function toggleTheme() {
+  const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem("agy_theme", next); } catch (e) {}
+  hashes = { ledger: "", proof: "", dom: "", flow: "", ring: "" };
+  drawCharts();
+  if (state) queueRender();
+  if (scalp) queueScalpRender();
+}
+function toggleSound() {
+  soundOn = !soundOn;
+  try { localStorage.setItem("agy_sound", soundOn ? "1" : "0"); } catch (e) {}
+  $("btnSound").textContent = soundOn ? "🔔" : "🔕";
+  $("btnSound").classList.toggle("active", soundOn);
+  if (soundOn) beep(740, 0.06);
+}
+$("btnTheme").onclick = toggleTheme;
+$("btnSound").onclick = toggleSound;
+
+function beep(freq = 740, dur = 0.08) {
+  if (!soundOn) return;
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    const ctx = beep._ctx || (beep._ctx = new Ctx());
+    const osc = ctx.createOscillator(), g = ctx.createGain();
+    osc.type = "sine"; osc.frequency.value = freq;
+    g.gain.setValueAtTime(0.07, ctx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + dur);
+    osc.connect(g); g.connect(ctx.destination);
+    osc.start(); osc.stop(ctx.currentTime + dur);
+  } catch (e) {}
+}
+
+// ================= PERSISTENT BUTTON WIRING (2-STEP MANUAL CONFIRMATION) =================
+let actionBusy = false;
+function renderArmedDrawer() {
+  const dr = $("confirmDrawer");
+  if (!armedOrder || Date.now() > armedOrder.expMs) {
+    armedOrder = null;
+    dr.classList.remove("on");
+    return;
+  }
+  dr.classList.add("on");
+  const left = Math.max(0, Math.ceil((armedOrder.expMs - Date.now()) / 1000));
+  setTxt("confirmTitle", "CONFIRM MANUAL " + armedOrder.side + " (" + armedOrder.strike + " " + armedOrder.leg + ")");
+  setTxt("confirmTtl", left + "s TTL");
+  const btn = $("btnConfirmExec");
+  btn.className = "btn " + armedOrder.side;
+  setTxt(btn, "✓ CONFIRM " + armedOrder.side + " × " + armedOrder.lots + "L [Enter]");
+  clear($("confirmSpecs")).append(kvBox([
+    ["Spot / Contract", armedOrder.spot.toFixed(1) + " · ATM " + armedOrder.strike + " " + armedOrder.leg],
+    ["Est. Ask / Spread", "₹" + armedOrder.ask + (armedOrder.spread_pts !== null && armedOrder.spread_pts !== undefined ? " (spread " + armedOrder.spread_pts + "p)" : "")],
+    ["Max Stop Risk / Outlay", "₹" + Math.round(armedOrder.risk_rs).toLocaleString("en-IN") + " / ₹" + Math.round(armedOrder.used_rs).toLocaleString("en-IN"), "warn-txt"]
+  ]));
+}
+
+async function scalpAction(body) {
+  if (!state || !state.token) { showToast("Connecting to session…", true); return; }
+  if (actionBusy) return;
+  actionBusy = true;
+  try {
+    const r = await fetch("/api/scalp/action", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Token":state.token },
+      body: JSON.stringify(body)
+    });
+    const j = await r.json();
+    if (!r.ok) {
+      if (body.action === "open") armedOrder = null;
+      renderArmedDrawer();
+      showToast(j.error || "Action refused", true);
+    } else {
+      hashes.ledger = "";
+      if (body.action === "arm_manual" && j.armed) {
+        armedOrder = Object.assign({}, j.armed, { expMs: Date.now() + (j.armed.ttl_s || 15) * 1000 });
+        renderArmedDrawer();
+        beep(700, 0.05);
+      } else if (body.action === "open") {
+        armedOrder = null;
+        renderArmedDrawer();
+        showToast("Executed Confirmed Paper " + body.side + " Scalp");
+        beep(body.side === "CALL" ? 860 : 500, 0.09);
+      } else if (body.action === "cancel_arm") {
+        armedOrder = null;
+        renderArmedDrawer();
+      } else if (body.action === "close") {
+        showToast("Position Flattened");
+        beep(620, 0.07);
+      } else if (body.action === "toggle_trail") showToast("Trailing Profit-Lock: " + (j.trail ? "ON" : "OFF"));
+      else if (body.action === "practice_mode") showToast("Research Practice Stream: " + (j.on ? j.mode.toUpperCase() : "OFF"));
+      else if (body.action === "clear_manual") showToast("Cleared manual test trades");
+      pollScalpNow();
+    }
+  } catch (e) { showToast("Server unreachable", true); }
+  finally { actionBusy = false; }
+}
+
+$("btnBuyCall").onclick = () => scalpAction({ action: "arm_manual", side: "CALL" });
+$("btnBuyPut").onclick = () => scalpAction({ action: "arm_manual", side: "PUT" });
+$("btnConfirmExec").onclick = () => {
+  if (armedOrder) scalpAction({ action: "open", side: armedOrder.side, confirm_token: armedOrder.confirm_token });
+};
+$("btnCancelArm").onclick = () => scalpAction({ action: "cancel_arm" });
+$("btnFlatten").onclick = () => scalpAction({ action: "close", book: "paper" });
+$("btnTrail").onclick = () => scalpAction({ action: "toggle_trail" });
+$("btnClearManual").onclick = () => scalpAction({ action: "clear_manual" });
+$("btnRefreshRecon").onclick = () => fetchOpsData();
+document.querySelectorAll("#practiceModeBar button").forEach(b => {
+  b.onclick = () => scalpAction({ action: "practice_mode", mode: b.dataset.pm });
+});
+
+async function post30m(body) {
+  if (!state || !state.token) return;
+  try {
+    const r = await fetch("/api/position", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Token":state.token },
+      body: JSON.stringify(body)
+    });
+    const j = await r.json();
+    if (!r.ok) showToast(j.error || "Failed", true);
+    else { showToast(body.action === "open" ? "Tracking 30m " + body.side : "Closed 30m tracker"); state.version = -1; poll(); }
+  } catch (e) { showToast("Server unreachable", true); }
+}
+$("btn30Call").onclick = () => post30m({ action: "open", side: "CALL" });
+$("btn30Put").onclick = () => post30m({ action: "open", side: "PUT" });
+
+document.addEventListener("keydown", e => {
+  if (e.target.closest && e.target.closest("input,textarea,select")) return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  const map = { "1": "trade", "2": "options", "3": "bot", "4": "markets", "5": "model", "6": "ops" };
+  if (map[k]) { location.hash = map[k]; return; }
+  if (k === "t") { toggleTheme(); return; }
+  if (k === "m") { toggleSound(); return; }
+  if (activePage() === "trade") {
+    if (e.key === "Enter" && armedOrder) {
+      e.preventDefault();
+      scalpAction({ action: "open", side: armedOrder.side, confirm_token: armedOrder.confirm_token });
+    } else if (e.key === "Escape" && armedOrder) {
+      scalpAction({ action: "cancel_arm" });
+    } else if (k === "c" && !$("btnBuyCall").disabled) scalpAction({ action: "arm_manual", side: "CALL" });
+    else if (k === "p" && !$("btnBuyPut").disabled) scalpAction({ action: "arm_manual", side: "PUT" });
+    else if (k === "x" && !$("btnFlatten").disabled) scalpAction({ action: "close", book: "paper" });
+  }
+});
+
+// ================= 60FPS HIDPI CANVAS CHART ENGINE =================
+const hoverState = { c1: null, c5: null };
+
+function palette() {
+  const cs = getComputedStyle(document.documentElement);
+  return {
+    up: cs.getPropertyValue("--up").trim() || "#00d48a",
+    down: cs.getPropertyValue("--down").trim() || "#ff3b69",
+    gold: cs.getPropertyValue("--gold").trim() || "#fbbf24",
+    accent: cs.getPropertyValue("--accent").trim() || "#38bdf8",
+    violet: cs.getPropertyValue("--violet").trim() || "#a78bfa",
+    muted: cs.getPropertyValue("--muted").trim() || "#7689a8",
+    ink: cs.getPropertyValue("--ink").trim() || "#f1f5f9",
+    grid: cs.getPropertyValue("--grid-stroke").trim() || "rgba(148,163,184,0.1)"
+  };
+}
+
+function prepCanvas(cv) {
+  const parent = cv.parentElement;
+  if (!parent) return null;
+  const W = parent.clientWidth, H = parent.clientHeight;
+  if (W < 20 || H < 20) return null;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+    cv.width = Math.round(W * dpr);
+    cv.height = Math.round(H * dpr);
+  }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  return { ctx, W, H };
+}
+
+function draw1mCanvas() {
+  const cv = $("cv1m");
+  if ($("wrap1m").style.display === "none") return;
+  const p = prepCanvas(cv);
+  if (!p) return;
+  const { ctx, W, H } = p;
+  const pal = palette();
+  const allBars = (scalp && scalp.bars_1m) || [];
+  const pos = scalp && scalp.position;
+  const dateLbl = (scalp && scalp.bars_1m_date) ? (" · " + scalp.bars_1m_date) : "";
+  setTxt("tag1m", "1M SCALPER" + dateLbl);
+
+  if (!allBars.length) {
+    ctx.fillStyle = pal.muted;
+    ctx.font = "600 12px -apple-system, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("Loading 1-minute session candles…", W / 2, H / 2);
+    return;
+  }
+
+  const data = allBars.slice(-zoomBars);
+  const padL = 8, padR = 54, padT = 28, padB = 22;
+  let lo = Infinity, hi = -Infinity;
+  for (let i = 0; i < data.length; i++) {
+    const b = data[i];
+    if (b.l < lo) lo = b.l;
+    if (b.h > hi) hi = b.h;
+    if (b.vwap) { if (b.vwap < lo) lo = b.vwap; if (b.vwap > hi) hi = b.vwap; }
+  }
+  if (pos) { lo = Math.min(lo, pos.stop, pos.target); hi = Math.max(hi, pos.stop, pos.target); }
+  const margin = (hi - lo) * 0.08 || 4;
+  lo -= margin; hi += margin;
+  const yOf = v => padT + (hi - v) / (hi - lo) * (H - padT - padB);
+  const plotW = W - padL - padR;
+  const step = plotW / Math.max(data.length, 24);
+
+  // Horizontal price grid
+  ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+  ctx.textAlign = "left";
+  for (let i = 0; i <= 4; i++) {
+    const v = lo + (hi - lo) * (i / 4);
+    const py = Math.round(yOf(v)) + 0.5;
+    ctx.strokeStyle = pal.grid;
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(padL, py); ctx.lineTo(W - padR, py); ctx.stroke();
+    ctx.fillStyle = pal.muted;
+    ctx.fillText(v.toFixed(0), W - padR + 6, py + 3);
+  }
+
+  // Candlesticks
+  const bodyW = Math.max(1.8, Math.min(11, step * 0.72));
+  const tickEvery = Math.max(1, Math.round(data.length / Math.max(3, Math.floor(plotW / 95))));
+  ctx.textAlign = "center";
+  for (let i = 0; i < data.length; i++) {
+    const b = data[i];
+    const cx = padL + i * step + step * 0.5;
+    const col = b.c >= b.o ? pal.up : pal.down;
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(cx, yOf(b.h)); ctx.lineTo(cx, yOf(b.l)); ctx.stroke();
+    const yTop = yOf(Math.max(b.o, b.c)), yBot = yOf(Math.min(b.o, b.c));
+    ctx.fillStyle = col;
+    ctx.fillRect(cx - bodyW / 2, yTop, bodyW, Math.max(1.4, yBot - yTop));
+    if (i % tickEvery === 0) {
+      ctx.fillStyle = pal.muted;
+      ctx.fillText(b.t, cx, H - 6);
+    }
+  }
+
+  // Session VWAP & EMA-20 smooth polylines
+  const drawLine = (key, color, width) => {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.beginPath();
+    let started = false;
+    for (let i = 0; i < data.length; i++) {
+      const v = data[i][key];
+      if (!v) continue;
+      const cx = padL + i * step + step * 0.5, py = yOf(v);
+      if (!started) { ctx.moveTo(cx, py); started = true; } else ctx.lineTo(cx, py);
+    }
+    ctx.stroke();
+  };
+  drawLine("vwap", pal.gold, 1.6);
+  drawLine("e20", pal.accent, 1.2);
+
+  // Active Position Entry / Target / Stop brackets
+  if (pos) {
+    const drawBracket = (priceVal, col, label) => {
+      const py = yOf(priceVal);
+      ctx.save();
+      ctx.strokeStyle = col;
+      ctx.setLineDash([4, 3]);
+      ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.moveTo(padL, py); ctx.lineTo(W - padR, py); ctx.stroke();
+      ctx.fillStyle = col;
+      ctx.font = "bold 9.5px ui-monospace, monospace";
+      ctx.textAlign = "right";
+      ctx.fillText(label + " " + priceVal.toFixed(1), W - padR - 4, py - 3);
+      ctx.restore();
+    };
+    drawBracket(pos.entry, pal.accent, "IN");
+    drawBracket(pos.target, pal.up, "TGT");
+    drawBracket(pos.stop, pal.down, pos.trailed ? "TRAIL" : "SL");
+  }
+
+  // Live Last-Price Pill on Right Axis
+  const lastB = data[data.length - 1];
+  const lastPx = (live.price && scalp && scalp.open) ? live.price : lastB.c;
+  const ly = Math.max(padT, Math.min(H - padB, yOf(lastPx)));
+  ctx.fillStyle = lastPx >= lastB.o ? pal.up : pal.down;
+  ctx.fillRect(W - padR + 2, ly - 8, padR - 4, 16);
+  ctx.fillStyle = lastPx >= lastB.o ? "#031a10" : "#ffffff";
+  ctx.font = "bold 10px ui-monospace, monospace";
+  ctx.textAlign = "left";
+  ctx.fillText(lastPx.toFixed(1), W - padR + 5, ly + 3.5);
+
+  // Interactive Crosshair
+  if (hoverState.c1 !== null) {
+    const idx = Math.max(0, Math.min(data.length - 1, Math.floor((hoverState.c1 - padL) / step)));
+    const b = data[idx];
+    if (b) {
+      const cx = padL + idx * step + step * 0.5;
+      ctx.save();
+      ctx.strokeStyle = pal.muted;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(cx, padT); ctx.lineTo(cx, H - padB); ctx.stroke();
+      ctx.restore();
+      setTxt("hoverHud", "1m " + b.t + "  O:" + b.o.toFixed(1) + "  H:" + b.h.toFixed(1) + "  L:" + b.l.toFixed(1) + "  C:" + b.c.toFixed(1) + (b.vwap ? "  VWAP:" + b.vwap.toFixed(1) : ""));
+    }
+  }
+}
+
+function draw5mCanvas() {
+  const cv = $("cv5m");
+  if ($("wrap5m").style.display === "none") return;
+  const p = prepCanvas(cv);
+  if (!p) return;
+  const { ctx, W, H } = p;
+  const pal = palette();
+  const S = state && state.struct;
+  const today = (S && S.today) || [];
+  if (S && S.date) setTxt("tag5m", "5M SESSION · " + S.date);
+
+  if (!today.length) {
+    ctx.fillStyle = pal.muted;
+    ctx.font = "600 12px -apple-system, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("Loading 5-minute session candles…", W / 2, H / 2);
+    return;
+  }
+
+  const nowH = S.horizons && S.horizons.find(h => h.key === "NOW");
+  const padL = 8, padR = 54, padT = 28, padB = 22;
+  let lo = Infinity, hi = -Infinity;
+  for (let i = 0; i < today.length; i++) {
+    if (today[i].l < lo) lo = today[i].l;
+    if (today[i].h > hi) hi = today[i].h;
+  }
+  if (nowH && nowH.lo) { lo = Math.min(lo, nowH.lo); hi = Math.max(hi, nowH.hi); }
+  const margin = (hi - lo) * 0.07 || 5;
+  lo -= margin; hi += margin;
+  const yOf = v => padT + (hi - v) / (hi - lo) * (H - padT - padB);
+  const slots = Math.max(76, today.length + 2);
+  const cw = (W - padL - padR) / slots;
+  const xOf = hhmm => { const [h, m] = hhmm.split(":").map(Number); return padL + ((h * 60 + m) - 555) / 5 * cw; };
+
+  ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+  ctx.textAlign = "left";
+  for (let i = 0; i <= 4; i++) {
+    const v = lo + (hi - lo) * (i / 4), py = Math.round(yOf(v)) + 0.5;
+    ctx.strokeStyle = pal.grid;
+    ctx.beginPath(); ctx.moveTo(padL, py); ctx.lineTo(W - padR, py); ctx.stroke();
+    ctx.fillStyle = pal.muted;
+    ctx.fillText(v.toFixed(0), W - padR + 6, py + 3);
+  }
+
+  ctx.textAlign = "center";
+  ["09:15", "11:00", "13:00", "15:00"].forEach(tk => {
+    ctx.fillStyle = pal.muted;
+    ctx.fillText(tk, xOf(tk), H - 6);
+  });
+
+  // Candles + Session Typical-Price VWAP
+  let sumTp = 0;
+  const vwapPts = [];
+  const bodyW = Math.max(1.8, cw * 0.72);
+  for (let i = 0; i < today.length; i++) {
+    const c = today[i], cx = xOf(c.t) + cw * 0.5;
+    const col = c.c >= c.o ? pal.up : pal.down;
+    ctx.strokeStyle = col;
+    ctx.beginPath(); ctx.moveTo(cx, yOf(c.h)); ctx.lineTo(cx, yOf(c.l)); ctx.stroke();
+    const yTop = yOf(Math.max(c.o, c.c)), yBot = yOf(Math.min(c.o, c.c));
+    ctx.fillStyle = col;
+    ctx.fillRect(cx - bodyW / 2, yTop, bodyW, Math.max(1.4, yBot - yTop));
+    sumTp += (c.h + c.l + c.c) / 3;
+    vwapPts.push([cx, yOf(sumTp / (i + 1))]);
+  }
+  if (vwapPts.length > 1) {
+    ctx.strokeStyle = pal.gold;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    vwapPts.forEach(([x, y], i) => { if (!i) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+    ctx.stroke();
+  }
+
+  // 70% Probability Cone Band
+  if (nowH && nowH.lo && !nowH.late) {
+    const x = xOf(nowH.window.split("-")[0]);
+    ctx.fillStyle = "rgba(167, 139, 250, 0.25)";
+    ctx.fillRect(x, yOf(nowH.hi), Math.max(6, cw * 1.4), Math.max(3, yOf(nowH.lo) - yOf(nowH.hi)));
+  }
+
+  if (hoverState.c5 !== null) {
+    const idx = Math.round((hoverState.c5 - padL) / cw - 0.5);
+    const c = today.find(k => { const [hh, mm] = k.t.split(":").map(Number); return ((hh * 60 + mm) - 555) / 5 === idx; });
+    if (c) {
+      const cx = xOf(c.t) + cw * 0.5;
+      ctx.save();
+      ctx.strokeStyle = pal.muted;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(cx, padT); ctx.lineTo(cx, H - padB); ctx.stroke();
+      ctx.restore();
+      setTxt("hoverHud", "5m " + c.t + "  O:" + c.o.toFixed(1) + "  H:" + c.h.toFixed(1) + "  L:" + c.l.toFixed(1) + "  C:" + c.c.toFixed(1) + " (" + sgn((c.c / c.o - 1) * 100) + "%)");
+    }
+  }
+}
+
+function drawCharts() {
+  if (activePage() !== "trade") return;
+  draw1mCanvas();
+  draw5mCanvas();
+}
+
+[["cv1m", "c1", draw1mCanvas], ["cv5m", "c5", draw5mCanvas]].forEach(([id, key, fn]) => {
+  const cv = $(id);
+  cv.addEventListener("pointermove", e => {
+    const r = cv.getBoundingClientRect();
+    hoverState[key] = e.clientX - r.left;
+    requestAnimationFrame(fn);
+  });
+  cv.addEventListener("pointerleave", () => {
+    hoverState[key] = null;
+    requestAnimationFrame(fn);
+  });
+});
+
+if (window.ResizeObserver) {
+  const ro = new ResizeObserver(() => requestAnimationFrame(drawCharts));
+  ro.observe($("canvasGrid"));
+} else {
+  window.addEventListener("resize", () => requestAnimationFrame(drawCharts));
+}
+
+// ================= SVG HELPERS (CONVICTION RING & EQUITY CURVE) =================
+function convictionRing(pct, sigTxt) {
+  const sz = 54, r = 21, c = 2 * Math.PI * r;
+  const svg = svgEl("svg", { viewBox: "0 0 " + sz + " " + sz, width: sz, height: sz });
+  const col = sigTxt === "BUY CALL" ? "var(--up)" : sigTxt === "BUY PUT" ? "var(--down)" : "var(--accent)";
+  svgEl("circle", { cx: 27, cy: 27, r: r, fill: "none", stroke: "var(--bg-0)", "stroke-width": 5 }, svg);
+  svgEl("circle", {
+    cx: 27, cy: 27, r: r, fill: "none", stroke: col, "stroke-width": 5,
+    "stroke-dasharray": ((pct / 100) * c).toFixed(1) + " " + c.toFixed(1),
+    "stroke-linecap": "round", transform: "rotate(-90 27 27)"
+  }, svg);
+  const t = svgEl("text", { x: 27, y: 31, "text-anchor": "middle", style: "font-size:12px;font-weight:850;fill:var(--ink)" }, svg);
+  t.textContent = pct + "%";
+  return svg;
+}
+
+function equityCurveSvg(pts, H = 76) {
+  const W = 420;
+  const svg = svgEl("svg", { viewBox: "0 0 " + W + " " + H, width: "100%", height: H });
+  if (!pts || pts.length < 2) return svg;
+  const vals = [0, ...pts.map(p => typeof p === "number" ? p : p.cum)];
+  const lo = Math.min(...vals), hi = Math.max(...vals), span = (hi - lo) || 1;
+  const y = v => H - 6 - ((v - lo) / span) * (H - 12);
+  const y0 = y(0);
+  svgEl("line", { x1: 2, x2: W - 2, y1: y0, y2: y0, stroke: "currentColor", "stroke-opacity": 0.2, "stroke-dasharray": "3,3" }, svg);
+  const coords = vals.map((v, i) => ((i / (vals.length - 1)) * (W - 8) + 4).toFixed(1) + "," + y(v).toFixed(1));
+  const col = vals[vals.length - 1] >= vals[0] ? "var(--up)" : "var(--down)";
+  svgEl("polygon", { points: "4," + y0.toFixed(1) + " " + coords.join(" ") + " " + (W - 4) + "," + y0.toFixed(1), fill: col, "fill-opacity": 0.14 }, svg);
+  svgEl("polyline", { fill: "none", stroke: col, "stroke-width": 1.9, points: coords.join(" ") }, svg);
+  return svg;
+}
+
+// ================= HORIZON CELLS =================
+function fill1mHorizonCell(cell) {
+  if (!cell) return;
+  clear(cell);
+  const R = scalp && (scalp.live || scalp.signal);
+  const top = el("div", "hz-top");
+  top.append(el("span", "hz-lbl", "1M · MICRO"), el("span", "sub mono", R ? R.bar : "—"));
+  cell.append(top);
+  if (!R) {
+    const trk = el("div", "prob-bar"); trk.append(el("div", "n", "Calibrating…"));
+    cell.append(trk);
+    return;
+  }
+  const u = Math.round(R.next1.p_up * 100), dn = 100 - u, wd = Math.min(74, Math.max(26, dn));
+  const bar = el("div", "prob-bar"), bd = el("div", "d", "▼ " + dn + "%"), bu = el("div", "u", "▲ " + u + "%");
+  bd.style.width = wd + "%"; bu.style.width = (100 - wd) + "%";
+  bar.append(bd, bu);
+  const ft = el("div", "hz-foot mono");
+  ft.append(el("span", null, "±" + R.next1.move_pts + "p typ"), el("span", cls(R.ev_best), R.best + " " + sgn(R.ev_best, 2) + "p"));
+  cell.append(bar, ft);
+}
+
+function horizonCell(h) {
+  const c = el("div", "hz-cell");
+  const top = el("div", "hz-top");
+  top.append(el("span", "hz-lbl", "5M · " + h.key), el("span", "sub mono", h.window));
+  c.append(top);
+  if (h.late) {
+    const bar = el("div", "prob-bar");
+    bar.append(el("div", "n", "Session Closed · 9:15 AM"));
+    c.append(bar);
+    return c;
+  }
+  const d = Math.round(h.p_down * 100), u = 100 - d, wd = Math.min(74, Math.max(26, d));
+  const bar = el("div", "prob-bar"), bd = el("div", "d", "▼ " + d + "%"), bu = el("div", "u", "▲ " + u + "%");
+  bd.style.width = wd + "%"; bu.style.width = (100 - wd) + "%";
+  if (h.key === "NOW") { bd.id = "nowD"; bu.id = "nowU"; }
+  bar.append(bd, bu); c.append(bar);
+
+  const meta = el("div", "hz-foot mono");
+  if (h.price !== undefined && h.price !== null) {
+    const lefts = Math.max(0, h.left_s - Math.round((Date.now() - fetchedAt) / 1000));
+    const nl = el("span", null, Math.floor(lefts / 60) + ":" + String(lefts % 60).padStart(2, "0") + " left");
+    nl.id = "nowline";
+    const ex = el("span", cls(h.exp_pts), sgn(h.exp_pts, 0) + "p · " + Math.round(h.lo) + "–" + Math.round(h.hi));
+    ex.id = "nowRange";
+    meta.append(nl, ex);
+  } else if (h.exp_pct !== undefined) {
+    meta.append(el("span", cls(h.exp_pts), "Exp " + sgn(h.exp_pts, 0) + "p"), el("span", null, Math.round(h.lo) + "–" + Math.round(h.hi)));
+  }
+  c.append(meta);
+  return c;
+}
+
+// ================= MONEY FLOW & OPTION DOM RENDERERS =================
+function renderFlow(Fl) {
+  const box = $("scalpFlow");
+  if (!box) return;
+  const fKey = JSON.stringify(Fl || null);
+  if (hashes.flow === fKey) return;
+  hashes.flow = fKey;
+  clear(box);
+
+  const head = el("div", "row-c");
+  head.append(
+    el("span", "win", "Money flow · live, every 5 s"),
+    el("span", "sub mono", Fl && Fl.age_s !== undefined
+      ? ("age " + Fl.age_s + "s · " + (Fl.recorded_days || 0) + "/" + (Fl.test_days || 15) + "d recorded")
+      : "NSE live hours 9:15–15:30")
+  );
+  box.append(head);
+  if (!Fl || (!Fl.windows && !(Fl.errors && Object.keys(Fl.errors).length))) {
+    box.append(el("div", "note", "Live 50-stock turnover & derivatives orderflow streams during NSE market hours."));
+    return;
+  }
+
+  const grid = el("div", "flow-cols");
+  const W = Fl.windows || {}, w5 = W["5m"] || {}, w30 = W["30m"] || {};
+
+  const c1 = el("div", "flow-card");
+  c1.append(el("div", "bar-title", "50-STOCK CASH TURNOVER"));
+  [["1m", "1m"], ["5m", "5m"], ["30m", "30m"]].forEach(([k, lb]) => {
+    const w = W[k]; if (!w) return;
+    const r = el("div", "row-c mono"); r.style.marginTop = "6px";
+    r.append(el("span", "sub", lb), el("span", cls(w.net_cr), sgn(w.net_cr) + " cr"));
+    c1.append(r, shareBar(w.buy_share));
+  });
+
+  const c2 = el("div", "flow-card");
+  if (Fl.obi !== undefined && Fl.obi !== null) {
+    c2.append(el("div", "bar-title", "FUTURES BOOK"), shareBar((Fl.obi + 1) / 2, "BID", "ASK"),
+      kvBox([["Depth", Math.round(Fl.tbq || 0) + "/" + Math.round(Fl.tsq || 0)], ["Basis", Fl.basis === null ? "—" : sgn(Fl.basis, 1) + "p"]]));
+  } else {
+    const bar = shareBar(w5.opt_call_share, "CALL", "PUT"); bar.style.margin = "6px 0";
+    c2.append(el("div", "bar-title", "ATM CALL vs PUT VOL"), bar,
+      kvBox([["30m Call %", w30.opt_call_share === null || w30.opt_call_share === undefined ? "—" : Math.round(w30.opt_call_share * 100) + "%"],
+             ["Walls", (Fl.call_wall ?? "—") + " / " + (Fl.put_wall ?? "—")]]));
+  }
+
+  const c3 = el("div", "flow-card");
+  c3.append(el("div", "bar-title", "OI WRITERS & BREADTH"));
+  const o30 = w30.oi_put_minus_call;
+  const kv3 = kvBox([
+    ["Put−Call ΔOI (30m)", o30 === undefined || o30 === null ? "—" : sgn(o30, 0), o30 > 0 ? "up" : o30 < 0 ? "down" : null],
+    ["Breadth", (Fl.adv ?? "—") + " ▲ / " + (Fl.dec ?? "—") + " ▼"],
+    ["Top Movers", (Fl.movers || []).slice(0, 2).map(m => m.sym + " " + sgn(m.pts, 1)).join(", ") || "—"]
+  ]);
+  kv3.style.marginTop = "6px";
+  c3.append(kv3);
+
+  const c4 = el("div", "flow-card"), L = Fl.lean || { label: "MIXED", votes: [] };
+  c4.append(el("div", "bar-title", "FLOW VERDICT"));
+  const verd = el("div", "win " + (L.label.startsWith("BUYERS") ? "up" : L.label.startsWith("SELLERS") ? "down" : "mut"), L.label);
+  verd.style.marginTop = "6px";
+  c4.append(verd);
+  const chips = el("div");
+  L.votes.forEach(x => chips.append(el("span", "chip " + (x.side === "BUY" ? "ok" : "bad"), x.what + ":" + x.side)));
+  c4.append(chips, el("div", "note", "Not tested yet — recorded for walk-forward `flow-test`."));
+
+  grid.append(c1, c2, c3, c4);
+  box.append(grid);
+}
+
+function renderOptionsPage(D) {
+  const O = D && D.chain;
+  const R = D && (D.live || D.signal);
+  if (O && O.atm) {
+    setTxt("hdrStrad", O.straddle ? ("₹" + O.straddle + " (±" + O.implied_move_pct + "%)") : "—");
+    setTxt("optKpiAtm", "ATM " + O.atm);
+    setTxt("optKpiExp", "Expiry " + (O.expiry || "—") + (O.expiry_today ? " · 0-DTE" : "") + (O.cached ? " · Last Close" : ""));
+    setTxt("optKpiStrad", O.straddle ? ("₹" + O.straddle) : "—");
+    setTxt("optKpiMove", "CE ₹" + (O.ce ?? "—") + " · PE ₹" + (O.pe ?? "—") + (O.implied_move_pct ? " (±" + O.implied_move_pct + "%)" : ""));
+    setTxt("optKpiPcr", (O.pcr ?? "—") + " / " + (O.atm_iv ?? "—") + "%");
+    setTxt("optKpiCost", "Round-trip cost: " + (O.cost_pts ?? "—") + "p (spread " + (O.spread_pts ?? "—") + "p)");
+    setTxt("optKpiWalls", (O.call_wall ?? "—") + " / " + (O.put_wall ?? "—"));
+    setTxt("optKpiPain", "Max Pain " + (O.max_pain ?? O.atm) + (O.iv_skew !== null && O.iv_skew !== undefined ? " · Skew " + sgn(O.iv_skew, 1) + "%" : ""));
+    setTxt("domStamp", O.cached ? ("Close " + (O.date || "") + " " + (O.time || "")) : ("Live · " + (O.age_s ?? 0) + "s ago"));
+  } else {
+    setTxt("domStamp", "STANDBY");
+  }
+
+  if (activePage() !== "options") return;
+  renderFlow(D && D.flow);
+
+  const dKey = JSON.stringify([O || null, R && R.best]);
+  if (hashes.dom === dKey) return;
+  hashes.dom = dKey;
+
+  const domBox = clear($("domChainBox"));
+  if (!O || !O.atm) {
+    domBox.append(el("div", "sub", O && O.error ? "NSE Chain: " + O.error : "Option chain & OI walls populate automatically from NSE."));
+    return;
+  }
+
+  if (O.greeks) {
+    const side = (R && R.best) || "CALL";
+    const G = O.greeks[side] || O.greeks.CALL;
+    if (G) {
+      domBox.append(el("div", "sub", "Black-Scholes Greeks for ATM " + O.atm + " " + side + " (IV " + (O.atm_iv ?? "—") + "%):"));
+      const gr = el("div", "greeks-row mono");
+      [["DELTA (Δ)", G.signed_delta], ["GAMMA (Γ)", G.gamma], ["THETA / HR (Θ)", G.theta_hr], ["VEGA (ν)", G.vega]].forEach(([k, v]) => {
+        const c = el("div", "g-card"); c.append(el("div", "gk", k), el("div", "gv", String(v))); gr.append(c);
+      });
+      domBox.append(gr);
+    }
+  }
+
+  if (O.ladder && O.ladder.length) {
+    const wrap = el("div", "table-scroll");
+    const tbl = el("table", "mono"), thead = el("thead"), hd = el("tr"), tb = el("tbody");
+    ["CE OI", "CE ₹", "STRIKE", "PE ₹", "PE OI"].forEach((x, i) => hd.append(el("th", i === 2 ? "" : "r", x)));
+    thead.append(hd); tbl.append(thead);
+    const maxOi = Math.max(1, ...O.ladder.map(r => Math.max(r.ce_oi, r.pe_oi)));
+    O.ladder.forEach(r => {
+      const tr = el("tr", r.strike === O.atm ? "atm-row" : "");
+      const cOi = el("td", "r"), b1 = el("div", "oi-meter");
+      b1.style.background = "var(--down)"; b1.style.width = Math.round(r.ce_oi / maxOi * 100) + "%"; b1.style.marginLeft = "auto";
+      cOi.append(el("div", null, (r.ce_oi / 1000).toFixed(0) + "k"), b1);
+
+      const pOi = el("td", "r"), b2 = el("div", "oi-meter");
+      b2.style.background = "var(--up)"; b2.style.width = Math.round(r.pe_oi / maxOi * 100) + "%";
+      pOi.append(el("div", null, (r.pe_oi / 1000).toFixed(0) + "k"), b2);
+
+      tr.append(cOi, el("td", "r up", r.ce_ltp ? r.ce_ltp.toFixed(1) : "—"), el("td", null, String(r.strike)),
+                el("td", "r down", r.pe_ltp ? r.pe_ltp.toFixed(1) : "—"), pOi);
+      tb.append(tr);
+    });
+    tbl.append(tb); wrap.append(tbl);
+    domBox.append(wrap);
+  } else {
+    domBox.append(kvBox([
+      ["Near-ATM Call ΔOI", sgn(O.near_call_oi_chg || 0, 0)],
+      ["Near-ATM Put ΔOI", sgn(O.near_put_oi_chg || 0, 0)],
+      ["Call Wall / Put Wall", O.call_wall + " / " + O.put_wall]
+    ]));
+  }
+}
+
+// ================= SCALPER ENGINE RENDER (INCREMENTAL, ZERO BUTTON WIPE) =================
+function statLine(lab, st) {
+  if (!st || !st.trades) return el("div", "sub", lab + ": 0 trades");
+  const d = el("div", "mono"); d.style.margin = "4px 0";
+  const pf = st.profit_factor !== undefined ? " · PF " + st.profit_factor : "";
+  d.append(
+    el("span", "win", lab + ": "),
+    el("span", "sub", st.days + "d · " + st.trades + " tr · win " + st.win_pct + "%" + pf + " · "),
+    el("span", cls(st.avg_pts), sgn(st.avg_pts) + "p/tr"),
+    el("span", "sub", " · "),
+    el("span", cls(st.rs_per_day), money(st.rs_per_day) + "/d")
+  );
+  return d;
+}
+
+function updateDegradedBanner(D) {
+  const b = $("degradedBanner");
+  if (!b) return;
+  const reasons = [];
+  const fg = D && D.feed_gate;
+  const dr = D && D.drift;
+  if (fg && fg.degraded && fg.reasons && fg.reasons.length) {
+    reasons.push("FEED BLOCK: " + fg.reasons.join(" · "));
+  }
+  if (dr && dr.shadow_active && dr.reasons && dr.reasons.length) {
+    reasons.push("DRIFT SHADOW MODE: " + dr.reasons.join(" · "));
+  }
+  if (healthData && healthData.degraded && healthData.degraded_reasons) {
+    healthData.degraded_reasons.forEach(r => { if (!reasons.some(x => x.includes(r))) reasons.push(r); });
+  }
+  if (reasons.length) {
+    b.classList.add("on");
+    clear(b);
+    b.append(el("span", null, "⚠ DEGRADED / SAFETY BLOCK ACTIVE — " + reasons.join(" | ")),
+             el("span", "sub mono", "New execution scalps blocked · Open stops remain active"));
+  } else {
+    b.classList.remove("on");
+  }
+}
+
+function renderPracticeQuarantine(D) {
+  const PR = D && D.practice;
+  if (!PR) return;
+  document.querySelectorAll("#practiceModeBar button").forEach(b => {
+    const mk = b.dataset.pm;
+    b.classList.toggle("on", (mk === "off" && !PR.on) || (PR.on && PR.mode === mk));
+  });
+  const pb = clear($("practiceBody"));
+  if (PR.on) {
+    pb.append(el("div", "sub", PR.tested || ""));
+    if (PR.check && PR.check.checks) {
+      const ck = el("div"); ck.style.marginTop = "6px";
+      PR.check.checks.forEach(x => ck.append(el("span", "chip " + (x.info ? "none" : x.ok ? "ok" : "bad"), (x.info ? "ⓘ " : x.ok ? "✓ " : "✗ ") + x.name + ": " + x.detail)));
+      pb.append(ck);
+    }
+    if (PR.position) {
+      const Q = PR.position, card = el("div", "live-pos-card on");
+      const qh = el("div", "row-c");
+      qh.append(
+        el("span", "win " + (Q.side === "CALL" ? "up" : "down"), "PRACTICE " + Q.side + " · " + Q.lots + " lot" + (Q.lots > 1 ? "s" : "") + " (RESEARCH)"),
+        el("span", "mono " + cls(Q.rs), money(Q.rs) + " (" + sgn(Q.option_pts, 1) + "p)")
+      );
+      const qc = el("button", "btn flat sm", "Close Research Position");
+      qc.onclick = () => scalpAction({ action: "close", book: "practice" });
+      qh.append(qc);
+      card.append(qh);
+      pb.append(card);
+    }
+  } else {
+    pb.append(el("div", "sub", "Research practice telemetry paused."));
+  }
+  const pLed = clear($("practiceLedgerBox"));
+  const tp = (D.today || {}).practice;
+  if (tp) {
+    pLed.append(el("div", "sub mono", "Research-only log today: " + tp.trades + " tr (" + tp.wins + "W, PF " + (tp.profit_factor ?? "—") + ") · " + money(tp.rs)));
+  }
+}
+
+function renderPortfolioTable(port, targetEl) {
+  if (!targetEl || !port || !port.books) return;
+  clear(targetEl);
+  const summary = kvBox([
+    ["Execution Net Today", money(port.net_today_rs) + " (cap −₹" + Math.round(port.capital * 0.03).toLocaleString("en-IN") + ")", cls(port.net_today_rs)],
+    ["Open Stop Risk", "₹" + Math.round(port.open_risk_rs).toLocaleString("en-IN") + " / ₹" + Math.round(port.capital * 0.05).toLocaleString("en-IN")],
+    ["Option Premium Outlay", "₹" + Math.round(port.option_prem_rs).toLocaleString("en-IN") + " / ₹" + Math.round(port.capital * 0.35).toLocaleString("en-IN")],
+    ["Directional Count", port.call_exposure_count + " CALL · " + port.put_exposure_count + " PUT (max 2/side)"]
+  ]);
+  targetEl.append(summary);
+  const rows = Object.entries(port.books).map(([k, v]) => ({ k, ...v }));
+  const tbl = table([
+    ["Book", r => r.k + (r.research_only ? " (research)" : "")],
+    ["Scope", r => r.execution ? "EXECUTION" : "TELEMETRY", r => r.execution ? "up" : "mut"],
+    ["Open", r => r.open_count || 0],
+    ["Open Risk ₹", r => Math.round(r.open_risk_rs || 0).toLocaleString("en-IN")],
+    ["Today P&L ₹", r => money(r.realised_today_rs || 0), r => cls(r.realised_today_rs || 0)]
+  ], rows);
+  tbl.style.marginTop = "8px";
+  targetEl.append(tbl);
+}
+
+function renderScalp() {
+  const D = scalp;
+  if (!D) return;
+  const M = D.model || {}, R = D.live || D.signal, C = D.signal;
+  const P = D.position;
+
+  updateDegradedBanner(D);
+  $("posDot").classList.toggle("show", !!P);
+  if (R) {
+    const costDisp = R.live_cost_pts !== undefined ? R.live_cost_pts : R.cost_pts;
+    setTxt("hdrRegime", R.regime || "—", "hm-v mono " + (R.regime === "UP" ? "up" : R.regime === "DOWN" ? "down" : R.regime === "VOLATILE" ? "warn-txt" : ""));
+    if (R.vwap) {
+      const dv = R.price - R.vwap;
+      setTxt("hdrVwap", sgn(dv, 1) + "p", "hm-v mono " + cls(dv));
+    }
+    setTxt("hdrAtr", R.atr_pts + "p / " + costDisp + "p");
+  }
+  updateStatusPill();
+
+  const sigNow = C ? C.signal : "WAIT";
+  if (C && C.bar && C.bar !== lastConfKey) {
+    if (lastConfKey && (C.signal === "BUY CALL" || C.signal === "BUY PUT")) beep(C.signal === "BUY CALL" ? 880 : 480, 0.12);
+    lastConfKey = C.bar;
+  }
+
+  renderOptionsPage(D);
+  if (activePage() === "model") {
+    renderQuantProof(M);
+    renderPracticeQuarantine(D);
+  }
+  if (activePage() === "ops") renderOpsPage();
+  if (activePage() !== "trade") return;
+
+  const infStats = (metrics.latency_ms && metrics.latency_ms.inference) || {};
+  const latTxt = infStats.p50_ms !== null && infStats.p50_ms !== undefined
+    ? (" · inf p50 " + infStats.p50_ms + "ms / p99 " + infStats.p99_ms + "ms")
+    : (R && R.latency_ms !== undefined ? (" · inf " + R.latency_ms.toFixed(1) + "ms") : "");
+  setTxt("scalpStatus", (D.open ? "LIVE" : "Last Session") + " · " + (D.history_days || 0) + "d" + latTxt);
+  const driftShadow = D.drift && D.drift.shadow_active;
+  setTxt("ticketMeta", !M.ok ? "CALIBRATING" : driftShadow ? "SHADOW (DRIFT)" : (D.config_id || M.version || "s1-v3"));
+
+  draw1mCanvas();
+  fill1mHorizonCell($("hz1mCell"));
+  renderArmedDrawer();
+
+  // Persistent Order Ticket update
+  $("ticketBody").className = "ticket-body" + (sigNow === "BUY CALL" ? " sig-call" : sigNow === "BUY PUT" ? " sig-put" : "");
+  const barTag = C ? ((C.session_date && !D.open ? C.session_date + " " : "") + C.bar) : "STANDBY";
+  setTxt("sigBarLabel", D.open ? ("SIGNAL · " + barTag) : ("LAST CLOSE · " + barTag));
+  setTxt("sigMainText", M.ok ? (driftShadow ? "SHADOW WAIT" : sigNow) : "CALIBRATING", "sig-main " + (sigNow === "BUY CALL" ? "up" : sigNow === "BUY PUT" ? "down" : "wait"));
+  const evShow = R ? (R.ev_live !== undefined ? R.ev_live : R.ev_best) : null;
+  setTxt("sigEvLine", !M.ok ? (M.reason || D.status || "Training…") : R ? (R.best + " Live EV " + sgn(evShow, 2) + "p (" + money(R.ev_rs_lot) + "/lot)") : "—");
+
+  const conv = (R && R.conviction) || 50;
+  const rKey = conv + "|" + sigNow;
+  if (hashes.ring !== rKey) {
+    hashes.ring = rKey;
+    clear($("sigRingWrap")).append(convictionRing(conv, sigNow));
+  }
+
+  // Pre-Entry Quality Score & Live Executable Quote bar
+  const qBox = clear($("qualityBox"));
+  if (R && R.quality) {
+    const Q = R.quality, qOk = Q.ok;
+    const qr = el("div", "row-c mono");
+    qr.append(el("span", "sub", "Entry Quality Score (min " + Q.min_score + ")"),
+              el("span", qOk ? "up" : "warn-txt", Q.score + " / 100"));
+    const mtr = el("div", "qual-meter"), fl = el("div", "qual-fill");
+    fl.style.width = Math.min(100, Math.max(4, Q.score)) + "%";
+    fl.style.background = qOk ? "var(--up)" : "var(--warn)";
+    mtr.append(fl);
+    qBox.append(qr, mtr);
+    if (R.quote && R.quote.bid) {
+      qBox.append(el("div", "note mono", "ATM " + R.quote.strike + " " + R.quote.leg + " Bid/Ask ₹" + R.quote.bid + "/" + R.quote.ask + " · Spd " + R.quote.spread_pts + "p · All-in " + R.quote.live_cost_pts + "p"));
+    }
+  }
+
+  const prevEl = $("sigLivePreview");
+  if (D.live && D.live !== C) {
+    prevEl.style.display = "block";
+    const lev = D.live.ev_live !== undefined ? D.live.ev_live : D.live.ev_best;
+    setTxt(prevEl, "Tick preview (" + D.live.time + "): " + D.live.best + " " + sgn(lev, 2) + "p · " + D.live.signal);
+  } else {
+    prevEl.style.display = "none";
+  }
+
+  const whyBox = clear($("sigWhyChips"));
+  if (C && C.why && C.why.length) {
+    C.why.forEach(w => whyBox.append(el("span", "chip " + (w.includes("STALE") || w.includes("DRIFT") || w.includes("REJECT") ? "bad" : "warn"), w)));
+  }
+
+  const cd = D.manual_cooldown_s || 0;
+  const feedBlocked = D.feed_gate && D.feed_gate.market_open && !D.feed_gate.ok;
+  $("btnBuyCall").disabled = !!P || !M.ok || cd > 0 || feedBlocked;
+  $("btnBuyPut").disabled = !!P || !M.ok || cd > 0 || feedBlocked;
+  $("btnFlatten").disabled = !P;
+  setTxt("txtBuyCall", cd > 0 ? ("COOLDOWN " + cd + "s") : "ARM CALL");
+  setTxt("txtBuyPut", cd > 0 ? ("COOLDOWN " + cd + "s") : "ARM PUT");
+  setTxt("lblBuyCall", R ? ("Win " + Math.round(R.sides.CALL.p_win * 100) + "% · [C]") : "[C]");
+  setTxt("lblBuyPut", R ? ("Win " + Math.round(R.sides.PUT.p_win * 100) + "% · [P]") : "[P]");
+  $("btnTrail").className = "btn" + (D.trail ? " active" : "");
+  setTxt("btnTrail", D.trail ? "🔒 Trail Profit-Lock ON" : "🔓 Trail OFF");
+
+  // Open Position Live HUD
+  const pCard = $("openPosCard");
+  pCard.classList.toggle("on", !!P);
+  if (P) {
+    const fillTag = P.fill_ratio && P.fill_ratio < 1 ? " (PARTIAL " + Math.round(P.fill_ratio * 100) + "%)" : "";
+    setTxt("posSideTitle", P.kind.toUpperCase() + " " + P.side + " × " + P.lots + "L" + fillTag, "win " + (P.side === "CALL" ? "up" : "down"));
+    setTxt("posPnlTitle", money(P.rs) + " (" + sgn(P.option_pts, 1) + "p)", "mono win " + cls(P.rs));
+    clear($("posSpecs")).append(kvBox([
+      ["Entry → Tgt / Stop", P.entry + " → " + P.target + " / " + P.stop + (P.trailed ? " 🔒" : "")],
+      ["MFE / MAE / Hold", "+" + (P.mfe_pts ?? 0) + "p / " + (P.mae_pts ?? 0) + "p · til " + P.exit_by.slice(11, 16)]
+    ]));
+  }
+
+  // Bracket Specs & Alpha Drivers
+  const spBox = clear($("ticketSpecs")), drBox = clear($("ticketDrivers"));
+  if (R && R.setup) {
+    const st = R.setup;
+    spBox.append(kvBox([
+      ["Target (" + (st.rr || "1.7") + "R)", "Nifty +" + st.target_pts + "p (+" + st.target_opt + " opt pts)", "up"],
+      ["Stop Loss", "Nifty −" + st.stop_pts + "p (−" + st.stop_opt + " opt pts)", "down"],
+      ["Max Hold / Cost", st.hold + "m · " + (R.live_cost_pts ?? R.cost_pts) + "p (" + R.cost_src + ")"]
+    ]));
+    if (R.drivers && R.drivers.length) {
+      drBox.append(el("div", "bar-title", "TOP ALPHA DRIVERS"));
+      R.drivers.slice(0, 4).forEach(dr => {
+        const row = el("div", "drv-row"), trk = el("div", "drv-bar"), fl = el("div", "drv-fill");
+        fl.style.width = Math.min(100, Math.round(Math.abs(dr.impact) * 45)) + "%";
+        fl.style.background = dr.impact >= 0 ? "var(--up)" : "var(--down)";
+        trk.append(fl);
+        row.append(el("span", "sub", dr.name), el("span", "mono " + cls(dr.impact), sgn(dr.impact, 2) + "p"), trk);
+        drBox.append(row);
+      });
+    }
+  }
+
+  // Compact Live Tick Tape
+  const tapeBox = clear($("tapeFeed"));
+  const tape = D.tape || [];
+  if (!tape.length) {
+    tapeBox.append(el("div", "sub", "Waiting for index ticks…"));
+  } else {
+    tape.slice(0, 10).forEach(tk => {
+      const r = el("div", "tape-line");
+      r.append(el("span", "mut", tk.t), el("span", cls(tk.d), tk.p.toFixed(2)), el("span", cls(tk.d), tk.d ? sgn(tk.d, 2) : "·"));
+      tapeBox.append(r);
+    });
+  }
+
+  // Execution-Only Ledger (Practice strictly quarantined off execution desk)
+  const T = D.today || {};
+  const lKey = JSON.stringify([T, D.portfolio]);
+  if (hashes.ledger !== lKey) {
+    hashes.ledger = lKey;
+    const lp = clear($("lt-paper"));
+    const A = T.account || { capital: 100000, risk_pct: 3, premium_pct: 25, lot: 65 };
+    const head = el("div", "row-c");
+    head.append(
+      el("span", "win", "Paper scalps · ₹" + Math.round(A.capital).toLocaleString("en-IN") + " capital"),
+      el("span", "sub mono", "Risk ≤ " + A.risk_pct + "% · Prem ≤ " + A.premium_pct + "% · Lot " + A.lot + " · Realistic Bid/Ask+Γ/Θ")
+    );
+    lp.append(head);
+
+    $("btnClearManual").style.display = T.manual ? "inline-flex" : "none";
+
+    let anyBook = false;
+    ["signal", "manual", "shadow"].forEach(k => {
+      const t = T[k]; if (!t) return;
+      anyBook = true;
+      const lab = k === "signal" ? "Verified Signals (Execution)" : k === "manual" ? "Confirmed Manual (Execution)" : "Shadow Telemetry (Zero Capital)";
+      const sec = el("div"); sec.style.marginTop = "10px";
+      const r = el("div", "row-c mono");
+      r.append(
+        el("span", "win", lab + ": " + t.trades + " trades (" + t.wins + "W, PF " + (t.profit_factor ?? "—") + ")"),
+        el("span", cls(t.rs), "Today " + money(t.rs) + " (" + sgn(t.pct) + "%) · Balance ₹" + Math.round(t.balance).toLocaleString("en-IN"))
+      );
+      sec.append(r);
+      if (t.last && t.last.length) {
+        sec.append(table(
+          [["Side", x => x.side, x => x.side === "CALL" ? "up" : "down"], ["In", x => x.entry_time], ["Out", x => x.exit_time],
+           ["Exit", x => x.reason], ["Lots", x => x.lots], ["Opt Pts", x => sgn(x.option_pts, 1), x => cls(x.option_pts)],
+           ["P&L ₹", x => money(x.rs), x => cls(x.rs)], ["Balance ₹", x => Math.round(x.balance).toLocaleString("en-IN")]],
+          t.last.slice(0, 8)
+        ));
+      }
+      lp.append(sec);
+    });
+    if (!anyBook && !P) lp.append(el("div", "sub", "No execution paper scalps closed yet today."));
+    renderPortfolioTable(D.portfolio, $("lt-portfolio"));
+  }
+}
+
+function renderQuantProof(M) {
+  const box = $("quantScalpProof");
+  if (!box || !M || !M.ok) return;
+  const pKey = M.trained + "|" + M.days + "|" + (M.config_id || "");
+  if (hashes.proof === pKey) return;
+  hashes.proof = pKey;
+  clear(box);
+  const rp = M.report || {}, val = M.validation || {}, bias = rp.bias_audit || {};
+  const hd = el("div", "row-c");
+  hd.append(
+    el("span", "win", "Setup " + M.setup.tx + "× / " + M.setup.ts + "× ATR · Hold " + M.setup.hold + "m · EV ≥ " + sgn(M.thr, 2) + "p"),
+    el("span", "chip " + (M.gate.ok ? "ok" : "warn"), M.gate.ok ? "EDGE PROVEN" : "SHADOW GATE")
+  );
+  box.append(hd);
+  if (M.config_id) box.append(el("div", "note mono", "Config Fingerprint: " + M.config_id + " | Purged " + (val.purge_bars ?? 30) + " bars · Embargo " + (val.embargo_days ?? 1) + "d"));
+  box.append(statLine("Selection", rp.selection), statLine("Untouched Holdout", rp.holdout));
+  if (rp.forced && rp.forced.trades) box.append(statLine("Unfiltered Baseline", rp.forced));
+  if (bias.n_trials) {
+    const ci = bias.holdout_ci95_pts || [0, 0];
+    const bCard = kvBox([
+      ["Grid Trials Audited", String(bias.n_trials) + " setups × thresholds"],
+      ["Deflated Sharpe Prob (DSR)", String(bias.dsr_prob ?? "—") + " (SR " + (bias.sr_per_trade ?? "—") + " vs hurdle " + (bias.sr0_hurdle ?? "—") + ")"],
+      ["Backtest Overfitting (PBO)", (bias.pbo_pct ?? "—") + "%"],
+      ["Holdout Bootstrap 95% CI", "[" + sgn(ci[0], 2) + "p, " + sgn(ci[1], 2) + "p] · P(>0)=" + (bias.boot_prob_pos ?? "—"), cls(ci[0])]
+    ]);
+    bCard.style.marginTop = "8px";
+    box.append(bCard);
+  }
+  if (rp.holdout_curve && rp.holdout_curve.length > 1) box.append(equityCurveSvg(rp.holdout_curve, 80));
+  box.append(el("div", "note", M.gate.why));
+  if (rp.by_regime) {
+    const rt = table(
+      [["Regime", r => r[0]], ["Trades", r => r[1].trades || 0], ["Win %", r => r[1].trades ? r[1].win_pct + "%" : "—"],
+       ["PF", r => r[1].profit_factor ?? "—"], ["Avg Pts", r => r[1].trades ? sgn(r[1].avg_pts) : "—", r => cls(r[1].avg_pts || 0)]],
+      Object.entries(rp.by_regime)
+    );
+    rt.style.marginTop = "10px";
+    box.append(rt);
+  }
+}
+
+// ================= 5-MINUTE, ADVISOR, BOT & MACRO RENDER =================
+function updateStatusPill() {
+  const pill = $("statusPill");
+  const isOpen = state && state.status === "market open";
+  const hasErr = state && state.error;
+  const gateTxt = scalp && scalp.model && scalp.model.ok ? (scalp.model.gate && scalp.model.gate.ok ? " · PROVEN" : " · SHADOW") : "";
+  pill.className = "status-pill mono " + (hasErr ? "err" : isOpen ? "live" : "");
+  setTxt("status", (state ? state.status : "connecting…") + gateTxt);
+}
+
+function render() {
+  const S = state && state.struct;
+  updateStatusPill();
+  const er = $("error");
+  if (state && state.error) { er.style.display = "block"; er.textContent = "Feed warning: " + state.error; }
+  else er.style.display = "none";
+
+  renderBot();
+  renderHealth(S);
+  if (!S) return;
+
+  const nowH = S.horizons.find(h => h.key === "NOW");
+  const hasLive = nowH && nowH.price !== undefined && nowH.price !== null;
+  if (!live.price) {
+    setTxt("price", (hasLive ? nowH.price : S.close).toFixed(1));
+    const pc = hasLive ? nowH.so_far_pct : S.candle_pct;
+    setTxt("chg", sgn(pc) + "%", "spot-chg mono " + cls(pc));
+  }
+
+  // Horizon strip on Scalper page
+  const hz = clear($("horizons"));
+  const scCell = el("div", "hz-cell");
+  scCell.id = "hz1mCell";
+  fill1mHorizonCell(scCell);
+  hz.append(scCell);
+  S.horizons.forEach(h => hz.append(horizonCell(h)));
+
+  draw5mCanvas();
+
+  // 30-Min Advisor on Options page
+  const o = clear($("optionAdvisor"));
+  if (S.option) {
+    const O = S.option;
+    const r1 = el("div", "row-c");
+    r1.append(
+      el("span", "win " + (O.lean === "CALL" ? "up" : "down"), "30-Min Lean: " + O.lean + " (" + Math.round(O.prob * 100) + "%)"),
+      el("span", "chip " + (O.verdict === "NO TRADE" ? "warn" : O.lean), O.verdict)
+    );
+    o.append(r1, el("div", "sub", O.strength));
+    if (O.verdict === "NO TRADE" && O.reasons && O.reasons.length) {
+      const w = el("div"); w.style.marginTop = "6px";
+      O.reasons.forEach(r => w.append(el("span", "chip none", r)));
+      o.append(w);
+    }
+    if (O.vote) {
+      o.append(el("div", "note mono", "Checklist: " + O.vote.call + " CALL · " + O.vote.put + " PUT · " + O.vote.neutral + " neutral | Gain " + O.gain + "p vs Cost " + O.cost + "p"));
+    }
+  }
+  renderPosition30(S);
+  renderOvernight();
+
+  // Patterns & Key Levels on Macro page
+  const pt = clear($("patterns")), P = S.patterns;
+  if (P) {
+    pt.append(el("div", "sub mono", "Supertrend: " + P.supertrend + " · MACD: " + P.macd + " · Stoch: " + P.stoch + " · " + P.orb));
+    const pw = el("div"); pw.style.marginTop = "6px";
+    if (!P.patterns.length) pw.append(el("span", "sub", "No candle reversal pattern on last 5m bar"));
+    P.patterns.forEach(x => pw.append(el("span", "chip " + (x.side === "-" ? "none" : x.side), x.name)));
+    pt.append(pw);
+    const lt = table([["Key Level", l => l.name], ["Price", l => Math.round(l.price)], ["Dist", l => sgn(l.dist_pct) + "%", l => cls(l.dist_pct)]], P.levels || []);
+    lt.style.marginTop = "10px";
+    pt.append(lt);
+  }
+
+  // Quant Page: 5m Skill & Drivers
+  const sk = clear($("skill"));
+  sk.append(table(
+    [["Horizon", r => r.h], ["Verdict", r => r.verdict], ["Brier Skill", r => sgn(r.skill_pct, 1) + "%", r => cls(r.skill_pct)], ["Hit Rate", r => r.acc + "% vs " + r.acc_base + "%"]],
+    S.skill || []
+  ));
+  sk.append(el("div", "note", "70% cone held " + (S.range_hit ?? "—") + "% of unseen 5m candles."));
+  if (state.live) sk.append(el("div", "note", state.live));
+  if (scalp && scalp.model) renderQuantProof(scalp.model);
+
+  const dv = clear($("drivers"));
+  (S.drivers || []).forEach(d => {
+    const r = el("div", "row-c"); r.style.padding = "5px 0"; r.style.borderBottom = "1px solid var(--border)";
+    r.append(el("span", null, d.name), el("span", "mono " + (d.dir === "UP" ? "up" : "down"), sgn(d.value) + " " + (d.dir === "UP" ? "▲" : "▼")));
+    dv.append(r);
+  });
+
+  setTxt("view", S.view ? (S.view.regime + " (" + S.view.score + ") @ " + S.view.at) : "standby");
+
+  // Global Macro Matrix
+  const g = clear($("global"));
+  if ((S.global || []).length) {
+    g.append(table(
+      [["Asset", r => r.name], ["30m", r => sgn(r.m30) + "%", r => cls(r.m30)],
+       ["24h", r => r.m24 === null ? "—" : sgn(r.m24) + "%", r => r.m24 === null ? "mut" : cls(r.m24)],
+       ["Last", r => r.last, () => "mut"]],
+      S.global
+    ));
+  } else g.append(el("div", "sub", "Global quotes unavailable"));
+
+  // Single Unified News Wire (zero duplicate lists)
+  const n = S.news || {}, ns = clear($("newsSum")), nl = clear($("news"));
+  if (n.n) {
+    ns.append(el("div", "mono sub", n.n + " stories (6h): +" + n.call + " CALL / −" + n.put + " PUT · Tilt: " + n.tilt));
+    n.items.forEach(i => {
+      const li = el("li");
+      li.append(el("span", "chip " + (i.side === "-" ? "none" : i.side), i.side === "-" ? "—" : i.side), el("span", "sub mono", i.age + "m"));
+      const b = el("div"), a = i.link ? el("a", null, i.title) : el("span", null, i.title);
+      if (i.link) { a.href = i.link; a.target = "_blank"; a.rel = "noopener noreferrer"; }
+      b.append(a, el("div", "news-src", i.source));
+      li.append(b);
+      nl.append(li);
+    });
+  } else {
+    ns.append(el("div", "sub", "No recent market headlines"));
+  }
+}
+
+function renderPosition30(S) {
+  const P = S.position;
+  $("pos30Btns").style.display = P ? "none" : "grid";
+  const box = clear($("position30Card"));
+  if (!P) return;
+  const card = el("div", "live-pos-card on");
+  const top = el("div", "row-c");
+  top.append(el("span", "win " + (P.action === "HOLD" ? "up" : "down"), "30m " + P.side + ": " + P.action), el("span", "sub mono", P.time_left_min + "m left"));
+  card.append(top, el("div", "sub", P.why), kvBox([["Est. Option Move", sgn(P.est_option_pts, 1) + "p", cls(P.est_option_pts)], ["Target / Stop", P.target + " / " + P.stop]]));
+  const c = el("button", "btn flat", "Close 30m Tracker"); c.style.marginTop = "8px"; c.style.width = "100%";
+  c.onclick = () => post30m({ action: "close" });
+  card.append(c);
+  box.append(card);
+}
+
+function renderOvernight() {
+  const o = clear($("overnight")), O = state && state.overnight;
+  if (!O) {
+    o.append(el("div", "sub", state && state.overnight_error ? state.overnight_error : "Overnight carry model runs from 3:00 PM IST."));
+    return;
+  }
+  o.append(
+    el("div", "sig-main " + (O.verdict === "NO OVERNIGHT" ? "mut" : O.verdict === "CALL" ? "up" : "down"), O.verdict + " (" + O.side + " " + Math.round(O.prob * 100) + "%)"),
+    el("div", "sub", O.strength),
+    kvBox([
+      ["Next Session", O.next_session + " (" + O.nights + "d)"],
+      ["Open Gap Down%", Math.round(O.gap.p_down * 100) + "% (" + O.gap.lo + "–" + O.gap.hi + ")"],
+      ["Next Close Down%", Math.round(O.close.p_down * 100) + "% (" + O.close.lo + "–" + O.close.hi + ")"],
+      ["Gain vs Cost+θ", O.gain + "p vs " + O.cost + "p", cls(O.gain - O.cost)]
+    ])
+  );
+  (O.reasons || []).forEach(r => o.append(el("span", "chip warn", r)));
+}
+
+function renderBot() {
+  const B = state && state.bot, owner = state && state.bot_owner;
+  setTxt("botStatus", owner || "starting…");
+  if (!B) return;
+  setTxt("botKpiPnl", money(B.realised_today) + " / " + money(B.unrealised), "v mono " + cls(B.realised_today + B.unrealised));
+  setTxt("botKpiSafety", (B.kill_switch ? "KILL ON" : "Kill OK") + " · " + (B.risk_lock ? "LOCKED" : "Risk OK"), "v mono " + ((B.kill_switch || B.risk_lock) ? "down" : "up"));
+
+  const bp = clear($("botPositions"));
+  if (!B.positions.length && !B.options.length) bp.append(el("div", "sub", "No open swing or paper option positions."));
+  if (B.positions.length) bp.append(table([["Stock", r => r.symbol], ["Qty", r => r.qty], ["Entry", r => r.entry], ["Now", r => r.price ? r.price.toFixed(2) : "—"], ["Stop", r => r.stop], ["Target", r => r.target], ["P&L", r => money(r.unrealised), r => cls(r.unrealised)]], B.positions));
+  if (B.options.length) bp.append(table([["Option", r => r.name], ["Qty", r => r.qty], ["Entry", r => r.entry], ["Stop", r => r.stop], ["Target", r => r.target]], B.options));
+
+  const tr = clear($("botTrades"));
+  if (!B.trades.length) tr.append(el("div", "sub", "No closed swing trades recorded yet."));
+  else tr.append(table([["Symbol", r => r.symbol], ["Qty", r => r.qty], ["Entry", r => r.entry], ["Exit", r => r.exit], ["Reason", r => String(r.reason || "").slice(0, 22)], ["P&L", r => money(r.pnl), r => cls(r.pnl)]], B.trades));
+
+  const bd = clear($("botDecisions"));
+  if (B.decisions.length) bd.append(table([["Time", r => r.time], ["Score", r => r.score], ["Regime", r => r.regime], ["Outcome", r => r.outcome.slice(0, 64)]], B.decisions.slice(0, 8)));
+}
+
+function renderHealth(S) {
+  const H = state && state.history, h = clear($("health"));
+  if (!h) return;
+  const pairs = [["5m History", H ? (H.days + "d · " + H.status) : "—"]];
+  if (scalp && scalp.model && scalp.model.ok) pairs.push(["1m Scalp Model", scalp.history_days + "d · " + scalp.model.inputs + " features (" + scalp.model.version + ")"]);
+  if (S) pairs.push(["5m Model Inputs", String(S.inputs)], ["Live Transport", live.source ? live.source + (streaming ? " (SSE)" : " (Poll)") : (S.price_source || "—")]);
+  if (healthData) {
+    const w = healthData.workers || {}, fe = healthData.feed_errors || {};
+    pairs.push(
+      ["Worker Lag (dash / scalp)", (w.dashboard_lag_s ?? "—") + "s / " + (w.scalp_lag_s ?? "—") + "s"],
+      ["Feed Error Counters", "NSE:" + (fe.nse_spot_consecutive || 0) + " · OC:" + (fe.option_chain_errors || 0) + " · Tot:" + (fe.spot_total_errors || 0)],
+      ["Active SSE Clients", String((healthData.connections && healthData.connections.sse_clients) ?? 1)]
+    );
+  }
+  h.append(kvBox(pairs));
+}
+
+function renderOpsPage() {
+  if (activePage() !== "ops") return;
+  const H = healthData;
+  const L = (H && H.latency_ms) || metrics.latency_ms || {};
+  const brLocal = pctiles(clientLat.render);
+  const sseLocal = pctiles(clientLat.sse);
+
+  setTxt("opsHealthStatus", H ? H.status.toUpperCase() : "PROBING…", "v mono " + (H && H.degraded ? "down" : "up"));
+  setTxt("opsConfigId", (H && H.config_id) || (scalp && scalp.config_id) || "—");
+
+  const inf = L.inference || {};
+  setTxt("opsInfLat", inf.n ? (inf.p50_ms + " / " + inf.p95_ms + " / " + inf.p99_ms + " ms") : "unmeasured");
+  setTxt("opsInfCount", (inf.n || 0) + " measured server inferences");
+
+  setTxt("opsRenderLat", brLocal ? (brLocal.p50 + " / " + brLocal.p95 + " / " + brLocal.p99 + " ms") : "measuring…");
+  setTxt("opsSseLat", sseLocal ? ("SSE p50/p95/p99: " + sseLocal.p50 + "/" + sseLocal.p95 + "/" + sseLocal.p99 + " ms") : "SSE wire: awaiting frames");
+
+  const dr = (scalp && scalp.drift) || (H && H.drift) || {};
+  setTxt("opsDriftVerdict", dr.shadow_active ? "SHADOW (DRIFT)" : "WITHIN BOUNDS", "v mono " + (dr.shadow_active ? "down" : "up"));
+  setTxt("opsClients", H ? ("Uptime " + Math.round(H.uptime_s) + "s · SSE " + H.connections.sse_clients) : "—");
+
+  // 4-Stage Measured Latency Table
+  const latRows = [
+    { stage: "1. Tick → Server", d: L.tick_to_server || {} },
+    { stage: "2. Model Inference", d: L.inference || {} },
+    { stage: "3. SSE Wire Delivery", d: sseLocal ? { n: sseLocal.n, p50_ms: sseLocal.p50, p95_ms: sseLocal.p95, p99_ms: sseLocal.p99 } : (L.sse_delivery || {}) },
+    { stage: "4. Browser Frame Render", d: brLocal ? { n: brLocal.n, p50_ms: brLocal.p50, p95_ms: brLocal.p95, p99_ms: brLocal.p99 } : (L.browser_render || {}) }
+  ];
+  clear($("opsLatencyTable")).append(table([
+    ["Pipeline Stage", r => r.stage],
+    ["Samples", r => r.d.n || 0],
+    ["p50 (ms)", r => r.d.p50_ms ?? "—"],
+    ["p95 (ms)", r => r.d.p95_ms ?? "—"],
+    ["p99 (ms)", r => r.d.p99_ms ?? "—"]
+  ], latRows));
+
+  renderHealth(state && state.struct);
+
+  // Drift Metrics
+  const dBox = clear($("opsDriftBox")), dm = dr.metrics || {};
+  dBox.append(kvBox([
+    ["Status", dr.shadow_active ? "AUTO-DEMOTED TO SHADOW" : "PRODUCTION ACTIVE", dr.shadow_active ? "down" : "up"],
+    ["Feature Shift mean|z|", dm.mean_abs_z ?? "awaiting live bars"],
+    ["Tail Outlier Fraction (>3.5σ)", dm.outlier_frac !== undefined ? (dm.outlier_frac * 100).toFixed(1) + "%" : "—"],
+    ["Top Drifting Input", dm.top_drift_feature ? (dm.top_drift_feature + " (" + dm.top_drift_z + "σ)") : "—"],
+    ["Live vs Model Cost Ratio", dm.cost_ratio !== undefined ? (dm.cost_ratio + "× (" + dm.live_cost_pts + "p vs " + dm.model_cost_pts + "p)") : "—"],
+    ["Regime Mix TVD", dm.regime_tvd ?? "—"]
+  ]));
+  (dr.reasons || []).forEach(r => dBox.append(el("span", "chip bad", r)));
+
+  // Portfolio Exposure
+  renderPortfolioTable((scalp && scalp.portfolio) || (H && H.portfolio), $("opsPortfolioBox"));
+
+  // Reconciliation Report
+  const rBox = clear($("opsReconcileBox"));
+  if (!reconData) {
+    rBox.append(el("div", "sub", "Loading daily reconciliation report…"));
+  } else {
+    const P = reconData.pnl_reconcile || {}, Mv = reconData.movement_reconcile || {}, Cs = reconData.cost_reconcile || {}, Bl = reconData.blocked_trades || {};
+    rBox.append(kvBox([
+      ["Date", reconData.date],
+      ["Execution Trades", String(P.trades || 0)],
+      ["Expected EV vs Realized", sgn(P.expected_pts_sum || 0, 2) + "p vs " + sgn(P.realized_pts_sum || 0, 2) + "p", cls(P.realized_pts_sum || 0)],
+      ["Mean EV-to-Fill Gap", P.ev_slippage_gap_pts !== null && P.ev_slippage_gap_pts !== undefined ? sgn(P.ev_slippage_gap_pts, 2) + "p/tr" : "—"],
+      ["1m Move Hit Rate", Mv.dir_hit_pct !== null && Mv.dir_hit_pct !== undefined ? (Mv.dir_hit_pct + "% (" + Mv.matched_bars + " bars)") : ("0 matched (" + (Mv.logged_bars || 0) + " logged)")],
+      ["Model Cost vs Quoted Med", (Cs.modelled_cost_pts ?? "—") + "p vs " + (Cs.quoted_median_cost_pts ?? "n/a") + "p (" + (Cs.quotes_recorded || 0) + " quotes)"],
+      ["Blocked Trade Candidates", String(Bl.total || 0)]
+    ]));
+    if (Bl.by_reason && Object.keys(Bl.by_reason).length) {
+      const bt = table([["Block Gate", r => r[0]], ["Count", r => r[1]]], Object.entries(Bl.by_reason));
+      bt.style.marginTop = "10px";
+      rBox.append(bt);
+    }
+  }
+}
+
+async function fetchOpsData() {
+  try {
+    const t0 = performance.now();
+    const r = await fetch("/api/metrics", { cache: "no-store" });
+    const rtt = performance.now() - t0;
+    const m = await r.json();
+    metrics = m;
+    if (m.sent_ms) clockOffsetMs = Date.now() - (m.sent_ms + rtt * 0.5);
+  } catch (e) {}
+  try {
+    const rh = await fetch("/health", { cache: "no-store" });
+    healthData = await rh.json();
+    updateDegradedBanner(scalp);
+  } catch (e) {}
+  try {
+    const rr = await fetch("/api/reconcile", { cache: "no-store" });
+    reconData = await rr.json();
+  } catch (e) {}
+  if (activePage() === "ops") renderOpsPage();
+}
+
+async function flushClientTelemetry() {
+  if (!state || !state.token) return;
+  if (!clientLat.pendingRender.length && !clientLat.pendingSse.length) return;
+  const payload = {
+    browser_render: clientLat.pendingRender.splice(0, 32),
+    sse_delivery: clientLat.pendingSse.splice(0, 32)
+  };
+  try {
+    await fetch("/api/telemetry", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Token":state.token },
+      body: JSON.stringify(payload)
+    });
+  } catch (e) {}
+}
+
+// ================= REAL-TIME SSE STREAM & TICK FAST PATH =================
+let live = { price: null, source: null, t: 0, chg: 0 }, lastShown = null, streaming = false, pollTimer = null, drawPending = false;
+
+function queueRender() {
+  if (live.renderFrame) return;
+  live.renderFrame = requestAnimationFrame(() => {
+    live.renderFrame = 0;
+    const t0 = performance.now();
+    render();
+    live.drawn = null;
+    applyTick();
+    recClientLat(clientLat.render, clientLat.pendingRender, performance.now() - t0);
+  });
+}
+function queueScalpRender() {
+  if (live.scalpFrame) return;
+  live.scalpFrame = requestAnimationFrame(() => {
+    live.scalpFrame = 0;
+    const t0 = performance.now();
+    renderScalp();
+    recClientLat(clientLat.render, clientLat.pendingRender, performance.now() - t0);
+  });
+}
+
+function erf(x) {
+  const s = Math.sign(x); x = Math.abs(x);
+  const t = 1 / (1 + 0.3275911 * x);
+  return s * (1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x));
+}
+const phi = x => 0.5 * (1 + erf(x / Math.SQRT2));
+function nowCalc(price) {
+  const S = state && state.struct, M = S && S.now_model;
+  if (!M || !price) return null;
+  const end = Date.parse(M.start) + 300000, left = Math.max(0, Math.min(1, (end - Date.now()) / 300000));
+  if (left <= 0) return { closed: true };
+  const so = (price / M.close - 1) * 100;
+  let p = M.p1, lean, e;
+  if (left < 0.97) {
+    const sd = M.exp_pct * 1.2533 * Math.sqrt(left), drift = (1 - 2 * M.p1) * M.exp_pct * left;
+    p = sd > 0 ? 1 - phi((so + drift) / sd) : (so < 0 ? 1 : 0);
+    lean = so + drift; e = M.exp_pct * Math.sqrt(left);
+  } else { e = M.exp_pct; lean = so + (1 - 2 * M.p1) * e; }
+  const band = M.q70 * e;
+  return { p, so, lean, e, leftS: Math.round(left * 300), close: M.close, lo: M.close * (1 + (lean - band) / 100), hi: M.close * (1 + (lean + band) / 100) };
+}
+
+function applyTick() {
+  if (!live.price) return;
+  const px = live.price, prev = lastShown;
+  lastShown = px;
+  const pr = $("price");
+  pr.textContent = px.toFixed(1);
+  if (prev !== null && px !== prev) {
+    pr.classList.remove("flash-up", "flash-down");
+    void pr.offsetWidth;
+    pr.classList.add(px > prev ? "flash-up" : "flash-down");
+    const td = $("tickDelta"), diff = px - prev;
+    td.style.display = "inline-block";
+    td.textContent = (diff > 0 ? "+" : "") + diff.toFixed(2);
+    td.className = "tick-pill mono " + cls(diff);
+  }
+  const S = state && state.struct;
+  if (!S) return;
+  const M = S.now_model, chg = M ? (px / M.close - 1) * 100 : 0;
+  setTxt("chg", sgn(chg) + "%", "spot-chg mono " + cls(chg));
+  const N = nowCalc(px);
+  if (N && !N.closed) {
+    const d = Math.round(N.p * 100), wd = Math.min(74, Math.max(26, d));
+    const bd = $("nowD"), bu = $("nowU");
+    if (bd && bu) { bd.textContent = "▼ " + d + "%"; bu.textContent = "▲ " + (100 - d) + "%"; bd.style.width = wd + "%"; bu.style.width = (100 - wd) + "%"; }
+    setTxt("nowline", Math.floor(N.leftS / 60) + ":" + String(N.leftS % 60).padStart(2, "0") + " left");
+    const pts = Math.round(N.close * N.lean / 100);
+    setTxt("nowRange", sgn(pts, 0) + "p · " + Math.round(N.lo) + "–" + Math.round(N.hi), cls(pts));
+    const T = S.today || [], key = M.start.slice(11, 16), last = T[T.length - 1];
+    if (last && last.t === key) { last.h = Math.max(last.h, px); last.l = Math.min(last.l, px); last.c = px; }
+    else if (!last || last.t < key) { T.push({ t: key, o: M.close, h: Math.max(M.close, px), l: Math.min(M.close, px), c: px }); S.today = T; }
+    if (!drawPending && live.drawn !== px + "|" + key && activePage() === "trade") {
+      live.drawn = px + "|" + key; drawPending = true;
+      requestAnimationFrame(() => { drawPending = false; draw5mCanvas(); });
+    }
+  }
+}
+
+function liveAge() {
+  const dot = $("liveDot"), lab = $("liveAge");
+  if (!dot) return;
+  if (!live.price) { dot.className = "dot"; setTxt(lab, streaming ? "SSE connected" : "linking…"); return; }
+  const age = Math.max(0, Date.now() / 1000 - live.t);
+  dot.className = "dot " + (age < 4 ? "on" : age < 25 ? "slow" : "off");
+  setTxt(lab, (age < 1 ? "LIVE" : age < 60 ? age.toFixed(1) + "s" : Math.round(age / 60) + "m") + " · " + (live.source || ""));
+}
+
+async function pollScalpNow() {
+  try {
+    const r = await fetch("/api/scalp", { cache: "no-store" });
+    const s = await r.json();
+    if (s) { scalp = s; queueScalpRender(); }
+  } catch (e) {}
+}
+
+async function poll() {
+  try {
+    const r = await fetch("/api/state" + (state && state.version >= 0 ? "?v=" + state.version : ""), { cache: "no-store" });
+    const j = await r.json();
+    if (!j.same) { state = j; fetchedAt = Date.now(); queueRender(); }
+    await pollScalpNow();
+  } catch (e) { setTxt("status", "offline"); $("statusPill").className = "status-pill mono err"; }
+}
+
+function startPolling() { if (!pollTimer) { poll(); pollTimer = setInterval(poll, 1800); } }
+function stopPolling() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
+
+function connect() {
+  if (!window.EventSource) { startPolling(); return; }
+  const es = new EventSource("/api/stream");
+  es.onopen = () => { streaming = true; stopPolling(); liveAge(); fetchOpsData(); };
+  es.addEventListener("state", e => { state = JSON.parse(e.data); fetchedAt = Date.now(); queueRender(); });
+  es.addEventListener("scalp", e => {
+    scalp = JSON.parse(e.data);
+    if (scalp && scalp.sent_ms) recClientLat(clientLat.sse, clientLat.pendingSse, Math.max(0.05, Date.now() - clockOffsetMs - scalp.sent_ms));
+    queueScalpRender();
+  });
+  es.addEventListener("tick", e => {
+    const t = JSON.parse(e.data);
+    if (t && t.sent_ms) recClientLat(clientLat.sse, clientLat.pendingSse, Math.max(0.05, Date.now() - clockOffsetMs - t.sent_ms));
+    live = { price: t.price, source: t.source, t: t.t, chg: t.chg_tick || 0 };
+    applyTick();
+    liveAge();
+  });
+  es.addEventListener("ping", e => {
+    try {
+      metrics = JSON.parse(e.data);
+      if (metrics && metrics.sent_ms) recClientLat(clientLat.sse, clientLat.pendingSse, Math.max(0.05, Date.now() - clockOffsetMs - metrics.sent_ms));
+    } catch (err) {}
+  });
+  es.onerror = () => { streaming = false; startPolling(); };
+}
+
+applyChartMode(chartMode);
+syncNav();
+connect();
+setInterval(() => { liveAge(); if (armedOrder) renderArmedDrawer(); }, 400);
+setInterval(() => { flushClientTelemetry(); if (activePage() === "ops") fetchOpsData(); }, 7000);
+</script>
+</body>
+</html>

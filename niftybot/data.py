@@ -1,0 +1,411 @@
+"""Market data from Yahoo Finance and NSE.
+
+Part of the niftybot package - every module sees every name, exactly as when this
+was one file (see niftybot/__init__.py)."""
+from __future__ import annotations
+
+from .config import *  # noqa: F401,F403
+from .logs import *  # noqa: F401,F403
+from .indicators import *  # noqa: F401,F403
+
+
+# ---------------------------------------------------------------------------
+# DATA LAYER
+# ---------------------------------------------------------------------------
+
+
+LIVE_PRICES: dict = {}          # symbol -> (price, unix time), filled by the dashboard's live feed
+LIVE_MAX_AGE = 20.0
+
+
+class DataFeed:
+    """Pulls data from Yahoo Finance and NSE. Results are cached per run."""
+
+    def __init__(self):
+        try:
+            import yfinance as yf  # noqa: F401
+        except ImportError:
+            sys.exit("yfinance is missing. Run:  pip install -r requirements.txt")
+        self.yf = yf
+        self._cache: dict[str, pd.DataFrame] = {}
+        self.fresh: dict[str, dict] = {}     # per-source health: ok, checked, data_time, error
+        self._pcr_open: tuple = (None, None)
+
+    def mark(self, source: str, ok: bool, data_time=None, err=None):
+        self.fresh[source] = {"ok": ok, "checked": datetime.now(IST).isoformat(timespec="seconds"),
+                              "data_time": str(data_time) if data_time is not None else None,
+                              "error": str(err)[:120] if err else None}
+
+    @staticmethod
+    def _retry(fn, *a, tries: int = 3, **k):
+        """Bounded retries with exponential backoff (1 s, 2 s)."""
+        err = None
+        for i in range(tries):
+            try:
+                return fn(*a, **k)
+            except Exception as e:
+                err = e
+                if i < tries - 1:
+                    time.sleep(min(8, 2 ** i))
+        raise err
+
+    def history(self, symbol: str, period: str = "2y") -> pd.DataFrame:
+        key = f"{symbol}:{period}"
+        if key not in self._cache:
+            try:
+                df = self._retry(self.yf.Ticker(symbol).history, period=period, interval="1d", auto_adjust=True)
+                if df.empty:
+                    raise RuntimeError(f"No data for {symbol}")
+            except Exception as e:
+                self.mark(f"Yahoo daily {symbol}", False, err=e)
+                raise
+            self.mark(f"Yahoo daily {symbol}", True, df.index[-1])
+            df.index = df.index.tz_localize(None)
+            self._cache[key] = df[["Open", "High", "Low", "Close", "Volume"]].dropna()
+        return self._cache[key]
+
+    def stock(self, name: str, period: str = "2y") -> pd.DataFrame:
+        return self.history(f"{name}.NS", period)
+
+    def bulk_stocks(self, names: list[str], period: str = "2y") -> dict[str, pd.DataFrame]:
+        tickers = [f"{n}.NS" for n in names]
+        ylog = logging.getLogger("yfinance")
+        old_level = ylog.level
+        ylog.setLevel(logging.CRITICAL)          # one summary line below instead of Yahoo's noise
+        try:
+            raw = self._retry(self.yf.download, tickers, period=period, interval="1d", auto_adjust=True,
+                              group_by="ticker", threads=True, progress=False)
+        except Exception as e:
+            self.mark("Yahoo Nifty 50 stocks", False, err=e)
+            raise
+        finally:
+            ylog.setLevel(old_level)
+        out, missing = {}, []
+        for n, t in zip(names, tickers):
+            try:
+                df = raw[t][["Open", "High", "Low", "Close", "Volume"]].dropna()
+            except KeyError:
+                df = pd.DataFrame()
+            if len(df) > 0:
+                df.index = pd.to_datetime(df.index).tz_localize(None)
+                out[n] = df
+                self._cache[f"{t}:{period}"] = df
+            else:
+                missing.append(n)
+        if missing:
+            log.info("No Yahoo data for %s - left out", ", ".join(missing))
+        self.mark("Yahoo Nifty 50 stocks", len(out) >= 0.8 * len(names),
+                  max((d.index[-1] for d in out.values()), default=None),
+                  None if len(out) >= 0.8 * len(names) else f"only {len(out)}/{len(names)} stocks")
+        return out
+
+    _eq_nse_cache: dict = {}
+    _yahoo_delay_warned: set = set()
+
+    def last_price(self, name: str) -> float:
+        """Paper equity quote: prefer fresh LIVE_PRICES or live NSE quote when dashboard/livefeed is active,
+        falling back to Yahoo fast_info with an explicit delay warning."""
+        lp = LIVE_PRICES.get(f"{name}.NS") or LIVE_PRICES.get(name)
+        if lp and time.time() - lp[1] <= LIVE_MAX_AGE:
+            return float(lp[0])
+        from . import dashboard as _dash
+        if getattr(_dash, "_ACTIVE_LIVEFEED", None) is not None:
+            hit = self._eq_nse_cache.get(name)
+            if hit and time.time() - hit[1] <= 3.0:
+                return float(hit[0])
+            try:
+                from urllib.parse import quote
+                js = self.nse_json(f"/api/quote-equity?symbol={quote(name)}")
+                px = float(((js or {}).get("priceInfo") or {}).get("lastPrice") or 0)
+                if px > 0:
+                    self._eq_nse_cache[name] = (px, time.time())
+                    return px
+            except Exception as e:
+                log.warning("Live NSE quote for %s unavailable (%s) - falling back to potentially delayed Yahoo quote",
+                            name, e)
+        if name not in self._yahoo_delay_warned and getattr(_dash, "_ACTIVE_LIVEFEED", None) is not None:
+            self._yahoo_delay_warned.add(name)
+            log.warning("Paper quote for %s using Yahoo Finance fallback (can be up to 15 min delayed)", name)
+        fi = self.yf.Ticker(f"{name}.NS").fast_info
+        return float(fi["last_price"])
+
+    def pct_change_last(self, symbol: str) -> float:
+        df = self.history(symbol, "1mo")
+        return float((df["Close"].iloc[-1] / df["Close"].iloc[-2] - 1) * 100)
+
+    _intra: dict = {}
+
+    def intraday(self, symbol: str, interval: str = "15m", period: str = "5d") -> pd.DataFrame:
+        """Intraday candles in IST (cached 60 s)."""
+        key = (symbol, interval)
+        hit = self._intra.get(key)
+        if hit and time.time() - hit[0] < 60:
+            return hit[1]
+        try:
+            df = self._retry(self.yf.Ticker(symbol).history, period=period, interval=interval, auto_adjust=True)
+            if df.empty:
+                raise RuntimeError(f"No intraday data for {symbol}")
+        except Exception as e:
+            self.mark(f"Yahoo {interval} {symbol}", False, err=e)
+            raise
+        idx = df.index if df.index.tz is not None else df.index.tz_localize("UTC")
+        df.index = idx.tz_convert(IST)
+        df = df[["Open", "High", "Low", "Close"]].dropna()
+        self.mark(f"Yahoo {interval} {symbol}", True, df.index[-1])
+        self._intra[key] = (time.time(), df)
+        return df
+
+    def spot(self, symbol: str) -> float:
+        lp = LIVE_PRICES.get(symbol)                  # the dashboard's live price (NSE, every 1.5 s), if fresh
+        if lp and time.time() - lp[1] <= LIVE_MAX_AGE:
+            return float(lp[0])
+        try:
+            return float(self.yf.Ticker(symbol).fast_info["last_price"])
+        except Exception:
+            if lp and time.time() - lp[1] <= 120:     # Yahoo failed: a live price up to 2 minutes old
+                return float(lp[0])
+            raise
+
+    # ---- NSE website (free, but NSE sometimes blocks scripts) --------------
+    UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+    _nse = None
+    _nse_t = 0.0
+
+    def nse_json(self, path: str):
+        import requests
+        err = None
+        for _ in range(2):
+            if self._nse is None or time.time() - self._nse_t > 300:
+                s = requests.Session()
+                s.headers.update({"User-Agent": self.UA, "Accept": "application/json, text/plain, */*",
+                                  "Accept-Language": "en-US,en;q=0.9",
+                                  "Referer": "https://www.nseindia.com/option-chain"})
+                s.get("https://www.nseindia.com", timeout=10)
+                self._nse, self._nse_t = s, time.time()
+            try:
+                r = self._nse.get("https://www.nseindia.com" + path, timeout=10)
+                r.raise_for_status()
+                return r.json()
+            except Exception as e:
+                err, self._nse = e, None
+        raise err
+
+    def nse_holidays(self) -> set[date] | None:
+        """NSE equity trading holidays for this year (cached to a file)."""
+        year = today_ist().year
+        if HOLIDAY_FILE.exists():
+            d = json.loads(HOLIDAY_FILE.read_text())
+            if d.get("year") == year:
+                return {date.fromisoformat(x) for x in d["dates"]}
+        try:
+            j = self.nse_json("/api/holiday-master?type=trading")
+            rows = j.get("CM") or j.get("FO") or []
+            days = sorted({datetime.strptime(r["tradingDate"], "%d-%b-%Y").date() for r in rows})
+            if not days:
+                raise ValueError("empty list")
+            HOLIDAY_FILE.write_text(json.dumps({"year": year, "dates": [x.isoformat() for x in days]}))
+            return set(days)
+        except Exception as e:
+            log.warning("NSE holiday list unavailable (%s) - will check Nifty data instead", e)
+            return None
+
+    def fii_dii(self) -> dict | None:
+        """Latest FII and DII cash-market net (INR crore), saved to a history file."""
+        try:
+            rows = self.nse_json("/api/fiidiiTradeReact")
+            out = {}
+            for r in rows:
+                cat = str(r.get("category", "")).upper()
+                net = float(str(r.get("netValue", "0")).replace(",", ""))
+                if "DII" in cat:
+                    out["dii"] = net
+                elif "FII" in cat or "FPI" in cat:
+                    out["fii"] = net
+                out["date"] = r.get("date")
+            if "fii" not in out or "dii" not in out:
+                raise ValueError("unexpected format")
+        except Exception as e:
+            log.warning("FII/DII data unavailable (%s)", e)
+            self.mark("NSE FII/DII", False, err=e)
+            return None
+        self.mark("NSE FII/DII", True, out.get("date"))
+        hist = pd.read_csv(FII_HISTORY) if FII_HISTORY.exists() else \
+            pd.DataFrame(columns=["date", "fii", "dii"])
+        if out["date"] not in hist["date"].astype(str).values:
+            hist = pd.concat([hist, pd.DataFrame([out])], ignore_index=True)
+            hist.to_csv(FII_HISTORY, index=False)
+        out["fii_5d"] = float(hist["fii"].tail(5).sum()) if len(hist) >= 3 else None
+        out["fii_20d"] = float(hist["fii"].tail(20).sum()) if len(hist) >= 10 else None
+        out["days_in_history"] = len(hist)
+        return out
+
+    def fii_index_futures_long_pct(self) -> tuple[float, date] | None:
+        """FII long % in index futures (NSE participant-wise open interest)."""
+        import io
+        import requests
+        today = datetime.now(IST).date()
+        for i in range(8):
+            d = today - timedelta(days=i)
+            if d.weekday() >= 5:
+                continue
+            url = f"https://nsearchives.nseindia.com/content/nsccl/fao_participant_oi_{d:%d%m%Y}.csv"
+            try:
+                r = requests.get(url, headers={"User-Agent": self.UA}, timeout=10)
+                if r.status_code != 200 or "Client Type" not in r.text:
+                    continue
+                lines = r.text.splitlines()
+                start = next(k for k, l in enumerate(lines) if "Client Type" in l)
+                df = pd.read_csv(io.StringIO("\n".join(lines[start:])))
+                df.columns = [c.strip() for c in df.columns]
+                row = df[df["Client Type"].astype(str).str.strip().str.upper() == "FII"].iloc[0]
+                L = float(str(row["Future Index Long"]).replace(",", ""))
+                S = float(str(row["Future Index Short"]).replace(",", ""))
+                self.mark("NSE participant OI", True, d)
+                return L / (L + S) * 100, d
+            except Exception:
+                continue
+        log.warning("FII futures positioning unavailable")
+        self.mark("NSE participant OI", False, err="no file in last 8 days")
+        return None
+
+    _oc = None
+    _oc_t = 0.0
+
+    def option_chain(self) -> pd.DataFrame | None:
+        """Nifty option chain from NSE (cached 60 s). Columns: expiry, strike, ce_ltp, ce_oi, pe_ltp, pe_oi."""
+        if self._oc is not None and time.time() - self._oc_t < 60:
+            return self._oc
+        recs = None
+        try:
+            j = self.nse_json("/api/option-chain-indices?symbol=NIFTY")
+            recs = j.get("records", {}).get("data") or None
+        except Exception as e:
+            log.warning("Legacy NSE option-chain endpoint failed (%s) - trying v3", e)
+        if not recs:  # newer NSE endpoint needs an expiry
+            try:
+                info = self.nse_json("/api/option-chain-contract-info?symbol=NIFTY")
+                recs = []
+                for e in info.get("expiryDates", [])[:3]:
+                    j = self.nse_json(f"/api/option-chain-v3?type=Indices&symbol=NIFTY&expiry={e}")
+                    recs += j.get("records", {}).get("data") or []
+            except Exception as e:
+                log.warning("NSE option chain unavailable (%s) - using estimates", e)
+                self.mark("NSE option chain", False, err=e)
+                return None
+        rows = []
+        for d in recs:
+            exp_s = d.get("expiryDate") or d.get("expiryDates")
+            ce, pe = d.get("CE") or {}, d.get("PE") or {}
+
+            def g(x, *keys):
+                for k in keys:
+                    if x.get(k) not in (None, "", "-"):
+                        return float(x[k])
+                return 0.0
+            try:
+                row = {"expiry": datetime.strptime(exp_s, "%d-%b-%Y").date(),
+                       "strike": float(d["strikePrice"])}
+                for side, x in (("ce", ce), ("pe", pe)):
+                    row[f"{side}_ltp"] = g(x, "lastPrice")
+                    row[f"{side}_oi"] = g(x, "openInterest")
+                    row[f"{side}_vol"] = g(x, "totalTradedVolume")
+                    row[f"{side}_bid"] = g(x, "bidprice", "bidPrice", "buyPrice1")
+                    row[f"{side}_ask"] = g(x, "askPrice", "askprice", "sellPrice1")
+                    row[f"{side}_chg_oi"] = g(x, "changeinOpenInterest", "changeInOpenInterest")
+                    row[f"{side}_iv"] = g(x, "impliedVolatility", "iv")
+                rows.append(row)
+            except Exception:
+                continue
+        if not rows:
+            return None
+        self._oc, self._oc_t = pd.DataFrame(rows), time.time()
+        self.mark("NSE option chain", True, datetime.now(IST).strftime("%H:%M"))
+        return self._oc
+
+    def pcr(self) -> float | None:
+        oc = self.option_chain()
+        if oc is None:
+            return None
+        near = oc[oc.expiry == oc.expiry.min()]
+        p = float(near.pe_oi.sum() / near.ce_oi.sum()) if near.ce_oi.sum() > 0 else None
+        if p is not None and self._pcr_open[0] != today_ist():
+            self._pcr_open = (today_ist(), p)          # first reading of the day
+        return p
+
+    def pcr_change(self, p: float | None) -> float | None:
+        return None if p is None or self._pcr_open[0] != today_ist() else p - self._pcr_open[1]
+
+    def oi_change_summary(self) -> str | None:
+        """Where option writers added positions today (near expiry, +/-5 strikes around ATM)."""
+        oc = self.option_chain()
+        if oc is None or "ce_chg_oi" not in oc:
+            return None
+        near = oc[oc.expiry == oc.expiry.min()]
+        if near.empty:
+            return None
+        ce, pe = near.ce_chg_oi.sum(), near.pe_chg_oi.sum()
+        kc = near.loc[near.ce_chg_oi.idxmax(), "strike"]
+        kp = near.loc[near.pe_chg_oi.idxmax(), "strike"]
+        return (f"today's OI change: calls {ce:+,.0f}, puts {pe:+,.0f}; most call writing {kc:.0f}, "
+                f"most put writing {kp:.0f}")
+
+    _bm: tuple = (None, None)
+
+    def board_meetings(self) -> dict | None:
+        """{SYMBOL: [dates]} of announced board meetings about financial results (NSE event
+        calendar, cached for the day). None if NSE can't be read."""
+        if self._bm[0] == today_ist():
+            return self._bm[1]
+        try:
+            rows = self.nse_json("/api/event-calendar")
+            out: dict[str, list] = {}
+            for r in rows or []:
+                if "result" not in str(r.get("purpose", "")).lower() and \
+                        "result" not in str(r.get("bm_desc", "")).lower():
+                    continue
+                try:
+                    d = datetime.strptime(str(r.get("date")), "%d-%b-%Y").date()
+                except ValueError:
+                    continue
+                out.setdefault(str(r.get("symbol", "")).upper(), []).append(d)
+            self.mark("NSE results calendar", True, f"{sum(len(v) for v in out.values())} meetings")
+        except Exception as e:
+            log.warning("NSE results calendar unavailable (%s)", e)
+            self.mark("NSE results calendar", False, err=e)
+            out = None
+        self._bm = (today_ist(), out)
+        return out
+
+    def results_soon(self, name: str, days: int) -> bool:
+        """True if quarterly results are due within `days`. Sources, in order:
+        your results_calendar.csv, NSE's board-meeting calendar, then Yahoo.
+        If nothing can be confirmed, the stock is skipped (fail closed)."""
+        today = today_ist()
+
+        def near(ds):
+            return any(0 <= (d - today).days <= days for d in ds)
+        try:
+            if RESULTS_FILE.exists():
+                m = pd.read_csv(RESULTS_FILE, comment="#", dtype=str)
+                ds = [datetime.strptime(x.strip(), "%Y-%m-%d").date()
+                      for x in m[m["symbol"].str.strip().str.upper() == name.upper()]["date"]]
+                if near(ds):
+                    return True
+        except Exception as e:
+            log.warning("results_calendar.csv unreadable (%s)", e)
+        bm = self.board_meetings()
+        if bm is not None:                    # NSE lists every announced meeting
+            return near(bm.get(name.upper(), []))
+        try:
+            cal = self.yf.Ticker(f"{name}.NS").calendar
+            ds = [pd.Timestamp(d).date() for d in (cal.get("Earnings Date", []) if isinstance(cal, dict) else [])]
+        except Exception:
+            ds = []
+        if ds:
+            return near(ds)
+        log.info("%s: no results calendar available - skipping to be safe", name)
+        return CFG.stock.results_unknown_skip
+
+
+__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

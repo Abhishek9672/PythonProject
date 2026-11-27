@@ -1,0 +1,158 @@
+"""Code-generated specification & live parameter documentation.
+Eliminates architecture drift by introspecting actual version, test count, features,
+production vs research rules, and trained walk-forward / holdout metrics directly from code & disk.
+
+Part of the niftybot package - every module sees every name (see niftybot/__init__.py)."""
+from __future__ import annotations
+
+import unittest
+
+from .config import *  # noqa: F401,F403
+from .scalp import *  # noqa: F401,F403
+from .governance import *  # noqa: F401,F403
+
+
+DOCS_FILE = ROOT_DIR / "docs" / "SYSTEM_SPEC.md"
+README_FILE = ROOT_DIR / "README.md"
+_README_START = "<!-- AUTO-DOC:START -->"
+_README_END = "<!-- AUTO-DOC:END -->"
+
+
+def count_project_tests() -> int:
+    """Discover and count the exact number of unittest test methods in tests/."""
+    tests_dir = ROOT_DIR / "tests"
+    if not tests_dir.exists():
+        return 0
+    try:
+        suite = unittest.defaultTestLoader.discover(str(tests_dir))
+        return int(suite.countTestCases())
+    except Exception:
+        # Fallback AST/regex scan if called from inside an active test runner import
+        total = 0
+        for f in sorted(tests_dir.glob("test_*.py")):
+            total += sum(1 for line in f.read_text().splitlines() if line.lstrip().startswith("def test_"))
+        return total
+
+
+def generate_system_docs(out_path: Path | None = None) -> tuple[Path, str]:
+    """Generate markdown specification directly from live runtime config, saved model, and test suite."""
+    target = out_path or DOCS_FILE
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    M = s1_load_saved() or {}
+    cfg_id = s1_config_fingerprint(M, PROD_SCALP_CONFIG)
+    n_tests = count_project_tests()
+    mode_str = "LIVE BROKER" if IS_LIVE else "PAPER SIMULATION"
+    lat = LATENCY.snapshot()
+
+    def _lat_row(name: str, key: str) -> str:
+        s = lat.get(key) or {}
+        if not s.get("n"):
+            return f"| {name} | unmeasured (0 samples in current process) | — | — | — |"
+        return f"| {name} | {s['n']} | {s['p50_ms']} ms | {s['p95_ms']} ms | {s['p99_ms']} ms |"
+
+    rp = M.get("report") or {}
+    sel = rp.get("selection") or {}
+    hold = rp.get("holdout") or {}
+    bias = rp.get("bias_audit") or {}
+    val = M.get("validation") or {}
+    gate = M.get("gate") or {}
+
+    md = f"""# NIFTY 50 Bot & 1-Minute Scalper — Auto-Generated System Specification
+
+> **Auto-Generated Document**: Built directly by `niftybot.docgen.generate_system_docs()` (`python nifty50_bot.py docs`). Do not edit manually; all numbers reflect live code constants, saved model artifacts, and discovered unit tests.
+
+## 1. Runtime & Provenance Summary
+
+| Parameter | Live Code Value |
+| :--- | :--- |
+| **Execution Mode** | `{mode_str}` (`IS_LIVE = {IS_LIVE}`) |
+| **Git Commit SHA** | `{git_head_commit()}` |
+| **Scalper Model Version** | `{S1_VERSION}` |
+| **Production Config Fingerprint** | `{cfg_id}` |
+| **1-Minute Feature Count** | `{len(S1_FEATURES)}` strictly causal features |
+| **Discovered Automated Tests** | `{n_tests}` unit & integration tests |
+| **Paper Capital & Lot Size** | `₹{CFG.risk.capital:,.0f}` · Lot `{nifty_lot_size()}` |
+| **Go-Live Statistical Gate** | `Holdout >= {S1_RULES['min_hold_trades']} trades` · `DSR >= {RESEARCH_SCALP_CONFIG['min_dsr_prob']}` · `95% CI > 0` |
+| **Practice Stream Status** | `RESEARCH-ONLY` (`practice_research_only = {RESEARCH_SCALP_CONFIG['practice_research_only']}`) — never an execution candidate |
+
+## 2. Purged Walk-Forward & Selection-Bias Audit
+
+| Metric | Value |
+| :--- | :--- |
+| **Trained Model Status** | `{'READY' if M.get('ok') else 'NOT TRAINED'}` (`{M.get('days', 0)}` days: `{M.get('first', '—')} .. {M.get('last', '—')}`) |
+| **Purge & Embargo Window** | Purge `{val.get('purge_bars', RESEARCH_SCALP_CONFIG['purge_bars'])}` bars (`>= max hold`) · Embargo `{val.get('embargo_days', RESEARCH_SCALP_CONFIG['embargo_days'])}` session(s) |
+| **Selected Bracket & EV Hurdle** | Hold `{M.get('setup', {}).get('hold', '—')}m` · Target `{M.get('setup', {}).get('tx', '—')}× ATR` · Stop `{M.get('setup', {}).get('ts', '—')}× ATR` · `EV >= {M.get('thr', '—')} pts` |
+| **Selection Period (`{sel.get('days', 0)}`d)** | `{sel.get('trades', 0)}` trades · Win `{sel.get('win_pct', '—')}%` · Avg `{sel.get('avg_pts', '—')} pts` · PF `{sel.get('profit_factor', '—')}` |
+| **Untouched Holdout (`{hold.get('days', 0)}`d)** | `{hold.get('trades', 0)}` trades · Win `{hold.get('win_pct', '—')}%` · Avg `{hold.get('avg_pts', '—')} pts` · **PF `{hold.get('profit_factor', '—')}`** |
+| **Grid Trials Corrected (`N`)** | `{bias.get('n_trials', len(S1_SETUPS) * len(S1_EV_GRID))}` (`{len(S1_SETUPS)}` setups × `{len(S1_EV_GRID)}` EV hurdles) |
+| **Deflated Sharpe Probability (DSR)** | `{bias.get('dsr_prob', '—')}` (per-trade SR `{bias.get('sr_per_trade', '—')}` vs null max hurdle `{bias.get('sr0_hurdle', '—')}`) |
+| **Prob. of Backtest Overfitting (PBO)** | `{bias.get('pbo_pct', '—')}%` |
+| **Holdout Block-Bootstrap 95% CI** | `{bias.get('holdout_ci95_pts', ['—', '—'])}` option pts/trade (`P(>0) = {bias.get('boot_prob_pos', '—')}`) |
+| **Production Gate Verdict** | `{'EDGE PROVEN' if gate.get('ok') else 'SHADOW ONLY'}` — {gate.get('why', 'unverified')} |
+
+## 3. Production Execution Gates & Portfolio Risk Limits (`PROD_SCALP_CONFIG`)
+
+| Gate / Control | Threshold | Enforcement |
+| :--- | :--- | :--- |
+| **Max Spot Tick Age** | `{PROD_SCALP_CONFIG['max_spot_age_s']} s` | Blocks signal & manual entries when stale |
+| **Max Option-Chain Age** | `{PROD_SCALP_CONFIG['max_chain_age_s']} s` | Requires live NSE quote (blocks cached close snapshots) |
+| **Max Executable Quote Age** | `{PROD_SCALP_CONFIG['max_quote_age_s']} s` | Rejects stale CE/PE bid-ask quotes |
+| **Max Bid-Ask Spread** | `{PROD_SCALP_CONFIG['max_spread_pts']} pts` (`{PROD_SCALP_CONFIG['max_spread_pct']}%`) | Hard order reject above `{PROD_SCALP_CONFIG['reject_spread_pts']} pts` |
+| **Max Live vs Model Cost** | `{PROD_SCALP_CONFIG['max_cost_vs_model_mult']}×` | Re-evaluates net EV using live ask/bid + ToD slippage |
+| **Min ATM Strike OI** | `{PROD_SCALP_CONFIG['min_atm_oi']:,}` | Enforces liquidity & partial-fill depth scaling |
+| **Min Pre-Entry Quality Score** | `{PROD_SCALP_CONFIG['min_quality_score']} / 100` | 7-factor score (edge, freshness, spread, OI, regime, flow, 30m) |
+| **Manual Confirmation & Cooldown** | `{PROD_SCALP_CONFIG['manual_confirm_ttl_s']} s` TTL · `{PROD_SCALP_CONFIG['manual_cooldown_s']} s` cooldown | 2-step arm+confirm; zero guard bypass |
+| **Portfolio Daily Loss Cap** | `{PROD_SCALP_CONFIG['portfolio_daily_loss_pct']}%` (`₹{CFG.risk.capital * PROD_SCALP_CONFIG['portfolio_daily_loss_pct'] / 100:,.0f}`) | Aggregated across signal, manual, 30m, swing stocks & options |
+| **Portfolio Open Risk Cap** | `{PROD_SCALP_CONFIG['portfolio_max_open_risk_pct']}%` (`₹{CFG.risk.capital * PROD_SCALP_CONFIG['portfolio_max_open_risk_pct'] / 100:,.0f}`) | Aggregated stop-loss exposure across all execution books |
+| **Portfolio Option Premium Cap** | `{PROD_SCALP_CONFIG['portfolio_max_option_prem_pct']}%` (`₹{CFG.risk.capital * PROD_SCALP_CONFIG['portfolio_max_option_prem_pct'] / 100:,.0f}`) | Aggregated long option outlay |
+| **Drift Auto-Shadow Triggers** | `mean|z| > {PROD_SCALP_CONFIG['drift_max_abs_z']}`, `cost > {PROD_SCALP_CONFIG['drift_max_cost_ratio']}×`, `EV gap < -{PROD_SCALP_CONFIG['drift_max_ev_shortfall_pts']}p` | Automatically demotes live model to `SHADOW (DRIFT)` |
+
+## 4. Measured Runtime Latency Telemetry (Current Process)
+
+| Stage | Samples | p50 | p95 | p99 |
+| :--- | :--- | :--- | :--- | :--- |
+{_lat_row("Tick -> Server Receipt", "tick_to_server")}
+{_lat_row("1m Feature + Model Inference", "inference")}
+{_lat_row("SSE Wire Delivery", "sse_delivery")}
+{_lat_row("Browser Frame Render", "browser_render")}
+
+## 5. Observability & Reconciliation Endpoints
+
+- `GET /health` — Incident-grade JSON health probe (`200` healthy / `503` degraded during market hours), per-feed staleness & error counters, worker heartbeat lag, SSE client count, drift state, and cross-book risk utilization.
+- `GET /api/metrics` — Rolling `p50 / p95 / p99` latency distributions and push sequence counters.
+- `GET /api/reconcile` & `python nifty50_bot.py reconcile` — Daily expected-vs-realized P&L, predicted-vs-observed 1m move accuracy, modelled-vs-quoted spread cost audit, and blocked-trade reason breakdown.
+- `python nifty50_bot.py docs` — Regenerates this specification directly from code and tests.
+"""
+    target.write_text(md)
+
+    # Also auto-sync README.md live snapshot block & test count when invoked on default target
+    if out_path is None and README_FILE.exists():
+        r_txt = README_FILE.read_text()
+        ci = bias.get("holdout_ci95_pts", ["—", "—"])
+        block = (
+            f"{_README_START}\n"
+            f"### Live Code & Validation Snapshot (Auto-Synced by `python nifty50_bot.py docs`)\n"
+            f"- **Scalper Version & Config Fingerprint**: `{S1_VERSION}` (`{cfg_id}`) · Mode: `{mode_str}`\n"
+            f"- **Causal 1m Inputs & Automated Tests**: `{len(S1_FEATURES)}` features · `{n_tests}` unit & integration tests\n"
+            f"- **Purged Walk-Forward (`{M.get('days', 0)}`d, Purge `{val.get('purge_bars', 30)}` bars, Embargo `{val.get('embargo_days', 1)}`d)**: "
+            f"Selection `{sel.get('trades', 0)}` tr (`{sel.get('avg_pts', 0):+.2f}p`, PF `{sel.get('profit_factor', '—')}`) · "
+            f"Untouched Holdout `{hold.get('trades', 0)}` tr (`{hold.get('win_pct', '—')}%` win, **`{hold.get('avg_pts', 0):+.2f}p`**, **PF `{hold.get('profit_factor', '—')}`**)\n"
+            f"- **Selection-Bias Audit (`{bias.get('n_trials', 48)}` trials)**: Deflated Sharpe `DSR = {bias.get('dsr_prob', '—')}` · "
+            f"`PBO = {bias.get('pbo_pct', '—')}%` · Holdout 95% Block-Bootstrap CI `[{ci[0]}, {ci[1]}]p` (`P(>0) = {bias.get('boot_prob_pos', '—')}`)\n"
+            f"- **Canonical Full Specification**: [docs/SYSTEM_SPEC.md](docs/SYSTEM_SPEC.md)\n"
+            f"{_README_END}"
+        )
+        if _README_START in r_txt and _README_END in r_txt:
+            pre = r_txt.split(_README_START)[0]
+            post = r_txt.split(_README_END, 1)[1]
+            r_txt = pre + block + post
+        import re as _re
+        r_txt = _re.sub(r"Runs all \*\*\d+\*\* offline automated unit & integration tests",
+                        f"Runs all **{n_tests}** offline automated unit & integration tests", r_txt)
+        README_FILE.write_text(r_txt)
+
+    return target, md
+
+
+__all__ = ["DOCS_FILE", "README_FILE", "count_project_tests", "generate_system_docs"]

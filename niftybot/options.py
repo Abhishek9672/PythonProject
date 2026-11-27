@@ -1,0 +1,195 @@
+"""Nifty option ideas (paper).
+
+Part of the niftybot package - every module sees every name, exactly as when this
+was one file (see niftybot/__init__.py)."""
+from __future__ import annotations
+
+from .config import *  # noqa: F401,F403
+from .logs import *  # noqa: F401,F403
+from .indicators import *  # noqa: F401,F403
+from .data import *  # noqa: F401,F403
+from .signals import *  # noqa: F401,F403
+
+
+# ---------------------------------------------------------------------------
+# NIFTY OPTIONS (paper only)
+# ---------------------------------------------------------------------------
+
+
+def pick_expiry(feed: DataFeed, oc: OptionsConfig = CFG.options) -> date:
+    today = datetime.now(IST).date()
+    chain = feed.option_chain()
+    if chain is not None:
+        for e in sorted(chain.expiry.unique()):
+            if (e - today).days >= oc.min_days_to_expiry:
+                return e
+    d = today  # fallback: Nifty weekly expiry is Tuesday
+    while True:
+        d += timedelta(days=1)
+        if d.weekday() == 1 and (d - today).days >= oc.min_days_to_expiry:
+            return d
+
+
+def option_quote(feed: DataFeed, kind: str, strike: float, expiry: date,
+                 need_source: str | None = None, oc: OptionsConfig = CFG.options):
+    """Returns (premium, source) where source is 'NSE' or 'estimate'."""
+    if need_source in (None, "NSE"):
+        chain = feed.option_chain()
+        if chain is not None:
+            m = chain[(chain.expiry == expiry) & (chain.strike == strike)]
+            if len(m) and m.iloc[0][f"{kind.lower()}_ltp"] > 0:
+                return float(m.iloc[0][f"{kind.lower()}_ltp"]), "NSE"
+        if need_source == "NSE":
+            return None, "NSE"
+    spot, vix = feed.spot(YF["nifty"]), feed.spot(YF["vix"])
+    t = (datetime.combine(expiry, dtime(15, 30), IST) - datetime.now(IST)).total_seconds()
+    return round(bs_price(spot, strike, max(t, 0) / (365 * 86400), oc.risk_free, vix / 100, kind), 2), "estimate"
+
+
+def option_bid_ask(feed: DataFeed, kind: str, strike: float, expiry: date):
+    chain = feed.option_chain()
+    if chain is None:
+        return None
+    m = chain[(chain.expiry == expiry) & (chain.strike == strike)]
+    if not len(m):
+        return None
+    k = kind.lower()
+    bid, ask = float(m.iloc[0].get(f"{k}_bid", 0) or 0), float(m.iloc[0].get(f"{k}_ask", 0) or 0)
+    return (bid, ask) if bid > 0 and ask > 0 else None
+
+
+def option_fill(feed: DataFeed, op_kind: str, strike: float, expiry: date, mid: float, side: str,
+                source: str, oc: "OptionsConfig" = None) -> float:
+    """Realistic paper fill: pay the ask / receive the bid (or an estimated half-spread)."""
+    oc = oc or CFG.options
+    ba = option_bid_ask(feed, op_kind, strike, expiry) if source == "NSE" else None
+    if ba:
+        return ba[1] if side == "BUY" else ba[0]
+    h = oc.est_half_spread_pct / 100
+    return round(mid * (1 + h) if side == "BUY" else mid * (1 - h), 2)
+
+
+def option_exit_premiums(fill: float, spot: float, strike: float, expiry: date, kind: str, vix: float,
+                         now: datetime | None = None, oc: OptionsConfig = CFG.options) -> tuple[float, float]:
+    """Option price expected if Nifty reaches the stop / target about a day later (before the
+    half-spread haircut). Uses this option's own implied volatility, from the price paid."""
+    now = now or datetime.now(IST)
+    sign = 1 if kind == "CE" else -1
+    secs = (datetime.combine(expiry, dtime(15, 30), IST) - now).total_seconds()
+    t_now, t_left = max(secs / 86400, 0.1) / 365, max(secs / 86400 - 1, 0.1) / 365
+    iv = implied_vol(fill, spot, strike, t_now, oc.risk_free, kind) or (vix / 100)
+    return (bs_price(spot * (1 - sign * oc.underlying_stop_pct / 100), strike, t_left, oc.risk_free, iv, kind),
+            bs_price(spot * (1 + sign * oc.underlying_target_pct / 100), strike, t_left, oc.risk_free, iv, kind))
+
+
+def plan_option(feed: DataFeed, view: dict, capital: float,
+                oc: OptionsConfig = CFG.options) -> dict | str:
+    """What option trade the market view supports - a dict, or a reason string for none."""
+    if not oc.enabled:
+        return "options disabled in config"
+    kind = {"BULLISH": "CE", "BEARISH": "PE"}.get(view["regime"])
+    if not kind:
+        return f"market NEUTRAL (score {view['score']:+d}) - no option trade"
+    if view.get("sideways"):
+        return "sideways market - no directional option trade"
+    if view.get("confidence", 100) < CFG.market.min_confidence_options:
+        return (f"confidence {view.get('confidence')}% < {CFG.market.min_confidence_options}% "
+                "(indicators disagree)")
+    if kind == "CE" and view["hard_blocks"]:
+        return "bullish score but hard block active (" + "; ".join(view["hard_blocks"]) + ") - no CE"
+    if view.get("vix", 0) > oc.max_vix:
+        return f"VIX {view['vix']:.1f} > {oc.max_vix} - premiums too expensive"
+    ctx = view.get("intraday")
+    if ctx:
+        need = "UP" if kind == "CE" else "DOWN"
+        if ctx["trend"] != need:
+            return f"15-min Nifty trend is {ctx['trend']} - {kind} needs it {need} (multi-timeframe check)"
+        if kind == "CE" and ctx["gap_up_reversal"]:
+            return "gap-up reversal today - no CE"
+        if kind == "PE" and ctx["gap_down_recovery"]:
+            return "gap-down recovery today - no PE"
+    spot = feed.spot(YF["nifty"])
+    strike = round(spot / oc.strike_step) * oc.strike_step
+    expiry = pick_expiry(feed)
+    px, src = option_quote(feed, kind, strike, expiry)
+    if not px or px <= 0:
+        return "could not price the option"
+    liquidity = "not checked - THEORETICAL estimate, not a real quote (NSE prices unavailable)"
+    if src == "NSE":
+        sc = CFG.safety
+        chain = feed.option_chain()
+        row = chain[(chain.expiry == expiry) & (chain.strike == strike)].iloc[0]
+        k = kind.lower()
+        bid, ask, oi, vol = row[f"{k}_bid"], row[f"{k}_ask"], row[f"{k}_oi"], row[f"{k}_vol"]
+        if bid > 0 and ask > 0:
+            spread = (ask - bid) / px * 100
+            if spread > sc.max_option_spread_pct:
+                return f"bid-ask spread {spread:.1f}% > {sc.max_option_spread_pct}% - poor liquidity"
+        else:
+            spread = None
+        if oi and oi < sc.min_option_oi:
+            return f"open interest {oi:,.0f} < {sc.min_option_oi:,.0f} - poor liquidity"
+        if vol and vol < sc.min_option_volume:
+            return f"volume {vol:,.0f} < {sc.min_option_volume:,.0f} - poor liquidity"
+        iv = row.get(f"{k}_iv", 0)
+        liquidity = (f"spread {spread:.1f}%" if spread is not None else "spread n/a") + \
+            f", OI {oi:,.0f} ({row.get(f'{k}_chg_oi', 0):+,.0f} today), volume {vol:,.0f}" + \
+            (f", IV {iv:.1f}%" if iv else "") + " [real NSE quote]"
+    lot_size = nifty_lot_size()
+    fill = option_fill(feed, kind, strike, expiry, px, "BUY", src)
+    vix = view.get("vix") or feed.spot(YF["vix"])
+    sign = 1 if kind == "CE" else -1
+    t_left = max((datetime.combine(expiry, dtime(15, 30), IST) - datetime.now(IST)).total_seconds()
+                 / 86400 - 1, 0.1) / 365
+    if oc.exit_basis == "underlying":
+        # premium expected if Nifty hits the stop/target after ~1 day. Uses the option's OWN implied
+        # volatility (from the price we pay), so the expected loss matches this option - India VIX can
+        # be well away from one strike's IV, which made the stop look ~Rs 1,800 smaller than it was.
+        stop_prem, tgt_prem = option_exit_premiums(fill, spot, strike, expiry, kind, vix, oc=oc)
+        stop_prem = max(stop_prem * (1 - oc.est_half_spread_pct / 100), fill * (1 - oc.premium_hard_stop_pct / 100))
+    else:
+        stop_prem, tgt_prem = fill * (1 - oc.stop_loss_pct / 100), fill * (1 + oc.target_pct / 100)
+    risk_lot = max(fill - stop_prem, 0.01) * lot_size
+    lot_cost = fill * lot_size
+    risk_budget = capital * oc.max_risk_pct / 100 * vix_multiplier(view.get("vix"))
+    lots = min(math.floor(risk_budget / risk_lot), math.floor(capital * oc.max_premium_pct / 100 / lot_cost))
+    if lots < 1 and getattr(oc, "debit_spread_enabled", False):
+        short_strike = strike + sign * getattr(oc, "spread_width_pts", 200)
+        s_px, s_src = option_quote(feed, kind, short_strike, expiry)
+        if s_px and s_px > 0:
+            s_fill = option_fill(feed, kind, short_strike, expiry, s_px, "SELL", s_src, oc=oc)
+            net_fill = round(fill - s_fill, 2)
+            if net_fill >= 5.0:
+                if oc.exit_basis == "underlying":
+                    s_stop, s_tgt = option_exit_premiums(s_fill, spot, short_strike, expiry, kind, vix, oc=oc)
+                    sp_stop = max(0.0, (stop_prem - s_stop) * (1 - oc.est_half_spread_pct / 100))
+                    sp_stop = max(sp_stop, net_fill * (1 - oc.premium_hard_stop_pct / 100))
+                    sp_tgt = min(float(getattr(oc, "spread_width_pts", 200)), max(net_fill * 1.15, tgt_prem - s_tgt))
+                else:
+                    sp_stop = net_fill * (1 - oc.stop_loss_pct / 100)
+                    sp_tgt = min(float(getattr(oc, "spread_width_pts", 200)), net_fill * (1 + oc.target_pct / 100))
+                sp_risk_lot = max(net_fill - sp_stop, 0.01) * lot_size
+                sp_cost = net_fill * lot_size
+                sp_lots = min(math.floor(risk_budget / sp_risk_lot),
+                              math.floor(capital * oc.max_premium_pct / 100 / sp_cost))
+                if sp_lots >= 1:
+                    return {
+                        "kind": kind, "structure": "DEBIT_SPREAD",
+                        "strike": strike, "short_strike": short_strike, "expiry": expiry,
+                        "premium": round(px - s_px, 2), "fill": net_fill, "short_fill": round(s_fill, 2),
+                        "source": src if src == s_src else "estimate", "spot": spot,
+                        "lots": sp_lots, "qty": sp_lots * lot_size, "lot_size": lot_size,
+                        "max_loss_rs": round(sp_cost * sp_lots, 0),
+                        "liquidity": liquidity + f" [vertical {strike:.0f}/{short_strike:.0f} {kind} debit spread]",
+                        "target": round(sp_tgt, 2), "stop_loss": round(sp_stop, 2),
+                    }
+    if lots < 1:
+        return (f"1 lot costs Rs {lot_cost:,.0f} (expected loss at stop Rs {risk_lot:,.0f}) "
+                f"- over the Rs {risk_budget:,.0f} risk budget")
+    return {"kind": kind, "structure": "SINGLE", "strike": strike, "expiry": expiry, "premium": px,
+            "fill": round(fill, 2), "source": src, "spot": spot, "lots": lots, "qty": lots * lot_size,
+            "lot_size": lot_size, "liquidity": liquidity, "target": round(tgt_prem, 2),
+            "stop_loss": round(stop_prem, 2)}
+
+
+__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

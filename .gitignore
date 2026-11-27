@@ -1,0 +1,17 @@
+# Runtime data, databases, logs, and downloaded candle histories
+data/
+backups/
+backups_live/
+
+# Virtual environments & Python bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# IDE & OS metadata
+.idea/
+.vscode/
+.DS_Store

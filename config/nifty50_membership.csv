@@ -1,0 +1,23 @@
+symbol,start,end
+# Nifty 50 changes since 2024, from the NSE Indices semi-annual review press releases
+# (niftyindices.com > Resources > Press Release; announced Feb/Aug, effective end-Mar/end-Sep).
+# Effective dates used below: 28-Mar-2024, 30-Sep-2024, 28-Mar-2025, 30-Sep-2025, 30-Sep-2026
+# (the Mar-2026 review made no Nifty 50 change). Check new reviews and add rows here.
+# A blank start = member since before 2024; blank end = still a member.
+# Membership BEFORE 2024 is not modelled (survivorship bias remains for earlier years).
+UPL,,2024-03-27
+SHRIRAMFIN,2024-03-28,
+DIVISLAB,,2024-09-27
+LTIM,,2024-09-27
+BEL,2024-09-30,
+TRENT,2024-09-30,
+BPCL,,2025-03-27
+BRITANNIA,,2025-03-27
+JIOFIN,2025-03-28,
+ETERNAL,2025-03-28,
+HEROMOTOCO,,2025-09-29
+INDUSINDBK,,2025-09-29
+INDIGO,2025-09-30,
+MAXHEALTH,2025-09-30,
+WIPRO,,2026-09-29
+BSE,2026-09-30,
