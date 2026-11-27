@@ -1,3 +1,9 @@
+# Secrets & environment files (Angel One API key, PIN, TOTP secret)
+.env
+*.env
+.env.*
+!.env.example
+
 # Runtime data, databases, logs, and downloaded candle histories
 data/
 backups/

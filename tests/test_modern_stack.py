@@ -20,6 +20,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 from niftybot.api_server import FRONTEND_DIST_DIR, create_app  # noqa: E402
 from niftybot.lakehouse import ParquetLakehouse  # noqa: E402
 from niftybot.scheduler import TradingScheduler  # noqa: E402
+from niftybot.worker_service import verify_live_worker_authorization  # noqa: E402
 
 b: Any = _b_mod
 
@@ -171,6 +172,49 @@ class TestModernStackUpgrade(unittest.TestCase):
         if (FRONTEND_DIST_DIR / "index.html").exists():
             dist_html = (FRONTEND_DIST_DIR / "index.html").read_text()
             self.assertIn("/assets/", dist_html)
+
+    def test_dotenv_gitignored_and_live_worker_guard(self) -> None:
+        gi = (ROOT / ".gitignore").read_text().splitlines()
+        self.assertIn(".env", gi)
+        self.assertIn("*.env", gi)
+
+        # Paper mode needs no confirmation
+        verify_live_worker_authorization(live=False, auto=True, env={})
+
+        # --live + --auto is unconditionally forbidden
+        with self.assertRaises(PermissionError):
+            verify_live_worker_authorization(
+                live=True,
+                auto=True,
+                env={"NIFTYBOT_LIVE_CONFIRM": "YES", "ANGEL_STATIC_IP": "203.0.113.10"},
+                public_ip_fn=lambda: "203.0.113.10",
+            )
+
+        # Missing NIFTYBOT_LIVE_CONFIRM=YES is refused
+        with self.assertRaises(PermissionError):
+            verify_live_worker_authorization(
+                live=True,
+                auto=False,
+                env={"ANGEL_STATIC_IP": "203.0.113.10"},
+                public_ip_fn=lambda: "203.0.113.10",
+            )
+
+        # Mismatched or missing static IP is refused
+        with self.assertRaises(PermissionError):
+            verify_live_worker_authorization(
+                live=True,
+                auto=False,
+                env={"NIFTYBOT_LIVE_CONFIRM": "YES", "ANGEL_STATIC_IP": "203.0.113.10"},
+                public_ip_fn=lambda: "198.51.100.99",
+            )
+
+        # Matching static IP + explicit NIFTYBOT_LIVE_CONFIRM=YES passes
+        verify_live_worker_authorization(
+            live=True,
+            auto=False,
+            env={"NIFTYBOT_LIVE_CONFIRM": "YES", "ANGEL_STATIC_IP": "203.0.113.10"},
+            public_ip_fn=lambda: "203.0.113.10",
+        )
 
 
 if __name__ == "__main__":
