@@ -7,11 +7,14 @@
 | Parameter | Live Code Value |
 | :--- | :--- |
 | **Execution Mode** | `PAPER SIMULATION` (`IS_LIVE = False`) |
-| **Git Commit SHA** | `0eb5a79ba7` |
+| **Backend Tech Stack** | `FastAPI` + `Pydantic v2` + `APScheduler` + `DuckDB / ZSTD Parquet` (`uv` / `ruff` / `mypy`) |
+| **Frontend Tech Stack** | `React 18` + `TypeScript` + `Vite` + `Lightweight Charts` + `TanStack Query` (4 Workspaces) |
+| **Deployment Targets** | Multi-stage `Dockerfile` + `docker-compose.yml` + `systemd` (`niftybot-api` & `niftybot-worker`) |
+| **Git Commit SHA** | `8cd77963ce` |
 | **Scalper Model Version** | `s1-v3` |
-| **Production Config Fingerprint** | `s1-v3:production:0eb5a79:90f69123af` |
+| **Production Config Fingerprint** | `s1-v3:production:8cd7796:2ef9966831` |
 | **1-Minute Feature Count** | `68` strictly causal features |
-| **Discovered Automated Tests** | `269` unit & integration tests |
+| **Discovered Automated Tests** | `274` unit & integration tests |
 | **Paper Capital & Lot Size** | `₹100,000` · Lot `65` |
 | **Go-Live Statistical Gate** | `Holdout >= 100 trades` · `DSR >= 0.95` · `95% CI > 0` |
 | **Practice Stream Status** | `RESEARCH-ONLY` (`practice_research_only = True`) — never an execution candidate |

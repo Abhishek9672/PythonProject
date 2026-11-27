@@ -67,6 +67,9 @@ def generate_system_docs(out_path: Path | None = None) -> tuple[Path, str]:
 | Parameter | Live Code Value |
 | :--- | :--- |
 | **Execution Mode** | `{mode_str}` (`IS_LIVE = {IS_LIVE}`) |
+| **Backend Tech Stack** | `FastAPI` + `Pydantic v2` + `APScheduler` + `DuckDB / ZSTD Parquet` (`uv` / `ruff` / `mypy`) |
+| **Frontend Tech Stack** | `React 18` + `TypeScript` + `Vite` + `Lightweight Charts` + `TanStack Query` (4 Workspaces) |
+| **Deployment Targets** | Multi-stage `Dockerfile` + `docker-compose.yml` + `systemd` (`niftybot-api` & `niftybot-worker`) |
 | **Git Commit SHA** | `{git_head_commit()}` |
 | **Scalper Model Version** | `{S1_VERSION}` |
 | **Production Config Fingerprint** | `{cfg_id}` |
@@ -134,6 +137,7 @@ def generate_system_docs(out_path: Path | None = None) -> tuple[Path, str]:
             f"{_README_START}\n"
             f"### Live Code & Validation Snapshot (Auto-Synced by `python nifty50_bot.py docs`)\n"
             f"- **Scalper Version & Config Fingerprint**: `{S1_VERSION}` (`{cfg_id}`) · Mode: `{mode_str}`\n"
+            f"- **Modern Tech Stack**: `FastAPI` + `Pydantic v2` + `APScheduler` + `DuckDB/Parquet` + `React/TypeScript/Vite` (`Lightweight Charts` + `TanStack Query`) + `Docker/systemd`\n"
             f"- **Causal 1m Inputs & Automated Tests**: `{len(S1_FEATURES)}` features · `{n_tests}` unit & integration tests\n"
             f"- **Purged Walk-Forward (`{M.get('days', 0)}`d, Purge `{val.get('purge_bars', 30)}` bars, Embargo `{val.get('embargo_days', 1)}`d)**: "
             f"Selection `{sel.get('trades', 0)}` tr (`{sel.get('avg_pts', 0):+.2f}p`, PF `{sel.get('profit_factor', '—')}`) · "

@@ -1,0 +1,232 @@
+export type WorkspaceTab = "trade" | "options" | "swing" | "quant";
+
+export interface BarPoint {
+  time: number;
+  label: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  vwap?: number | null;
+  ema20?: number | null;
+}
+
+export interface BookExposure {
+  execution: boolean;
+  research_only?: boolean;
+  open_count?: number;
+  open_risk_rs?: number;
+  used_rs?: number;
+  option_prem_rs?: number;
+  realised_today_rs?: number;
+  unrealised_rs?: number;
+  trades_today?: number;
+  stale_open_pos?: boolean;
+}
+
+export interface PortfolioExposure {
+  capital: number;
+  lot_size: number;
+  ledger_ok?: boolean;
+  ledger_errors?: string[];
+  stale_open_scalp?: boolean;
+  reservations_count?: number;
+  reserved_risk_rs?: number;
+  reserved_value_rs?: number;
+  all_time_realised_rs?: number;
+  portfolio_equity_rs?: number;
+  realised_today_rs?: number;
+  unrealised_rs?: number;
+  net_today_rs: number;
+  open_risk_rs: number;
+  used_rs?: number;
+  option_prem_rs: number;
+  net_beta_rs?: number;
+  net_beta_pct?: number;
+  sector_counts?: Record<string, number>;
+  sector_used_rs?: Record<string, number>;
+  call_exposure_count: number;
+  put_exposure_count: number;
+  books: Record<string, BookExposure>;
+}
+
+export interface ScalpReading {
+  bar: string;
+  time?: string;
+  session_date?: string;
+  price: number;
+  vwap?: number;
+  atr_pts: number;
+  regime: string;
+  signal: string;
+  best: "CALL" | "PUT";
+  ev_best: number;
+  ev_live?: number;
+  ev_rs_lot: number;
+  cost_pts: number;
+  live_cost_pts?: number;
+  cost_src: string;
+  delta: number;
+  conviction: number;
+  latency_ms?: number;
+  why?: string[];
+  next1: { p_up: number; move_pts: number };
+  sides: {
+    CALL: { p_win: number; ev: number; exp_nifty_pts: number };
+    PUT: { p_win: number; ev: number; exp_nifty_pts: number };
+  };
+  setup: {
+    hold: number;
+    target_pts: number;
+    stop_pts: number;
+    target_opt?: number;
+    stop_opt?: number;
+    rr?: number;
+  };
+  quality?: {
+    ok: boolean;
+    score: number;
+    min_score: number;
+  };
+  quote?: {
+    ok: boolean;
+    reason?: string;
+    strike?: number;
+    leg?: string;
+    bid?: number;
+    ask?: number;
+    spread_pts?: number;
+    live_cost_pts?: number;
+  } | null;
+  drivers?: Array<{ name: string; impact: number }>;
+}
+
+export interface ScalpPosition {
+  kind: string;
+  side: "CALL" | "PUT";
+  entry_time: string;
+  entry: number;
+  target: number;
+  stop: number;
+  init_stop?: number;
+  exit_by: string;
+  lots: number;
+  premium: number;
+  used: number;
+  risk_rs: number;
+  trailed?: boolean;
+  fill_ratio?: number;
+  mfe_pts?: number;
+  mae_pts?: number;
+  nifty_pts: number;
+  option_pts: number;
+  rs: number;
+}
+
+export interface ArmedOrder {
+  confirm_token: string;
+  side: "CALL" | "PUT";
+  ttl_s: number;
+  spot: number;
+  strike: number;
+  leg: string;
+  ask: number;
+  spread_pts?: number | null;
+  lots: number;
+  risk_rs: number;
+  used_rs: number;
+  expiresAtMs: number;
+}
+
+export interface ScalpState {
+  status: string;
+  open: boolean;
+  trail: boolean;
+  manual_cooldown_s: number;
+  config_id: string;
+  history_days: number;
+  sent_ms?: number;
+  signal: ScalpReading | null;
+  live: ScalpReading | null;
+  position: ScalpPosition | null;
+  portfolio?: PortfolioExposure;
+  feed_gate?: {
+    ok: boolean;
+    degraded?: boolean;
+    market_open?: boolean;
+    reasons?: string[];
+    feeds?: Record<string, { ok: boolean; age_s?: number | null; source?: string }>;
+  };
+  drift?: {
+    ok: boolean;
+    shadow_active: boolean;
+    reasons?: string[];
+    metrics?: Record<string, number | string | null>;
+  };
+  model?: {
+    ok: boolean;
+    version?: string;
+    reason?: string;
+    days?: number;
+    trained?: string;
+    inputs?: number;
+    thr?: number;
+    config_id?: string;
+    setup?: { tx: number; ts: number; hold: number };
+    gate?: { ok: boolean; why: string };
+    validation?: { purge_bars?: number; embargo_days?: number; folds?: number };
+    report?: Record<string, any>;
+  };
+  today?: Record<string, any>;
+  chain?: Record<string, any> | null;
+  flow?: Record<string, any> | null;
+  tape?: Array<{ t: string; p: number; d: number; src: string }>;
+  practice?: {
+    on: boolean;
+    research_only: boolean;
+    mode: string;
+    tested?: string;
+    check?: { ok: boolean; checks?: Array<{ name: string; ok: boolean; info?: boolean; detail: string }> };
+    position?: ScalpPosition | null;
+  };
+}
+
+export interface DashState {
+  version: number;
+  token: string;
+  status: string;
+  error?: string | null;
+  bot_owner?: string;
+  live?: string | null;
+  struct?: Record<string, any> | null;
+  bot?: Record<string, any> | null;
+  history?: { status: string; days: number } | null;
+  overnight?: Record<string, any> | null;
+}
+
+export interface HealthData {
+  status: string;
+  degraded: boolean;
+  market_open: boolean;
+  degraded_reasons: string[];
+  config_id: string;
+  mode: string;
+  stack?: string;
+  uptime_s: number;
+  connections: { sse_clients: number; client_resets: number };
+  workers: Record<string, any>;
+  feed_errors: Record<string, any>;
+  latency_ms: Record<string, { n?: number; p50_ms?: number | null; p95_ms?: number | null; p99_ms?: number | null }>;
+  drift: Record<string, any>;
+  portfolio: PortfolioExposure;
+  scheduler?: { running: boolean; engine: string; job_count: number; jobs: Array<{ id: string; next_run: string | null }> };
+}
+
+export interface LakehouseData {
+  ok: boolean;
+  engine: string;
+  parquet_dir: string;
+  tables: Array<{ name: string; parquet_file: string; rows: number; size_kb: number; updated_at?: string }>;
+  regime_attribution: Array<{ regime: string; trades: number; win_pct: number; net_rs: number; avg_opt_pts: number }>;
+  book_rollup: Array<{ book: string; trades: number; total_rs: number; win_pct: number }>;
+}

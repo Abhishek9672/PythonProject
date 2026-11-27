@@ -1,0 +1,27 @@
+[Unit]
+Description=NIFTY 50 Order Execution & Risk Engine Worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=niftybot
+Group=niftybot
+WorkingDirectory=/opt/niftybot
+EnvironmentFile=-/opt/niftybot/.env
+Environment="PYTHONUNBUFFERED=1"
+Environment="TZ=Asia/Kolkata"
+ExecStart=/opt/niftybot/.venv/bin/python -m niftybot.worker_service --auto
+ExecStop=/bin/kill -SIGTERM $MAINPID
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=10
+StartLimitIntervalSec=300
+StartLimitBurst=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/niftybot/data /opt/niftybot/config /opt/niftybot/backups /opt/niftybot/backups_live
+
+[Install]
+WantedBy=multi-user.target

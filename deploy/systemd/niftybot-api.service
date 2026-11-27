@@ -1,0 +1,25 @@
+[Unit]
+Description=NIFTY 50 FastAPI + DuckDB Terminal Web Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=niftybot
+Group=niftybot
+WorkingDirectory=/opt/niftybot
+EnvironmentFile=-/opt/niftybot/.env
+Environment="PYTHONUNBUFFERED=1"
+Environment="TZ=Asia/Kolkata"
+ExecStart=/opt/niftybot/.venv/bin/python -m niftybot.api_server --host 127.0.0.1 --port 8050 --no-browser --no-worker
+Restart=on-failure
+RestartSec=5
+StartLimitIntervalSec=300
+StartLimitBurst=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/niftybot/data /opt/niftybot/config /opt/niftybot/docs
+
+[Install]
+WantedBy=multi-user.target

@@ -1068,7 +1068,10 @@
     <div class="p-col">
       <div class="bar-head">
         <span class="bar-title">DAILY RECONCILIATION &amp; BLOCKED TRADES</span>
-        <button class="btn sm" id="btnRefreshRecon" type="button">Refresh</button>
+        <div style="display:flex;gap:6px">
+          <button class="btn flat sm" id="btnResumeWatchdog" type="button" onclick="state&&state.token&&fetch('/api/watchdog/resume',{method:'POST',headers:{'X-Token':state.token}}).then(()=>fetchOpsData())">↻ Resume Watchdog</button>
+          <button class="btn sm" id="btnRefreshRecon" type="button">Refresh</button>
+        </div>
       </div>
       <div class="p-pad" id="opsReconcileBox"></div>
     </div>
