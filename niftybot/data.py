@@ -102,14 +102,14 @@ class DataFeed:
     _eq_nse_cache: dict = {}
     _yahoo_delay_warned: set = set()
 
-    def last_price(self, name: str) -> float:
-        """Paper equity quote: prefer fresh LIVE_PRICES or live NSE quote when dashboard/livefeed is active,
-        falling back to Yahoo fast_info with an explicit delay warning."""
+    def realtime_equity_price(self, name: str) -> float:
+        """Equity quote preferring fresh LIVE_PRICES or direct live NSE /api/quote-equity
+        (works in both dashboard and isolated paper-bot subprocesses), before Yahoo fallback."""
         lp = LIVE_PRICES.get(f"{name}.NS") or LIVE_PRICES.get(name)
         if lp and time.time() - lp[1] <= LIVE_MAX_AGE:
             return float(lp[0])
-        from . import dashboard as _dash
-        if getattr(_dash, "_ACTIVE_LIVEFEED", None) is not None:
+        is_offline_test = (DataFeed.history is not _ORIG_DATAFEED_HISTORY and "nse_json" not in self.__dict__)
+        if not is_offline_test:
             hit = self._eq_nse_cache.get(name)
             if hit and time.time() - hit[1] <= 3.0:
                 return float(hit[0])
@@ -123,11 +123,14 @@ class DataFeed:
             except Exception as e:
                 log.warning("Live NSE quote for %s unavailable (%s) - falling back to potentially delayed Yahoo quote",
                             name, e)
-        if name not in self._yahoo_delay_warned and getattr(_dash, "_ACTIVE_LIVEFEED", None) is not None:
-            self._yahoo_delay_warned.add(name)
-            log.warning("Paper quote for %s using Yahoo Finance fallback (can be up to 15 min delayed)", name)
+            if name not in self._yahoo_delay_warned:
+                self._yahoo_delay_warned.add(name)
+                log.warning("Paper quote for %s using Yahoo Finance fallback (can be up to 15 min delayed)", name)
         fi = self.yf.Ticker(f"{name}.NS").fast_info
         return float(fi["last_price"])
+
+    def last_price(self, name: str) -> float:
+        return self.realtime_equity_price(name)
 
     def pct_change_last(self, symbol: str) -> float:
         df = self.history(symbol, "1mo")
@@ -406,6 +409,9 @@ class DataFeed:
             return near(ds)
         log.info("%s: no results calendar available - skipping to be safe", name)
         return CFG.stock.results_unknown_skip
+
+
+_ORIG_DATAFEED_HISTORY = DataFeed.history
 
 
 __all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

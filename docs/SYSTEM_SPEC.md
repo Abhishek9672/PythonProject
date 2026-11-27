@@ -7,11 +7,11 @@
 | Parameter | Live Code Value |
 | :--- | :--- |
 | **Execution Mode** | `PAPER SIMULATION` (`IS_LIVE = False`) |
-| **Git Commit SHA** | `c08ce209f6` |
+| **Git Commit SHA** | `50870a05dc` |
 | **Scalper Model Version** | `s1-v3` |
-| **Production Config Fingerprint** | `s1-v3:production:c08ce20:ad91901c9f` |
+| **Production Config Fingerprint** | `s1-v3:production:50870a0:c5b5a771e8` |
 | **1-Minute Feature Count** | `68` strictly causal features |
-| **Discovered Automated Tests** | `257` unit & integration tests |
+| **Discovered Automated Tests** | `263` unit & integration tests |
 | **Paper Capital & Lot Size** | `₹100,000` · Lot `65` |
 | **Go-Live Statistical Gate** | `Holdout >= 100 trades` · `DSR >= 0.95` · `95% CI > 0` |
 | **Practice Stream Status** | `RESEARCH-ONLY` (`practice_research_only = True`) — never an execution candidate |

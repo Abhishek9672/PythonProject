@@ -176,7 +176,8 @@ def plan_option(feed: DataFeed, view: dict, capital: float,
                     return {
                         "kind": kind, "structure": "DEBIT_SPREAD",
                         "strike": strike, "short_strike": short_strike, "expiry": expiry,
-                        "premium": round(px - s_px, 2), "fill": net_fill, "short_fill": round(s_fill, 2),
+                        "premium": round(px - s_px, 2), "fill": net_fill,
+                        "long_fill": round(fill, 2), "short_fill": round(s_fill, 2),
                         "source": src if src == s_src else "estimate", "spot": spot,
                         "lots": sp_lots, "qty": sp_lots * lot_size, "lot_size": lot_size,
                         "max_loss_rs": round(sp_cost * sp_lots, 0),
@@ -187,9 +188,65 @@ def plan_option(feed: DataFeed, view: dict, capital: float,
         return (f"1 lot costs Rs {lot_cost:,.0f} (expected loss at stop Rs {risk_lot:,.0f}) "
                 f"- over the Rs {risk_budget:,.0f} risk budget")
     return {"kind": kind, "structure": "SINGLE", "strike": strike, "expiry": expiry, "premium": px,
-            "fill": round(fill, 2), "source": src, "spot": spot, "lots": lots, "qty": lots * lot_size,
+            "fill": round(fill, 2), "long_fill": round(fill, 2), "short_fill": 0.0,
+            "source": src, "spot": spot, "lots": lots, "qty": lots * lot_size,
             "lot_size": lot_size, "liquidity": liquidity, "target": round(tgt_prem, 2),
             "stop_loss": round(stop_prem, 2)}
+
+
+def spread_trade_costs(long_in: float, short_in: float, long_out: float, short_out: float,
+                       qty: int, cc: "CostConfig | None" = None) -> float:
+    """Exact 4-order round-trip Indian option charges for a 2-leg vertical debit spread:
+    Entry buys long leg & sells short leg; exit sells long leg & buys back short leg."""
+    cc = cc or CFG.costs
+    buy_val = max(0.0, float(long_in) * qty) + max(0.0, float(short_out) * qty)
+    sell_val = max(0.0, float(short_in) * qty) + max(0.0, float(long_out) * qty)
+    turnover = buy_val + sell_val
+    brok = 4 * cc.brokerage_option_per_order
+    stt = sell_val * cc.stt_option_sell_pct / 100.0
+    exch = turnover * cc.exch_option_pct / 100.0
+    sebi = turnover * cc.sebi_per_crore / 1e7
+    stamp = buy_val * cc.stamp_option_buy_pct / 100.0
+    gst = (brok + exch + sebi) * cc.gst_pct / 100.0
+    return round(brok + stt + exch + sebi + stamp + gst, 2)
+
+
+def position_option_quote(feed: DataFeed, op: "OptionPosition", exp: date,
+                          need_source: str | None = None,
+                          oc: OptionsConfig = CFG.options) -> tuple[float | None, str]:
+    """Mark-to-market net premium for either a single option or a 2-leg vertical debit spread."""
+    l_px, l_src = option_quote(feed, op.kind, op.strike, exp, need_source)
+    if not l_px:
+        return None, need_source or l_src
+    if not getattr(op, "short_strike", None):
+        return l_px, l_src
+    s_px, s_src = option_quote(feed, op.kind, float(op.short_strike), exp, need_source)
+    if s_px is None:
+        return None, need_source or s_src
+    max_val = abs(float(op.short_strike) - float(op.strike))
+    net_px = round(min(max_val, max(0.05, float(l_px) - float(s_px))), 2)
+    src = "NSE" if (l_src == "NSE" and s_src == "NSE") else "estimate"
+    return net_px, src
+
+
+def position_option_exit_fill(feed: DataFeed, op: "OptionPosition", exp: date,
+                              net_mid_px: float, oc: OptionsConfig = CFG.options) -> tuple[float, float, float]:
+    """Realistic paper exit fill: single option sells at bid; vertical debit spread sells long leg at bid
+    and buys back short leg at ask, bounded by [0.05, spread_width]."""
+    if not getattr(op, "short_strike", None):
+        bid = option_fill(feed, op.kind, op.strike, exp, net_mid_px, "SELL", op.source, oc=oc)
+        return bid, bid, 0.0
+    l_px, l_src = option_quote(feed, op.kind, op.strike, exp, op.source)
+    if not l_px:
+        l_px, l_src = option_quote(feed, op.kind, op.strike, exp, None)
+    s_px, s_src = option_quote(feed, op.kind, float(op.short_strike), exp, op.source)
+    if s_px is None:
+        s_px, s_src = option_quote(feed, op.kind, float(op.short_strike), exp, None)
+    l_bid = option_fill(feed, op.kind, op.strike, exp, float(l_px or net_mid_px), "SELL", l_src, oc=oc)
+    s_ask = option_fill(feed, op.kind, float(op.short_strike), exp, float(s_px or 0.0), "BUY", s_src, oc=oc)
+    max_val = abs(float(op.short_strike) - float(op.strike))
+    net_exit = round(min(max_val, max(0.05, l_bid - s_ask)), 2)
+    return net_exit, round(l_bid, 2), round(s_ask, 2)
 
 
 __all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

@@ -822,8 +822,23 @@ def s1_load_saved() -> dict | None:
         return None
 
 
+def s1_spec_hash() -> str:
+    """Deterministic hash of model version, features, setups, EV grid & training rules.
+    Used to distinguish routine scheduled daily walk-forward refreshes from research re-tuning peeks."""
+    spec = {
+        "version": S1_VERSION,
+        "features": list(S1_FEATURES),
+        "setups": [list(x) for x in S1_SETUPS],
+        "ev_grid": list(S1_EV_GRID),
+        "rules": {k: S1_RULES[k] for k in sorted(S1_RULES)},
+    }
+    return hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:12]
+
+
 def s1_get_model(force: bool = False, progress=None) -> dict:
-    """The saved model if it matches today's history, else train (~9s on 5 years) and save."""
+    """The saved model if it matches today's history, else train (~9s on 5 years) and save.
+    Routine daily data refreshes do NOT inflate DSR N_trials; manual `--retrain` (`force=True`)
+    and model-spec edits DO increment cumulative holdout peeks."""
     d = s1_history(S1_SYMS["nifty"])
     if d is None or not len(d):
         return {"ok": False, "reason": "no 1-minute history yet - run: python nifty50_bot.py history-1m --years 5",
@@ -833,10 +848,21 @@ def s1_get_model(force: bool = False, progress=None) -> dict:
     M = None if force else s1_load_saved()
     if M and M.get("fingerprint") == fp:
         return M
-    M = s1_train(d, s1_history(S1_SYMS["bank"]), s1_history(S1_SYMS["vix"]), cost, progress=progress)
+    cur_spec = s1_spec_hash()
+    prev_spec = s1_last_retrain_spec_hash()
+    if force:
+        run_kind = "manual_retrain"
+    elif prev_spec is not None and prev_spec != cur_spec:
+        run_kind = "spec_change"
+    else:
+        run_kind = "scheduled_daily_refresh"
+    prior_peeks = s1_retrain_run_count(only_peeks=True)
+    extra_peeks = prior_peeks + (1 if run_kind in ("manual_retrain", "spec_change") and prev_spec is not None else 0)
+    M = s1_train(d, s1_history(S1_SYMS["bank"]), s1_history(S1_SYMS["vix"]), cost,
+                 rules={"extra_trials": extra_peeks}, progress=progress)
     M["fingerprint"] = fp
     if M.get("ok"):
-        s1_record_retrain_run(M)
+        s1_record_retrain_run(M, kind=run_kind, spec_hash=cur_spec)
         s1_save(M)
     return M
 
@@ -1079,11 +1105,16 @@ class ScalpPaper:
             "reason", "nifty_pts", "option_pts", "rs_lot", "regime", "ev", "lots", "premium", "used", "rs",
             "config_id", "quality_score", "fill_ratio", "slippage_pts", "spread_pts"]
 
-    def __init__(self, trail: bool = False, realistic: bool = False):
+    def __init__(self, trail: bool = False, realistic: bool = False, persist_open: bool = False):
         self.pos: dict | None = None
         self.last_skip: dict | None = None
         self.trail = trail
         self.realistic = realistic
+        self.persist_open = persist_open
+
+    def _sync_open_disk(self, unrealised_rs: float = 0.0):
+        if self.persist_open:
+            s1_write_open_pos(self.pos, unrealised_rs=unrealised_rs)
 
     def entry_guard(self, now: datetime, kind_filter: str | None = None) -> str | None:
         """Return a reason to block new entries after a material bad run."""
@@ -1093,6 +1124,10 @@ class ScalpPaper:
         today = t[t["entry_time"].astype(str).str[:10] == str(now.date())]
         if kind_filter and "kind" in today.columns:
             today = today[today["kind"] == kind_filter]
+        elif "kind" in today.columns:
+            today = today[today["kind"].isin(["signal", "manual"])]
+            if len(today):
+                today = today[today["entry_time"].map(is_regular_session_timestamp)]
         if today.empty:
             return None
         pnl = float(pd.to_numeric(today["rs"], errors="coerce").fillna(0).sum())
@@ -1177,6 +1212,7 @@ class ScalpPaper:
                     "config_id": config_id or R.get("config_id", ""),
                     "quality_score": quality_score if quality_score is not None else (R.get("quality") or {}).get("score"),
                     "mfe_pts": 0.0, "mae_pts": 0.0, "trailed": False, **fill_meta}
+        self._sync_open_disk(0.0)
         return self.pos
 
     def status(self, price: float | None, delta: float = 0.5, now: datetime | None = None,
@@ -1194,6 +1230,8 @@ class ScalpPaper:
             opt = use_d * pts - P["cost"]
         mfe = max(float(P.get("mfe_pts", 0.0)), pts)
         mae = min(float(P.get("mae_pts", 0.0)), pts)
+        rs_now = round(opt * s1_account()["lot"] * P["lots"], 0)
+        self._sync_open_disk(rs_now)
         return {k: P[k] for k in ("kind", "side", "entry_time", "entry", "target", "stop", "exit_by",
                                   "lots", "premium", "used", "risk_rs")} | {
             "init_stop": P.get("init_stop", P["stop"]), "trailed": bool(P.get("trailed", False)),
@@ -1201,7 +1239,7 @@ class ScalpPaper:
             "config_id": P.get("config_id", ""), "quality_score": P.get("quality_score"),
             "mfe_pts": round(mfe, 1), "mae_pts": round(mae, 1),
             "nifty_pts": round(pts, 1), "option_pts": round(opt, 1),
-            "rs": round(opt * s1_account()["lot"] * P["lots"], 0)}
+            "rs": rs_now}
 
     def close_now(self, price: float, now: datetime, reason: str = "manual exit", delta: float = 0.5,
                   chain_pub: dict | None = None) -> dict | None:
@@ -1228,6 +1266,7 @@ class ScalpPaper:
                "spread_pts": P.get("spread_pts")}
         _csv_append(S1_TRADES_FILE, row, self.COLS)
         self.pos = None
+        self._sync_open_disk(0.0)
         return row
 
     def on_tick(self, price: float, now: datetime, delta: float = 0.5) -> dict | None:
@@ -1262,6 +1301,8 @@ class ScalpPaper:
         elif now.time() >= dtime(15, 25) and str(P.get("entry_time", ""))[11:19] < "15:25:00":
             reason = "market closing"
         if not reason:
+            use_d_mtm = float(P.get("delta", delta))
+            self._sync_open_disk(round((use_d_mtm * pts - P["cost"]) * s1_account()["lot"] * P["lots"], 0))
             return None
         return self.close_now(price, now, reason, delta)
 
@@ -1298,6 +1339,9 @@ class ScalpPaper:
         t = t.sort_values("entry_time")
         for kind in ("signal", "manual", "practice", "shadow"):
             allk = t[t["kind"] == kind]
+            if kind in ("signal", "manual") and len(allk):
+                # Exclude any out-of-session / holiday test rows from execution balances and P&L
+                allk = allk[allk["entry_time"].map(is_regular_session_timestamp)]
             k = allk[allk["entry_time"].astype(str).str[:10] == str(day)]
             if not len(allk):
                 continue
@@ -1349,7 +1393,7 @@ class ScalpEngine:
     """Keeps 1-minute candles (saved history + Yahoo today + live ticks), the trained model,
     low-latency tick readings, live tape, 1m chart series, and paper/manual/practice scalps."""
 
-    def __init__(self, feed, publish=None, chain=None, enforce_prod: bool = False):
+    def __init__(self, feed, publish=None, chain=None, enforce_prod: bool = True):
         self.feed, self.publish, self.chain = feed, publish or (lambda d: None), chain
         self.enforce_prod = enforce_prod
         self.bars = TickBars()
@@ -1361,7 +1405,7 @@ class ScalpEngine:
         self.last_conf: pd.Timestamp | None = None
         self.conf_R: dict | None = None
         self.live_R: dict | None = None
-        self.paper = ScalpPaper(trail=True, realistic=True)
+        self.paper = ScalpPaper(trail=True, realistic=True, persist_open=True)
         self.last_px: float | None = None
         self.last_tick_ts: float = 0.0
         self.last_tick_src: str = ""
@@ -1651,8 +1695,8 @@ class ScalpEngine:
         fl_pub = self.flow.public() if self.flow is not None else None
         now_ep = now.timestamp()
 
-        if need_chain and not (now.weekday() < 5 and dtime(9, 15) <= now.time() <= dtime(15, 25)):
-            return False, "market is closed - live manual scalps require active NSE market hours (9:15-15:25)", {}
+        if not is_nse_trading_session(now, dtime(9, 15), dtime(15, 25)):
+            return False, "market is closed or NSE holiday - live manual scalps require active NSE market hours (9:15-15:25)", {}
 
         feed_g = s1_feed_gate(now, self.last_tick_ts or None, self.last_tick_src, oc_pub, fl_pub,
                               enforce_chain=need_chain)
@@ -1786,6 +1830,7 @@ class ScalpEngine:
                     t[t["kind"] != "manual"].to_csv(S1_TRADES_FILE, index=False)
                 if self.paper.pos and self.paper.pos.get("kind") == "manual":
                     self.paper.pos = None
+                    self.paper._sync_open_disk(0.0)
                 self.invalidate_today()
                 return 200, {"ok": True}
         return 400, {"error": "unknown scalp action"}
@@ -1795,7 +1840,7 @@ class ScalpEngine:
         now = now or datetime.now(IST)
         self.heartbeat_t = time.time()
         M = self.M
-        is_open = now.weekday() < 5 and dtime(9, 15) <= now.time() <= dtime(15, 30)
+        is_open = is_nse_trading_session(now)
         with self.lock:
             if self.paper.pos and self.last_px:
                 if self.paper.on_tick(self.last_px, now, (M or {}).get("delta", 0.5)):

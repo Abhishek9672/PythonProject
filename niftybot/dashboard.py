@@ -226,7 +226,7 @@ def dash_health(now: datetime | None = None) -> tuple[int, dict]:
     """Incident-grade /health probe: HTTP 200 healthy/market_closed, HTTP 503 degraded during market hours."""
     now = now or datetime.now(IST)
     now_t = time.time()
-    is_open = now.weekday() < 5 and dtime(9, 15) <= now.time() <= dtime(15, 30)
+    is_open = is_nse_trading_session(now)
     sc = _ACTIVE_SCALP
     lf = _ACTIVE_LIVEFEED
     oc_w = _ACTIVE_CHAIN or (sc.chain if sc else None)
@@ -324,16 +324,16 @@ def dash_position(req: dict, now: datetime | None = None, enforce_session: bool 
         enforce_gates = bool(enforce_session or now is not None or _ACTIVE_LIVEFEED is not None)
         cur_now = now or datetime.now(IST)
         if enforce_gates:
-            in_session = cur_now.weekday() < 5 and dtime(9, 15) <= cur_now.time() <= dtime(15, 25)
+            in_session = is_nse_trading_session(cur_now, dtime(9, 15), dtime(15, 25))
             if not in_session:
                 s1_log_blocked({
                     "time": cur_now.strftime("%Y-%m-%d %H:%M:%S"), "bar": cur_now.strftime("%H:%M"),
                     "source": "m5_advisor", "side": side, "spot": price,
-                    "primary_reason": "market closed (outside 09:15-15:25 IST)",
-                    "all_reasons": "30-min paper entries blocked after market hours",
+                    "primary_reason": "market closed or NSE holiday (outside 09:15-15:25 IST)",
+                    "all_reasons": "30-min paper entries blocked outside active NSE session",
                     "config_id": s1_config_fingerprint(_ACTIVE_SCALP.M if _ACTIVE_SCALP else None),
                 })
-                return 409, {"error": "market closed - 30-min paper trades only open 09:15-15:25 IST"}
+                return 409, {"error": "market closed / holiday - 30-min paper trades only open 09:15-15:25 IST"}
             sc = _ACTIVE_SCALP
             oc_w = _ACTIVE_CHAIN or (sc.chain if sc else None)
             fl_w = _ACTIVE_FLOW or (sc.flow if sc else None)
@@ -556,7 +556,7 @@ def dashboard_step(feed, st: dict, now: datetime | None = None):
     """One tick of the dashboard worker. `st` keeps cache / last slot / last reading between ticks."""
     _WORKERS["dashboard"] = time.time()
     now = now or datetime.now(IST)
-    is_open = now.weekday() < 5 and CFG.market_open <= now.time() <= CFG.market_close
+    is_open = is_nse_trading_session(now, CFG.market_open, CFG.market_close)
     slot = ((now.hour * 60 + now.minute) // 5) * 5
     due = st.get("first", True) or (is_open and now.time() >= dtime(9, 20) and slot != st.get("slot")
                                     and now.second >= 20)
@@ -617,6 +617,53 @@ def _bot_lock_held(live: bool = False) -> bool:
     except Exception as e:
         log.warning("Could not probe bot lock %s: %s", path, e)
         return False
+
+
+def handle_bot_watchdog_tick(hb: dict | None, now_ist: datetime, bot_proc=None,
+                             alert_fn=None, respawn_fn=None) -> dict:
+    """Active supervisor intervention when the order-bot process exits or its heartbeat stalls."""
+    alert_fn = alert_fn or Alerter()
+    respawn_fn = respawn_fn or spawn_bot_process
+    action = "ok"
+    new_proc = bot_proc
+
+    if bot_proc is not None and bot_proc.poll() is not None and not STOP_REQUESTED.is_set():
+        rc_exit = bot_proc.returncode
+        alert_fn(f"WATCHDOG: paper order bot subprocess (pid={bot_proc.pid}) exited (code={rc_exit}) - restarting",
+                 "WARNING")
+        if not _bot_lock_held(live=False):
+            new_proc = respawn_fn()
+            if new_proc is not None:
+                _dash_set(bot_owner=f"isolated subprocess (pid {new_proc.pid}, restarted)")
+                action = "restarted_exited"
+
+    if hb and is_nse_trading_session(now_ist, CFG.market_open, CFG.market_close):
+        lag = now_ist.timestamp() - float(hb.get("ts") or 0.0)
+        if lag > 150.0:
+            pid = hb.get("pid")
+            mode = hb.get("mode", "PAPER")
+            msg = f"WATCHDOG CRITICAL: order bot (pid={pid}, mode={mode}) heartbeat stalled for {lag:.0f}s"
+            alert_fn(msg, "CRITICAL")
+            try:
+                ExecDB().event("-", "WATCHDOG_STALE_HEARTBEAT", f"pid={pid} mode={mode} lag={lag:.0f}s")
+            except Exception as e:
+                log.warning("Could not record watchdog audit event: %s", e)
+            _dash_set(bot_owner=f"STALLED ({lag:.0f}s lag, pid {pid}) - watchdog intervening", stale=True)
+            action = "alerted_stale"
+            if new_proc is not None and new_proc.poll() is None and mode == "PAPER" and lag > 180.0:
+                try:
+                    new_proc.terminate()
+                    try:
+                        new_proc.wait(timeout=3)
+                    except Exception:
+                        new_proc.kill()
+                except Exception as e:
+                    log.warning("Watchdog kill of hung paper bot pid=%s failed: %s", new_proc.pid, e)
+                new_proc = respawn_fn()
+                if new_proc is not None:
+                    _dash_set(bot_owner=f"isolated subprocess (pid {new_proc.pid}, respawned after hang)")
+                    action = "respawned_hung"
+    return {"action": action, "proc": new_proc}
 
 
 def spawn_bot_process() -> subprocess.Popen | None:
@@ -809,22 +856,11 @@ def run_dashboard(port: int = 8050, open_browser: bool = True):
     def bot_watchdog_thread():
         """Supervisor watchdog monitoring the isolated order-bot process & its heartbeat file."""
         global _BOT_PROC
+        alerter = Alerter()
         while not STOP_REQUESTED.wait(10.0):
-            if _BOT_PROC is not None and _BOT_PROC.poll() is not None and not STOP_REQUESTED.is_set():
-                rc_exit = _BOT_PROC.returncode
-                log.warning("WATCHDOG: paper bot subprocess (pid=%s) exited with code %s - restarting",
-                            _BOT_PROC.pid, rc_exit)
-                if not _bot_lock_held(live=False):
-                    _BOT_PROC = spawn_bot_process()
-                    if _BOT_PROC is not None:
-                        _dash_set(bot_owner=f"isolated subprocess (pid {_BOT_PROC.pid}, restarted)")
-            hb = read_bot_heartbeat()
-            now_ist = datetime.now(IST)
-            if hb and now_ist.weekday() < 5 and CFG.market_open <= now_ist.time() <= CFG.market_close:
-                lag = time.time() - float(hb.get("ts") or 0.0)
-                if lag > 150.0:
-                    log.warning("WATCHDOG: order bot (pid=%s, mode=%s) heartbeat stale for %.0fs",
-                                hb.get("pid"), hb.get("mode"), lag)
+            res = handle_bot_watchdog_tick(read_bot_heartbeat(), datetime.now(IST),
+                                           bot_proc=_BOT_PROC, alert_fn=alerter)
+            _BOT_PROC = res["proc"]
 
     threading.Thread(target=bot_watchdog_thread, daemon=True, name="bot-supervisor").start()
 

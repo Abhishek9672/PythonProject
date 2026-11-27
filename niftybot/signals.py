@@ -147,8 +147,71 @@ def closed_trades() -> pd.DataFrame:
     return df
 
 
+def all_execution_trades() -> pd.DataFrame:
+    """Unified closed execution trades across ALL books: swing stocks/options (`TRADE_LOG`),
+    1-minute scalper execution books (`signal` & `manual` during regular NSE sessions),
+    and 30-minute option advisor (`M5_TRADES_FILE` during regular NSE sessions)."""
+    frames: list[pd.DataFrame] = []
+    sw = closed_trades()
+    if not sw.empty:
+        frames.append(pd.DataFrame({
+            "symbol": sw["symbol"].astype(str),
+            "pnl": pd.to_numeric(sw["pnl"], errors="coerce").fillna(0.0),
+            "exit_time": sw["exit_time"],
+            "reason": sw.get("reason", ""),
+            "book": "swing",
+        }))
+    try:
+        from . import scalp as _sc
+        from . import governance as _gov
+        from . import advisor as _adv
+        from . import sizing as _sz
+        if _sc.S1_TRADES_FILE.exists():
+            st_df = _sc.ScalpPaper.trades()
+            if not st_df.empty and "kind" in st_df.columns:
+                ex_s = st_df[st_df["kind"].isin(["signal", "manual"])]
+                if len(ex_s):
+                    ex_s = ex_s[ex_s["entry_time"].map(_gov.is_regular_session_timestamp)]
+                if len(ex_s):
+                    et_col = pd.to_datetime(ex_s["exit_time"], errors="coerce")
+                    if et_col.dt.tz is None:
+                        et_col = et_col.dt.tz_localize(IST)
+                    else:
+                        et_col = et_col.dt.tz_convert(IST)
+                    frames.append(pd.DataFrame({
+                        "symbol": "SCALP " + ex_s["side"].astype(str),
+                        "pnl": pd.to_numeric(ex_s["rs"], errors="coerce").fillna(0.0),
+                        "exit_time": et_col,
+                        "reason": ex_s.get("reason", ""),
+                        "book": "scalp",
+                    }).dropna(subset=["exit_time"]))
+        if _adv.M5_TRADES_FILE.exists():
+            mt = pd.read_csv(_adv.M5_TRADES_FILE)
+            ts_col = "closed" if "closed" in mt.columns else ("exit_time" if "exit_time" in mt.columns else None)
+            if ts_col and len(mt):
+                if "opened" in mt.columns:
+                    mt = mt[mt["opened"].map(_gov.is_regular_session_timestamp)]
+                if len(mt):
+                    lot = _sz.nifty_lot_size()
+                    mt_ts = pd.to_datetime(mt[ts_col], utc=True, errors="coerce").dt.tz_convert(IST)
+                    frames.append(pd.DataFrame({
+                        "symbol": "M5 " + mt.get("side", pd.Series(["OPT"] * len(mt))).astype(str),
+                        "pnl": pd.to_numeric(mt.get("est_option_pts", 0), errors="coerce").fillna(0.0) * lot,
+                        "exit_time": mt_ts,
+                        "reason": mt.get("reason", ""),
+                        "book": "m5_advisor",
+                    }).dropna(subset=["exit_time"]))
+    except Exception as e:
+        log.warning("Could not merge cross-book execution trades: %s", e)
+
+    if not frames:
+        return pd.DataFrame(columns=["symbol", "pnl", "exit_time", "reason", "book"])
+    merged = pd.concat(frames, ignore_index=True).sort_values("exit_time").reset_index(drop=True)
+    return merged
+
+
 def weekly_pnl() -> float:
-    df = closed_trades()
+    df = all_execution_trades()
     if df.empty:
         return 0.0
     monday = today_ist() - timedelta(days=today_ist().weekday())
@@ -156,8 +219,8 @@ def weekly_pnl() -> float:
 
 
 def loss_streak() -> tuple[int, bool]:
-    """(losing trades in a row, whether the latest loss was today)."""
-    df = closed_trades()
+    """(losing execution trades in a row across all books, whether the latest loss was today)."""
+    df = all_execution_trades()
     n = 0
     for pnl in reversed(df["pnl"].tolist()):
         if pnl < 0:
@@ -169,17 +232,24 @@ def loss_streak() -> tuple[int, bool]:
 
 
 def equity_drawdown_pct(unrealized: float = 0.0) -> float:
-    """% fall of current equity (capital + net P&L + open P&L) from its highest point."""
+    """% fall of portfolio equity (capital + all-book net P&L + all-book open P&L) from its highest point."""
     cap = CFG.risk.capital
-    df = closed_trades()
+    df = all_execution_trades()
+    other_open = 0.0
+    try:
+        from . import governance as _gov
+        from . import dashboard as _dash
+        other_open = _gov.RISK_BUDGET.non_swing_open_pnl_rs(getattr(_dash, "_ACTIVE_SCALP", None))
+    except Exception as e:
+        log.debug("Cross-book open P&L read skipped in equity_drawdown_pct: %s", e)
     eq = cap + (df["pnl"].astype(float).cumsum() if not df.empty else pd.Series([0.0]))
     peak = max(cap, float(eq.max()))
-    now = cap + (float(df["pnl"].astype(float).sum()) if not df.empty else 0.0) + unrealized
+    now = cap + (float(df["pnl"].astype(float).sum()) if not df.empty else 0.0) + unrealized + other_open
     return max(0.0, (peak - now) / peak * 100)
 
 
 def monthly_pnl() -> float:
-    df = closed_trades()
+    df = all_execution_trades()
     if df.empty:
         return 0.0
     first = today_ist().replace(day=1)
@@ -244,7 +314,8 @@ def pretrade_checks(view: dict, state=None, reconcile_ok: bool = True,
     def add(name, ok, detail=""):
         out.append((name, bool(ok), detail))
 
-    add("Market session open", now.weekday() < 5 and CFG.market_open <= now.time() <= CFG.market_close,
+    from . import governance as _gov_sess
+    add("Market session open", _gov_sess.is_nse_trading_session(now, CFG.market_open, CFG.market_close),
         now.strftime("%a %d-%b %H:%M IST"))
     ctx = view.get("intraday")
     if ctx:

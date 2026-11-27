@@ -500,15 +500,25 @@ class AngelOneBroker(LiveOrders):
                 log.warning("GTT status %s failed: %s", rid, e)
         return False
 
-    def cancel_exit_orders(self, pos: "Position"):
+    def cancel_exit_orders(self, pos: "Position") -> list[str]:
         _, tok = self._sym(pos.symbol)
+        failed: list[str] = []
         for rid in pos.gtt_id or []:
+            rid_s = str(rid)
             try:
-                if self._gtt_status(rid) in ("NEW", "ACTIVE"):
-                    self.api.gttCancelRule({"id": rid, "symboltoken": tok, "exchange": "NSE"})
-                    log.info("[LIVE] Cancelled GTT %s for %s", rid, pos.symbol)
+                st = self._gtt_status(rid_s)
+                if st in ("NEW", "ACTIVE"):
+                    self.api.gttCancelRule({"id": rid_s, "symboltoken": tok, "exchange": "NSE"})
+                    st_after = self._gtt_status(rid_s)
+                    if st_after in ("NEW", "ACTIVE"):
+                        log.error("[LIVE] GTT %s for %s remained %s after cancel request", rid_s, pos.symbol, st_after)
+                        failed.append(rid_s)
+                    else:
+                        log.info("[LIVE] Cancelled GTT %s for %s (status=%s)", rid_s, pos.symbol, st_after)
             except Exception as e:
-                log.warning("Could not cancel GTT %s: %s", rid, e)
+                log.error("Could not cancel GTT %s for %s: %s", rid_s, pos.symbol, e)
+                failed.append(rid_s)
+        return failed
 
 
 class ZerodhaBroker(LiveOrders):
@@ -653,13 +663,27 @@ class ZerodhaBroker(LiveOrders):
         except Exception:
             return False
 
-    def cancel_exit_orders(self, pos: "Position"):
-        if pos.gtt_id:
-            try:
-                if self.k.get_gtt(pos.gtt_id).get("status") == "active":
-                    self.k.delete_gtt(pos.gtt_id)
-            except Exception as e:
-                log.warning("Could not delete GTT %s: %s", pos.gtt_id, e)
+    def gtt_states(self, pos: "Position") -> list[str]:
+        if not pos.gtt_id:
+            return []
+        st = str(self.k.get_gtt(pos.gtt_id).get("status", "")).upper()
+        return [st]
+
+    def cancel_exit_orders(self, pos: "Position") -> list[str]:
+        if not pos.gtt_id:
+            return []
+        gid = str(pos.gtt_id)
+        try:
+            if str(self.k.get_gtt(pos.gtt_id).get("status", "")).lower() == "active":
+                self.k.delete_gtt(pos.gtt_id)
+                st_after = str(self.k.get_gtt(pos.gtt_id).get("status", "")).lower()
+                if st_after == "active":
+                    log.error("[LIVE] Zerodha GTT %s for %s still active after delete_gtt", gid, pos.symbol)
+                    return [gid]
+        except Exception as e:
+            log.error("Could not delete GTT %s for %s: %s", gid, pos.symbol, e)
+            return [gid]
+        return []
 
 
 __all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

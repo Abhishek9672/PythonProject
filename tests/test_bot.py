@@ -44,9 +44,12 @@ class Base(unittest.TestCase):
                      "HOLIDAY_FILE", "RISK_LOCK_FILE", "MEMBERSHIP_FILE", "VOLUME_PROFILE_FILE",
                      "RESULTS_FILE", "M5_LOG", "HIST5_DIR", "M5_POS_FILE", "M5_TRADES_FILE",
                      "HIST1_DIR", "S1_TRADES_FILE", "S1_LOG_FILE", "S1_BLOCKED_FILE",
-                     "S1_RETRAIN_LOG_FILE", "BOT_HEARTBEAT_FILE", "OC_DIR", "HISTORY_TRIES_FILE", "VOL_DIR", "FLOW_DIR"]:
+                     "S1_RETRAIN_LOG_FILE", "S1_OPEN_POS_FILE", "BOT_HEARTBEAT_FILE",
+                     "OC_DIR", "HISTORY_TRIES_FILE", "VOL_DIR", "FLOW_DIR"]:
             setattr(b, name, self.tmp / name.lower())
         b._M5_LAST_OPEN_TS = 0.0
+        b._HOLIDAY_MEM.update(path=None, mtime=None, dates=set())
+        b.KNOWN_HOLIDAYS = None
         b.EVENTS_FILE.write_text("date,time,event,block_before_min,block_after_min\n")
         b.time.sleep = lambda s: None
         b.STOP_REQUESTED.clear()
@@ -2261,7 +2264,7 @@ class TestScalpLive(Base):
         class Feed:
             def intraday(self, *a, **k):
                 raise ConnectionError("offline")
-        eng = b.ScalpEngine(Feed())
+        eng = b.ScalpEngine(Feed(), enforce_prod=False)
         eng.M = M
         eng.tail = {"nifty": hist.tail(375 * 3), "bank": None, "vix": None}
         for t, r in today.iloc[:91].iterrows():                       # 9:15 .. 10:45 from live ticks
@@ -3020,7 +3023,7 @@ class TestProScalperAndFastBackend(Base):
         self.assertGreater(row["rs"], 0)                                         # locked in net rupee profit!
 
     def test_two_step_confirmed_scalper_desk_actions_and_cooldown(self):
-        eng = b.ScalpEngine(None)
+        eng = b.ScalpEngine(None, enforce_prod=False)
         b._ACTIVE_SCALP = eng
         t0 = dt.datetime(2026, 3, 2, 10, 5, tzinfo=b.IST)
         eng.on_tick(25500.0, "NSE live", t0.timestamp())
@@ -3156,7 +3159,7 @@ class TestInstitutionalGovernanceAndRealism(Base):
         d = one_min(60, seed=3, mom=0.5)
         M = b.s1_train(d, cost=3.0, rules=SMALL)
         M["thr"], M["gate"] = -50.0, {"ok": True, "why": "proven"}
-        eng = b.ScalpEngine(types.SimpleNamespace(intraday=lambda *a, **k: None))
+        eng = b.ScalpEngine(types.SimpleNamespace(intraday=lambda *a, **k: None), enforce_prod=False)
         eng.M = M
         # Inject severe feature distribution shift (>3.5 sigma)
         n_f = len(M["features"])
@@ -3453,6 +3456,253 @@ class TestAuditFixes1To15(Base):
         hb = b.read_bot_heartbeat()
         self.assertEqual(hb["status"], "running")
         self.assertEqual(hb["pid"], b.os.getpid())
+
+
+class TestNineFollowupFixes(Base):
+    """End-to-end tests for all 9 follow-up audit items."""
+
+    def test_item1_debit_spread_entry_to_exit_two_leg_pricing_no_fake_profit(self):
+        bot = b.Bot()
+        spot_box = {"nifty": 25800.0, "vix": 16.5}
+        bot.feed.spot = lambda sym: spot_box["nifty"] if sym == "^NSEI" else spot_box["vix"]
+        bot.feed.option_chain = lambda: None
+
+        view = {"regime": "BULLISH", "score": 5, "confidence": 85, "hard_blocks": [], "vix": 16.5}
+        res = bot.option_entry(view, {"regime": "BULLISH"})
+        self.assertIsNotNone(res)
+        self.assertEqual(len(bot.state.options), 1)
+        op = next(iter(bot.state.options.values()))
+        self.assertEqual(op.structure, "DEBIT_SPREAD")
+        self.assertEqual(op.short_strike, op.strike + b.CFG.options.spread_width_pts)
+        self.assertIn(f"{op.strike:.0f}/{op.short_strike:.0f}", op.name)
+        self.assertGreater(op.long_entry, op.entry)
+        self.assertGreater(op.short_entry, 0.0)
+
+        # Reload from saved state.json to verify persistence of short_strike / structure
+        reloaded = next(iter(b.State().options.values()))
+        self.assertEqual(reloaded.short_strike, op.short_strike)
+        self.assertEqual(reloaded.structure, "DEBIT_SPREAD")
+
+        # With Nifty unchanged at 25,800, monitor_options prices BOTH legs (net spread), NEVER the long leg alone!
+        bot.monitor_options()
+        self.assertIn(op.name, bot.state.options)                     # still open on flat market
+        mtm_px = bot.last_px[op.name]
+        self.assertLess(mtm_px, op.long_entry * 0.75)                 # strictly net spread, not naked long leg!
+        self.assertAlmostEqual(mtm_px, op.entry, delta=6.0)
+        self.assertLess(bot.unrealized(), 200.0)                      # zero fake profit on flat underlying
+
+        # Rally Nifty +0.85% (>= +0.70% underlying target) -> spread closes with bounded 2-leg P&L & 4-leg charges
+        spot_box["nifty"] = 25800.0 * 1.0085
+        bot.monitor_options()
+        self.assertEqual(len(bot.state.options), 0)
+        tr = b.closed_trades()
+        self.assertEqual(len(tr), 1)
+        exit_px = float(tr.iloc[0]["exit"])
+        self.assertLessEqual(exit_px, float(b.CFG.options.spread_width_pts))
+        self.assertGreater(exit_px, op.entry)
+        self.assertGreater(float(tr.iloc[0]["costs"]), 80.0)          # 4-leg option brokerage + STT + GST
+        self.assertGreater(float(tr.iloc[0]["pnl"]), 0.0)
+
+    def test_item2_weekly_monthly_drawdown_and_streak_count_all_books(self):
+        today = b.today_ist()
+        monday = today - dt.timedelta(days=today.weekday())
+        first_of_month = today.replace(day=1)
+        # Ensure valid weekday timestamps in regular NSE hours
+        d_wk = monday if monday.weekday() < 5 else today
+        d_mo = first_of_month
+        while d_mo.weekday() >= 5:
+            d_mo += dt.timedelta(days=1)
+
+        # 0 swing trades! Losses happen purely in scalper (`signal`) and `m5_advisor`
+        pd.DataFrame([
+            {"kind": "signal", "side": "CALL", "entry_time": f"{d_mo} 10:00:00", "entry": 25000.0,
+             "target": 25040.0, "stop": 24980.0, "exit_time": f"{d_mo} 10:05:00", "exit": 24980.0,
+             "reason": "stop", "nifty_pts": -20.0, "option_pts": -12.0, "rs": -3200.0, "regime": "UP",
+             "ev": 1.0, "lots": 1, "premium": 150.0},
+            {"kind": "signal", "side": "CALL", "entry_time": f"{today} 10:10:00", "entry": 25000.0,
+             "target": 25040.0, "stop": 24980.0, "exit_time": f"{today} 10:14:00", "exit": 24980.0,
+             "reason": "stop", "nifty_pts": -20.0, "option_pts": -12.0, "rs": -1800.0, "regime": "UP",
+             "ev": 1.0, "lots": 1, "premium": 150.0},
+            {"kind": "manual", "side": "PUT", "entry_time": f"{today} 11:00:00", "entry": 25000.0,
+             "target": 24960.0, "stop": 25020.0, "exit_time": f"{today} 11:05:00", "exit": 25020.0,
+             "reason": "stop", "nifty_pts": -20.0, "option_pts": -12.0, "rs": -1500.0, "regime": "DOWN",
+             "ev": 0.5, "lots": 1, "premium": 150.0},
+        ]).to_csv(b.S1_TRADES_FILE, index=False)
+
+        pd.DataFrame([
+            {"opened": f"{today}T11:20:00+05:30", "closed": f"{today}T11:45:00+05:30",
+             "side": "CALL", "entry": 25000.0, "exit": 24970.0, "nifty_pts": -30.0,
+             "est_option_pts": -25.0, "reason": "stop"},   # -25 * 65 = -Rs 1,625
+        ]).to_csv(b.M5_TRADES_FILE, index=False)
+
+        streak, last_today = b.loss_streak()
+        self.assertGreaterEqual(streak, 3)
+        self.assertTrue(last_today)
+        self.assertLess(b.weekly_pnl(), -3000.0)
+        self.assertLess(b.monthly_pnl(), -6000.0)
+        self.assertGreater(b.equity_drawdown_pct(), 6.0)
+        failed = {n for n, ok, _ in b.risk_limit_checks(b.State(), 0.0) if not ok}
+        self.assertIn("Weekly loss limit", failed)
+        self.assertIn("Monthly loss limit", failed)
+        self.assertIn("Consecutive losses", failed)
+
+    def test_item3_shared_risk_budget_across_processes_via_disk_ipc(self):
+        # Dashboard process opens an execution scalp -> persists to S1_OPEN_POS_FILE
+        eng = b.ScalpEngine(None, enforce_prod=False)
+        today = b.today_ist()
+        if today.weekday() >= 5:
+            today -= dt.timedelta(days=today.weekday() - 4)
+        open_dt = dt.datetime.combine(today, dt.time(10, 30), tzinfo=b.IST)
+        R = {"signal": "BUY CALL", "shadow": False, "best": "CALL", "price": 25500.0, "cost_pts": 2.0,
+             "regime": "UP", "ev_best": 2.5, "delta": 0.5,
+             "setup": {"hold": 15, "target_pts": 35.0, "stop_pts": 22.0}}
+        pos = eng.paper.open(R, open_dt, premium=200.0, kind="signal")
+        self.assertIsNotNone(pos)
+        self.assertTrue(b.S1_OPEN_POS_FILE.exists())
+
+        # Isolated Bot subprocess has _ACTIVE_SCALP = None, yet sees scalp risk from S1_OPEN_POS_FILE!
+        b._ACTIVE_SCALP = None
+        exp_sub = b.RISK_BUDGET.exposure(scalp_engine=None, day=today)
+        self.assertEqual(exp_sub["books"]["scalp_signal"]["open_count"], 1)
+        self.assertGreater(exp_sub["open_risk_rs"], 800.0)
+
+        # Closing scalp unlinks S1_OPEN_POS_FILE immediately
+        eng.paper.close_now(25510.0, open_dt + dt.timedelta(minutes=3), "target")
+        self.assertFalse(b.S1_OPEN_POS_FILE.exists())
+        exp_after = b.RISK_BUDGET.exposure(scalp_engine=None, day=today)
+        self.assertEqual(exp_after["books"]["scalp_signal"]["open_count"], 0)
+
+    def test_item4_uncancelled_gtt_escalates_tracks_and_blocks_entries_until_resolved(self):
+        class StuckCancelBroker(b.PaperBroker):
+            live = True
+            ARMED = ("NEW", "ACTIVE")
+            allow_cancel = False
+
+            def place_exit_orders(self, p):
+                return ["NEW-SL", "NEW-TGT"]
+
+            def exit_protection_ok(self, p):
+                return bool(p.gtt_id)
+
+            def cancel_exit_orders(self, p):
+                if not self.allow_cancel:
+                    return list(p.gtt_id or [])
+                return []
+
+            def gtt_states(self, p):
+                return ["CANCELLED" if self.allow_cancel else "ACTIVE" for _ in (p.gtt_id or [])]
+
+            def holdings(self):
+                return {"ABC": 10}
+
+            def today_positions(self):
+                return {}
+
+            def available_funds(self):
+                return 100_000.0
+
+        bot = b.Bot()
+        brk = StuckCancelBroker()
+        bot.broker = brk
+        pos = b.Position("ABC", 10, 100.0, "2026-11-26", 95.0, 110.0, gtt_id=["OLD-SL", "OLD-TGT"], protected=True)
+        bot.state.positions["ABC"] = pos
+        pos.stop_loss = 100.25
+        self.assertTrue(bot.protect(pos, apply_policy=False))
+        self.assertEqual(pos.pending_cancel_gtts, ["OLD-SL", "OLD-TGT"])
+        self.assertFalse(bot.reconcile_ok)
+        self.assertFalse(bot.reconcile())
+        appr_blocked = bot.risk.approve("stock", "XYZ", 100.0, 5, 95.0)
+        self.assertFalse(appr_blocked.ok)
+
+        # Next minute: broker accepts cancel -> pending_cancel_gtts cleared and reconcile_ok restored
+        brk.allow_cancel = True
+        self.assertTrue(bot.reconcile())
+        self.assertEqual(pos.pending_cancel_gtts, [])
+
+    def test_item5_and_item6_after_hours_scalps_excluded_default_gates_on_and_nse_holiday_blocked(self):
+        # Default ScalpEngine has enforce_prod=True
+        self.assertTrue(b.ScalpEngine(None).enforce_prod)
+
+        # After-hours manual trade row in CSV NEVER counts in ScalpPaper.today() or portfolio_exposure()
+        day_d = dt.date(2026, 11, 26)
+        pd.DataFrame([
+            {"kind": "manual", "side": "CALL", "entry_time": "2026-11-26 10:15:00", "entry": 25800.0,
+             "target": 25835.0, "stop": 25782.0, "exit_time": "2026-11-26 10:20:00", "exit": 25820.0,
+             "reason": "manual flatten", "nifty_pts": 20.0, "option_pts": 8.0, "rs": 520.0,
+             "regime": "MANUAL", "ev": 0.0, "lots": 1, "premium": 150.0},
+            {"kind": "manual", "side": "CALL", "entry_time": "2026-11-26 22:04:33", "entry": 25800.0,
+             "target": 25835.0, "stop": 25782.0, "exit_time": "2026-11-26 22:04:36", "exit": 25800.0,
+             "reason": "market closing", "nifty_pts": 0.0, "option_pts": -2.0, "rs": -260.0,
+             "regime": "MANUAL", "ev": 0.0, "lots": 2, "premium": 150.0},
+        ]).to_csv(b.S1_TRADES_FILE, index=False)
+        T = b.ScalpPaper.today(day_d)
+        self.assertEqual(T["manual"]["trades"], 1)
+        self.assertEqual(T["manual"]["rs"], 520.0)
+        self.assertEqual(T["manual"]["balance"], 100520.0)
+        self.assertEqual(b.portfolio_exposure(day=day_d)["books"]["scalp_manual"]["realised_today_rs"], 520.0)
+
+        # NSE holiday enforcement on weekday 10:30 IST
+        b.HOLIDAY_FILE.write_text(json.dumps({"year": 2026, "dates": ["2026-11-27"]}))
+        b._HOLIDAY_MEM.update(path=None, mtime=None, dates=set())
+        hol_dt = dt.datetime(2026, 11, 27, 10, 30, 0, tzinfo=b.IST)
+        self.assertFalse(b.is_nse_trading_session(hol_dt))
+        eng = b.ScalpEngine(None)
+        eng.on_tick(25600.0, "NSE live", hol_dt.timestamp())
+        code_h, out_h = eng.action({"action": "arm_manual", "side": "CALL"}, now=hol_dt)
+        self.assertEqual(code_h, 409)
+        self.assertIn("holiday", out_h["error"])
+
+    def test_item7_item8_item9_smart_dsr_trials_active_watchdog_and_paper_nse_gap_quote(self):
+        # Item 7: Scheduled daily refreshes do NOT inflate DSR peek count; manual retrains & spec changes DO
+        b.s1_record_retrain_run({"version": "s1-v3"}, kind="scheduled_daily_refresh", spec_hash="abc123")
+        b.s1_record_retrain_run({"version": "s1-v3"}, kind="scheduled_daily_refresh", spec_hash="abc123")
+        self.assertEqual(b.s1_retrain_run_count(only_peeks=True), 0)
+        self.assertEqual(b.s1_retrain_run_count(only_peeks=False), 2)
+        b.s1_record_retrain_run({"version": "s1-v3"}, kind="manual_retrain", spec_hash="abc123")
+        b.s1_record_retrain_run({"version": "s1-v3"}, kind="spec_change", spec_hash="def456")
+        self.assertEqual(b.s1_retrain_run_count(only_peeks=True), 2)
+
+        # Item 8: Stale heartbeat fires CRITICAL alert, records DB event, and respawns hung paper subprocess
+        alerts = []
+
+        class HungProc:
+            pid = 42424
+            terminated = False
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                self.terminated = True
+
+            def wait(self, timeout=None):
+                return 0
+
+        hung = HungProc()
+        replacement = types.SimpleNamespace(pid=53535, poll=lambda: None)
+        open_dt = dt.datetime(2026, 11, 26, 11, 0, 0, tzinfo=b.IST)
+        stale_hb = {"pid": 42424, "mode": "PAPER", "status": "running", "ts": open_dt.timestamp() - 210.0}
+        res_wd = b.handle_bot_watchdog_tick(
+            stale_hb, open_dt, bot_proc=hung,
+            alert_fn=lambda msg, lvl="INFO": alerts.append((lvl, msg)),
+            respawn_fn=lambda: replacement,
+        )
+        self.assertTrue(hung.terminated)
+        self.assertEqual(res_wd["action"], "respawned_hung")
+        self.assertIs(res_wd["proc"], replacement)
+        self.assertTrue(any(lvl == "CRITICAL" and "stalled" in msg for lvl, msg in alerts))
+
+        # Item 9: Standalone paper bot (`_ACTIVE_LIVEFEED = None`) gap-down sweep queries live NSE quote, NOT delayed Yahoo
+        b._ACTIVE_LIVEFEED = None
+        bot = b.Bot()
+        bot.state.positions = {"ABC": b.Position("ABC", 10, 100.0, "2026-11-25", 95.0, 110.0, protected=True)}
+        bot.feed.nse_json = lambda path: {"priceInfo": {"lastPrice": 91.25}}
+        # Yahoo fast_info deliberately stale at 100.0 - gap sweep MUST use NSE's 91.25 and exit!
+        bot.feed.yf = types.SimpleNamespace(Ticker=lambda s: types.SimpleNamespace(fast_info={"last_price": 100.0}))
+        exited = bot.opening_gap_stop_check(dt.datetime(2026, 11, 26, 9, 15, 5, tzinfo=b.IST))
+        self.assertEqual(exited, ["ABC"])
+        self.assertNotIn("ABC", bot.state.positions)
+
 
 
 

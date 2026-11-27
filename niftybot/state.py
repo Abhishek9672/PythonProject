@@ -35,6 +35,7 @@ class Position:
     exit_order: str = ""           # broker id of a sell that is sent but not yet confirmed
     protected: bool = False        # broker confirmed the stop-loss/target GTTs are active
     exit_since: float = 0.0        # epoch seconds when the pending sell started
+    pending_cancel_gtts: list = field(default_factory=list)  # superseded GTT IDs still awaiting confirmed cancel
 
 
 @dataclass
@@ -51,10 +52,17 @@ class OptionPosition:
     source: str        # 'NSE' price or 'estimate'
     entry_order: str = ""
     entry_spot: float = 0.0   # Nifty at entry (underlying-based exits)
+    short_strike: float | None = None
+    structure: str = "SINGLE"
+    long_entry: float = 0.0
+    short_entry: float = 0.0
 
     @property
     def name(self) -> str:
-        return f"NIFTY {date.fromisoformat(self.expiry):%d%b%y} {self.strike:.0f} {self.kind}"
+        exp_s = f"{date.fromisoformat(self.expiry):%d%b%y}"
+        if self.short_strike:
+            return f"NIFTY {exp_s} {self.strike:.0f}/{self.short_strike:.0f} {self.kind}"
+        return f"NIFTY {exp_s} {self.strike:.0f} {self.kind}"
 
 
 class State:
@@ -154,7 +162,11 @@ class RiskManager:
             total += (px - p.entry) * p.qty - trade_costs("stock", p.entry * p.qty, px * p.qty)
         for o in b.state.options.values():
             px = b.last_px.get(o.name, o.entry)
-            total += (px - o.entry) * o.qty - trade_costs("option", o.entry * o.qty, px * o.qty)
+            if o.short_strike:
+                est_c = 2.0 * trade_costs("option", o.entry * o.qty, px * o.qty)
+            else:
+                est_c = trade_costs("option", o.entry * o.qty, px * o.qty)
+            total += (px - o.entry) * o.qty - est_c
         return float(total)
 
     def account_checks(self) -> list[tuple[str, bool, str]]:

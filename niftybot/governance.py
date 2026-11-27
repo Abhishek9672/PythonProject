@@ -109,9 +109,93 @@ RESEARCH_SCALP_CONFIG = ResearchScalpConfig()
 
 S1_BLOCKED_FILE = BASE_DIR / "scalp_blocked.csv"
 S1_RETRAIN_LOG_FILE = BASE_DIR / "scalp_retrain_log.jsonl"
+S1_OPEN_POS_FILE = BASE_DIR / "scalp_open_pos.json"
 BOT_HEARTBEAT_FILE = BASE_DIR / "bot_heartbeat.json"
 BLOCKED_COLS = ["time", "bar", "source", "side", "spot", "model_ev", "live_ev", "model_cost", "live_cost",
                 "spread_pts", "quality_score", "primary_reason", "all_reasons", "config_id"]
+
+_HOLIDAY_MEM: dict = {"path": None, "mtime": None, "dates": set()}
+
+
+def nse_holiday_dates() -> set[date]:
+    """Fast cached set of NSE equity/derivatives holiday dates from KNOWN_HOLIDAYS and HOLIDAY_FILE."""
+    out: set[date] = set()
+    if KNOWN_HOLIDAYS:
+        out.update(KNOWN_HOLIDAYS)
+    try:
+        if HOLIDAY_FILE.exists():
+            st_m = HOLIDAY_FILE.stat().st_mtime_ns
+            if _HOLIDAY_MEM["path"] == str(HOLIDAY_FILE) and _HOLIDAY_MEM["mtime"] == st_m:
+                out.update(_HOLIDAY_MEM["dates"])
+            else:
+                raw = json.loads(HOLIDAY_FILE.read_text())
+                parsed = {date.fromisoformat(x) for x in (raw.get("dates") or [])}
+                _HOLIDAY_MEM.update(path=str(HOLIDAY_FILE), mtime=st_m, dates=parsed)
+                out.update(parsed)
+    except Exception as e:
+        log.warning("Could not read NSE holiday cache %s: %s", HOLIDAY_FILE, e)
+    return out
+
+
+def is_nse_trading_session(now: datetime, start: dtime = dtime(9, 15), end: dtime = dtime(15, 30)) -> bool:
+    """True only on non-holiday NSE weekdays within [start, end] IST."""
+    if now.weekday() >= 5:
+        return False
+    if not (start <= now.time() <= end):
+        return False
+    return now.date() not in nse_holiday_dates()
+
+
+def is_regular_session_timestamp(ts_val: object) -> bool:
+    """True if an ISO / 'YYYY-MM-DD HH:MM:SS' timestamp falls inside regular NSE session hours (09:15..15:30)
+    and not on an NSE holiday (excludes after-hours test rows like 18:03 / 22:04 / 23:13)."""
+    s = str(ts_val or "").strip()
+    if len(s) < 16:
+        return False
+    try:
+        d = date.fromisoformat(s[:10])
+        if d in nse_holiday_dates():
+            return False
+        hhmm = s[11:16]
+        return "09:15" <= hhmm <= "15:30"
+    except Exception:
+        return False
+
+
+def s1_write_open_pos(pos: dict | None, unrealised_rs: float = 0.0) -> None:
+    """Persist open execution scalp position atomically on disk so the isolated order-bot subprocess
+    shares live scalp exposure, open risk, and unrealized P&L."""
+    try:
+        if not pos or pos.get("kind") not in ("signal", "manual"):
+            S1_OPEN_POS_FILE.unlink(missing_ok=True)
+            return
+        S1_OPEN_POS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"pos": pos, "unrealised_rs": round(float(unrealised_rs), 2), "ts": time.time()}
+        tmp = S1_OPEN_POS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, default=str))
+        os.replace(tmp, S1_OPEN_POS_FILE)
+    except Exception as e:
+        log.warning("Could not persist open scalp position %s: %s", S1_OPEN_POS_FILE, e)
+
+
+def s1_read_open_pos(day: date | None = None) -> tuple[dict | None, float]:
+    """Read cross-process open execution scalp position from disk if opened during today's regular session."""
+    try:
+        if not S1_OPEN_POS_FILE.exists():
+            return None, 0.0
+        raw = json.loads(S1_OPEN_POS_FILE.read_text())
+        pos = raw.get("pos")
+        if not isinstance(pos, dict) or pos.get("kind") not in ("signal", "manual"):
+            return None, 0.0
+        et = str(pos.get("entry_time") or "")
+        if day is not None and et[:10] != str(day):
+            return None, 0.0
+        if et and not is_regular_session_timestamp(et):
+            return None, 0.0
+        return pos, float(raw.get("unrealised_rs") or 0.0)
+    except Exception as e:
+        log.warning("Could not read open scalp position %s: %s", S1_OPEN_POS_FILE, e)
+        return None, 0.0
 
 
 def git_head_commit() -> str:
@@ -139,28 +223,60 @@ def git_head_commit() -> str:
         return "nogit"
 
 
-def s1_retrain_run_count() -> int:
-    """Cumulative number of model training runs logged on disk (prevents silent holdout data-snooping)."""
+def s1_last_retrain_spec_hash() -> str | None:
+    """Return the spec_hash of the most recent logged training run, if any."""
+    try:
+        if not S1_RETRAIN_LOG_FILE.exists():
+            return None
+        lines = [ln for ln in S1_RETRAIN_LOG_FILE.read_text().splitlines() if ln.strip()]
+        if not lines:
+            return None
+        return json.loads(lines[-1]).get("spec_hash")
+    except Exception as e:
+        log.warning("Could not read last retrain spec hash: %s", e)
+        return None
+
+
+def s1_retrain_run_count(only_peeks: bool = True) -> int:
+    """Count logged training runs. When `only_peeks=True` (default for DSR N_trials),
+    counts only manual `--retrain` runs and model/rule specification changes - NOT routine
+    scheduled daily walk-forward data refreshes where zero human re-tuning occurred."""
     try:
         if not S1_RETRAIN_LOG_FILE.exists():
             return 0
-        return sum(1 for ln in S1_RETRAIN_LOG_FILE.read_text().splitlines() if ln.strip())
+        cnt = 0
+        for ln in S1_RETRAIN_LOG_FILE.read_text().splitlines():
+            if not ln.strip():
+                continue
+            if not only_peeks:
+                cnt += 1
+                continue
+            try:
+                rec = json.loads(ln)
+                kind = rec.get("kind", "manual_retrain")
+                if kind in ("manual_retrain", "spec_change"):
+                    cnt += 1
+            except Exception:
+                cnt += 1
+        return cnt
     except Exception as e:
         log.warning("Could not read retrain log %s: %s", S1_RETRAIN_LOG_FILE, e)
         return 0
 
 
-def s1_record_retrain_run(M: dict) -> int:
-    """Append an immutable training run record so cumulative holdout evaluations penalize DSR N_trials."""
+def s1_record_retrain_run(M: dict, kind: str = "manual_retrain", spec_hash: str = "") -> int:
+    """Append an immutable training run record (`manual_retrain` | `spec_change` | `scheduled_daily_refresh`)."""
     try:
         S1_RETRAIN_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        prev_runs = s1_retrain_run_count()
-        run_no = prev_runs + 1
+        prev_total = s1_retrain_run_count(only_peeks=False)
+        run_no = prev_total + 1
         rp = (M or {}).get("report") or {}
         hold = rp.get("holdout") or {}
         bias = rp.get("bias_audit") or {}
         rec = {
             "run": run_no,
+            "kind": kind,
+            "spec_hash": spec_hash,
             "ts": datetime.now(IST).isoformat(timespec="seconds"),
             "git_commit": git_head_commit(),
             "version": (M or {}).get("version"),
@@ -176,7 +292,7 @@ def s1_record_retrain_run(M: dict) -> int:
         }
         with S1_RETRAIN_LOG_FILE.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, default=str) + "\n")
-        return run_no
+        return s1_retrain_run_count(only_peeks=True)
     except Exception as e:
         log.warning("Could not append retrain audit record: %s", e)
         return 0
@@ -517,7 +633,7 @@ def s1_feed_gate(now: datetime, spot_ts: float | None, spot_src: str | None,
     Blocks new trades and flags degraded mode whenever a required feed is stale or failing."""
     cfg = cfg or PROD_SCALP_CONFIG
     now_ep = now.timestamp()
-    is_open = now.weekday() < 5 and dtime(9, 15) <= now.time() <= dtime(15, 30)
+    is_open = is_nse_trading_session(now)
     feeds: dict[str, dict] = {}
     blocked: list[str] = []
     reasons: list[str] = []
@@ -898,6 +1014,10 @@ class SharedRiskBudget:
         exp = self.exposure(scalp_engine=scalp_engine, state=State(), day=day, include_swing=False)
         return float(exp["net_today_rs"])
 
+    def non_swing_open_pnl_rs(self, scalp_engine=None, day: date | None = None) -> float:
+        exp = self.exposure(scalp_engine=scalp_engine, state=State(), day=day, include_swing=False)
+        return float(exp["unrealised_rs"])
+
     def exposure(self, scalp_engine=None, day: date | None = None, state: "State | None" = None,
                  swing_unrealized: float | None = None, pending_val: float = 0.0,
                  pending_risk: float = 0.0, include_swing: bool = True) -> dict:
@@ -965,19 +1085,40 @@ class SharedRiskBudget:
             }
 
             # 3) 1-Minute Scalper books (execution: signal & manual | non-execution: practice & shadow)
+            # Works both in-process (`scalp_engine`) AND cross-process (`S1_OPEN_POS_FILE` read by isolated Bot subprocess)
             from . import scalp as _sc
             t_df = _sc.ScalpPaper.trades()
             td_df = t_df[t_df["entry_time"].astype(str).str[:10] == str(day)] if len(t_df) else t_df
-            p_open = scalp_engine.paper.pos if scalp_engine and scalp_engine.paper else None
+            disk_open, disk_unreal = (None, 0.0)
+            if scalp_engine and scalp_engine.paper:
+                p_open = scalp_engine.paper.pos
+            else:
+                p_open, disk_unreal = s1_read_open_pos(day=day)
+                disk_open = p_open
+            if p_open and p_open.get("kind") in ("signal", "manual"):
+                et_open = str(p_open.get("entry_time") or "")
+                if et_open and not is_regular_session_timestamp(et_open):
+                    p_open = None
             pr_open = scalp_engine.practice.pos if scalp_engine and scalp_engine.practice else None
 
             for k, is_exec in (("signal", True), ("manual", True), ("practice", False), ("shadow", False)):
                 sub = td_df[td_df["kind"] == k] if len(td_df) else td_df
+                if is_exec and len(sub):
+                    sub = sub[sub["entry_time"].map(is_regular_session_timestamp)]
                 real_rs = float(pd.to_numeric(sub["rs"], errors="coerce").fillna(0).sum()) if len(sub) else 0.0
                 active = p_open if (is_exec and p_open and p_open.get("kind") == k) else (
                     pr_open if k == "practice" and pr_open else None
                 )
                 prem_rs = round(float(active.get("used", 0.0)), 0) if active else 0.0
+                if is_exec and active:
+                    if scalp_engine and "entry" in active:
+                        unreal_k = round(float((scalp_engine.paper.status(scalp_engine.last_px) or {}).get("rs", 0.0)), 0)
+                    elif disk_open is active:
+                        unreal_k = round(float(disk_unreal), 0)
+                    else:
+                        unreal_k = 0.0
+                else:
+                    unreal_k = 0.0
                 books[f"scalp_{k}"] = {
                     "execution": is_exec,
                     "research_only": not is_exec,
@@ -988,8 +1129,7 @@ class SharedRiskBudget:
                     "option_prem_rs": prem_rs,
                     "directions": [active["side"]] if active and active.get("side") else [],
                     "realised_today_rs": round(real_rs, 0),
-                    "unrealised_rs": round(float((scalp_engine.paper.status(scalp_engine.last_px) or {}).get("rs", 0.0)), 0)
-                    if (is_exec and active and "entry" in active and scalp_engine) else 0.0,
+                    "unrealised_rs": unreal_k,
                 }
 
             exec_books = [v for v in books.values() if v.get("execution")]

@@ -182,15 +182,67 @@ class Bot:
         return self.risk.unrealized_net()
 
     # ---- broker protection / reconciliation / recovery ---------------------
-    def _cancel_gtt_ref(self, pos: Position, gtt_ref) -> None:
+    def _cancel_and_verify_gtt_ref(self, pos: Position, gtt_ref) -> list[str]:
+        """Cancel GTT ID(s) and verify they are no longer ARMED at the broker.
+        Returns any IDs whose cancellation could not be confirmed."""
         if not gtt_ref:
-            return
+            return []
+        ref_list = [str(x) for x in (gtt_ref if isinstance(gtt_ref, (list, tuple)) else [gtt_ref]) if x]
+        if not ref_list:
+            return []
         ghost = dataclasses.replace(pos, gtt_id=gtt_ref)
-        self.broker.cancel_exit_orders(ghost)
+        failed: list[str] = []
+        try:
+            res = self.broker.cancel_exit_orders(ghost)
+            if isinstance(res, list):
+                failed.extend(str(x) for x in res if x)
+        except Exception as e:
+            log.error("Cancel of GTT %s for %s raised: %s", ref_list, pos.symbol, e)
+            return ref_list
+        try:
+            states = self.broker.gtt_states(ghost)
+            armed = getattr(self.broker, "ARMED", ("NEW", "ACTIVE"))
+            if len(states) == len(ref_list):
+                for gid, st in zip(ref_list, states):
+                    if st in armed and gid not in failed:
+                        failed.append(gid)
+            elif any(st in armed for st in states):
+                for gid in ref_list:
+                    if gid not in failed:
+                        failed.append(gid)
+        except Exception as e:
+            log.error("Could not verify GTT state after cancel for %s (%s): %s", pos.symbol, ref_list, e)
+            return ref_list
+        return failed
+
+    def retry_pending_gtt_cancels(self) -> bool:
+        """Retry cancelling any superseded GTT rules that previously failed to cancel.
+        Returns True when all positions are clear; False if any duplicate GTT remains live."""
+        if not self.broker.live:
+            return True
+        all_clear = True
+        for pos in list(self.state.positions.values()):
+            pend = [str(x) for x in (pos.pending_cancel_gtts or []) if x]
+            if not pend:
+                continue
+            still_armed = self._cancel_and_verify_gtt_ref(pos, pend)
+            pos.pending_cancel_gtts = still_armed
+            self.state.save()
+            if still_armed:
+                all_clear = False
+                self.reconcile_ok = False
+                self.db.event("-", "GTT_CANCEL_STILL_ARMED", f"{pos.symbol}: {still_armed}")
+                self.alert(f"{pos.symbol}: superseded GTT {still_armed} STILL ARMED at broker - "
+                           "new entries remain blocked until cancelled", "CRITICAL")
+            else:
+                self.db.event("-", "GTT_CANCEL_RESOLVED", f"{pos.symbol}: cleared {pend}")
+                log.info("%s: previously stuck GTT(s) %s confirmed cancelled", pos.symbol, pend)
+        return all_clear
 
     def protect(self, pos: Position, apply_policy: bool = True) -> bool:
         """Place or atomically modify stop-loss/target at the broker and CONFIRM it.
-        Never cancels existing protection before replacement protection is confirmed."""
+        Never cancels existing protection before replacement protection is confirmed,
+        and escalates/tracks any superseded GTT that fails to cancel."""
         if not self.broker.live:
             pos.protected = True
             return True
@@ -220,19 +272,26 @@ class Bot:
                 self.db.event("-", "PROTECTION_ERROR", f"{pos.symbol}: {e}")
             if new_gtt and self.broker.exit_protection_ok(pos):
                 if old_gtt and old_gtt != new_gtt:
-                    try:
-                        self._cancel_gtt_ref(pos, old_gtt)   # cancel old ONLY AFTER new is confirmed active
-                    except Exception as e:
-                        log.warning("Could not cancel superseded GTT %s for %s: %s", old_gtt, pos.symbol, e)
+                    lingering = self._cancel_and_verify_gtt_ref(pos, old_gtt)
+                    if lingering:
+                        merged = list(dict.fromkeys([*(pos.pending_cancel_gtts or []), *lingering]))
+                        pos.pending_cancel_gtts = merged
+                        self.reconcile_ok = False
+                        self.db.event("-", "GTT_CANCEL_UNCONFIRMED", f"{pos.symbol}: {lingering}")
+                        self.alert(f"{pos.symbol}: superseded GTT {lingering} FAILED TO CANCEL after placing "
+                                   f"{new_gtt} - duplicate sell risk! Blocking new entries & retrying every minute.",
+                                   "CRITICAL")
                 pos.protected = True
                 self.state.save()
                 self.db.event("-", "PROTECTED", f"{pos.symbol} GTT {pos.gtt_id}")
                 return True
             if new_gtt and new_gtt != old_gtt:
-                try:
-                    self._cancel_gtt_ref(pos, new_gtt)
-                except Exception as e:
-                    log.warning("Cleanup of unconfirmed GTT %s for %s failed: %s", new_gtt, pos.symbol, e)
+                lingering_new = self._cancel_and_verify_gtt_ref(pos, new_gtt)
+                if lingering_new:
+                    merged = list(dict.fromkeys([*(pos.pending_cancel_gtts or []), *lingering_new]))
+                    pos.pending_cancel_gtts = merged
+                    self.reconcile_ok = False
+                    self.db.event("-", "GTT_CLEANUP_UNCONFIRMED", f"{pos.symbol}: {lingering_new}")
             pos.gtt_id = old_gtt
             time.sleep(2)
         if old_gtt:
@@ -432,7 +491,13 @@ class Bot:
         """
         if not self.broker.live:
             return True
-        result = {"ok": True, "mismatch": [], "unknown_orders": [], "missing_gtt": [], "extra_gtt": []}
+        self.retry_pending_gtt_cancels()
+        result = {"ok": True, "mismatch": [], "unknown_orders": [], "missing_gtt": [], "extra_gtt": [],
+                  "uncancelled_gtt": []}
+        for p in self.state.positions.values():
+            if p.pending_cancel_gtts:
+                result["uncancelled_gtt"].append(f"{p.symbol}:{p.pending_cancel_gtts}")
+                result["ok"] = False
         for p in self.state.positions.values():
             if p.exit_order:
                 continue
@@ -657,14 +722,13 @@ class Bot:
             self.alert(f"Entry {sym} failed: {e}", "WARNING")
         return False
 
-    # ---- options (paper only) ----------------------------------------------
+    # ---- options (paper only: single legs & 2-leg vertical debit spreads) ---
     def option_flip_exits(self, conf: dict):
-        """Exit an open option only when the OPPOSITE view is confirmed."""
+        """Exit an open option or debit spread only when the OPPOSITE view is confirmed."""
         for op in list(self.state.options.values()):
             if (op.kind == "CE" and conf["regime"] == "BEARISH") or \
                     (op.kind == "PE" and conf["regime"] == "BULLISH"):
-                px, _ = option_quote(self.feed, op.kind, op.strike,
-                                     date.fromisoformat(op.expiry), op.source)
+                px, _ = position_option_quote(self.feed, op, date.fromisoformat(op.expiry), op.source)
                 if px:
                     self.close_option(op, px, "VIEW FLIPPED (confirmed)")
 
@@ -690,13 +754,18 @@ class Bot:
             log.info("Options: %s", plan)
             return
         px, q = plan["fill"], plan["qty"]
-        appr = self.risk.approve("option", f"NIFTY {plan['expiry']:%d%b%y} {plan['strike']:.0f} {plan['kind']}",
-                                 px, q, plan["stop_loss"])
+        op = OptionPosition(
+            plan["kind"], plan["strike"], plan["expiry"].isoformat(),
+            plan["lots"], q, px, today_ist().isoformat(), 0, 0, plan["source"],
+            short_strike=plan.get("short_strike"),
+            structure=plan.get("structure", "SINGLE"),
+            long_entry=float(plan.get("long_fill") or px),
+            short_entry=float(plan.get("short_fill") or 0.0),
+        )
+        appr = self.risk.approve("option", op.name, px, q, plan["stop_loss"])
         if not appr.ok:
             log.info("Options: Risk Manager refused - %s", "; ".join(appr.reasons))
             return
-        op = OptionPosition(plan["kind"], plan["strike"], plan["expiry"].isoformat(),
-                            plan["lots"], q, px, today_ist().isoformat(), 0, 0, plan["source"])
         fill = self.execute("option", op.name, "BUY", q, px, f"entry: {view['regime']} confirmed",
                             approval=appr, paper_price=plan["fill"])
         op.entry, op.entry_order, op.entry_spot = fill["price"], fill["order_id"], plan["spot"]
@@ -710,35 +779,43 @@ class Bot:
 
     def close_option(self, op: OptionPosition, px: float, reason: str):
         st = self.state
-        bid = option_fill(self.feed, op.kind, op.strike, date.fromisoformat(op.expiry), px, "SELL", op.source)
-        fill = self.execute("option", op.name, "SELL", op.qty, px, f"exit: {reason}", paper_price=bid)
+        exp = date.fromisoformat(op.expiry)
+        exit_net, l_out, s_out = position_option_exit_fill(self.feed, op, exp, px)
+        fill = self.execute("option", op.name, "SELL", op.qty, px, f"exit: {reason}", paper_price=exit_net)
         price = fill["price"]
         gross = (price - op.entry) * op.qty
-        costs = trade_costs("option", op.entry * op.qty, price * op.qty)
+        if op.short_strike:
+            costs = spread_trade_costs(op.long_entry or op.entry, op.short_entry, l_out, s_out, op.qty)
+        else:
+            costs = trade_costs("option", op.entry * op.qty, price * op.qty)
         net = gross - costs
         st.realised_today += net
         st.realised_total += net
         st.options.pop(op.name, None)
+        self.last_px.pop(op.name, None)
         st.save()
         log_trade({"symbol": op.name, "asset": "option", "qty": op.qty, "entry": op.entry,
                    "entry_date": op.entry_date, "exit": round(price, 2),
                    "exit_time": datetime.now(IST).isoformat(timespec="seconds"),
                    "reason": reason + " [SIMULATED - not predictive of real fills]",
                    "gross_pnl": round(gross, 2), "costs": costs, "pnl": round(net, 2),
-                   "pnl_pct": round(net / (op.entry * op.qty) * 100, 2),
-                   "exit_slippage": round((price / px - 1) * 100, 3),
+                   "pnl_pct": round(net / max(op.entry * op.qty, 1e-6) * 100, 2),
+                   "exit_slippage": round((price / max(px, 0.05) - 1) * 100, 3),
                    "entry_order": op.entry_order, "exit_order": fill["order_id"]})
         self.alert(f"[PAPER] SELL {op.name} @ {price:.2f} ({reason}) net P&L Rs {net:+,.0f} "
                    f"(charges Rs {costs:,.0f})")
 
     def monitor_options(self):
         """Exit checks never stop because a quote is missing: Nifty-based, time and expiry exits
-        still run, priced by estimate if the NSE quote is unavailable."""
+        still run, priced by estimate if the NSE quote is unavailable (across both legs for spreads)."""
         oc = CFG.options
         breach = None
         if oc.close_on_daily_limit and self.state.options:
             try:
-                day = self.state.realised_today + min(0.0, self.unrealized())
+                from . import governance as _gov
+                from . import dashboard as _dash
+                other_day = _gov.RISK_BUDGET.non_swing_net_today_rs(getattr(_dash, "_ACTIVE_SCALP", None))
+                day = self.state.realised_today + other_day + min(0.0, self.unrealized())
                 limit = CFG.risk.capital * CFG.risk.daily_loss_limit_pct / 100
                 if day <= -limit:
                     breach = f"DAILY LOSS LIMIT: today {day:+,.0f} incl. open (limit -{limit:,.0f})"
@@ -748,12 +825,12 @@ class Bot:
             exp = date.fromisoformat(op.expiry)
             px, estimated = None, False
             try:
-                px, _ = option_quote(self.feed, op.kind, op.strike, exp, op.source)
+                px, _ = position_option_quote(self.feed, op, exp, op.source)
             except Exception as e:
                 log.warning("Option price %s failed: %s", op.name, e)
             if not px:
                 try:
-                    px, _ = option_quote(self.feed, op.kind, op.strike, exp, None)   # estimate
+                    px, _ = position_option_quote(self.feed, op, exp, None)   # estimate across leg(s)
                     estimated = True
                 except Exception as e:
                     self.price_failed(op.name, e)
@@ -1012,14 +1089,24 @@ class Bot:
         per_share = trade_costs("stock", pos.entry * pos.qty, pos.entry * pos.qty) / max(pos.qty, 1)
         return math.ceil((pos.entry + per_share) / 0.05) * 0.05
 
+    def realtime_price(self, symbol: str) -> float:
+        """Real-time equity price for gap-down sweeps and exit checks:
+        uses live broker LTP in live mode, custom self.price override if set, or live NSE equity quote
+        directly in paper mode (even inside the isolated bot subprocess) before Yahoo fallback."""
+        if self.broker.live:
+            return self.broker.ltp(symbol)
+        if "price" in self.__dict__:
+            return self.price(symbol)
+        return self.feed.realtime_equity_price(symbol)
+
     def opening_gap_stop_check(self, now: datetime | None = None) -> list[str]:
         """9:15 AM opening gap-down sweep: market-sell any held stock that gapped at or below its stop
-        so a resting GTT limit sell cannot sit stranded above the open."""
+        using live NSE/broker quotes (not delayed Yahoo) so a resting GTT limit sell never sits stranded."""
         now = now or datetime.now(IST)
         exited = []
         for pos in list(self.state.positions.values()):
             try:
-                px = self.price(pos.symbol)
+                px = self.realtime_price(pos.symbol)
             except Exception as e:
                 self.price_failed(pos.symbol, e)
                 continue
@@ -1037,6 +1124,8 @@ class Bot:
 
     def monitor(self):
         rc = CFG.risk
+        if self.broker.live:
+            self.retry_pending_gtt_cancels()
         for pos in list(self.state.positions.values()):
             try:
                 px = self.price(pos.symbol)
