@@ -184,9 +184,20 @@ class TestModernStackUpgrade(unittest.TestCase):
             "deploy/systemd/niftybot-worker.timer",
             "frontend/package.json",
             "frontend/src/App.tsx",
+            "frontend/src/gates.ts",
+            "frontend/src/gates.test.ts",
             "frontend/src/components/PriceChart.tsx",
+            "frontend/src/workspaces/TradeWorkspace.tsx",
+            "frontend/src/workspaces/OptionsWorkspace.tsx",
+            "frontend/src/workspaces/SwingWorkspace.tsx",
+            "frontend/src/workspaces/QuantWorkspace.tsx",
         ):
             self.assertTrue((ROOT / rel).exists(), f"Missing {rel}")
+        app_src = (ROOT / "frontend/src/App.tsx").read_text()
+        chart_src = (ROOT / "frontend/src/components/PriceChart.tsx").read_text()
+        self.assertLess(len(app_src.splitlines()), 400)
+        self.assertIn("https://www.tradingview.com/", app_src)
+        self.assertIn("https://www.tradingview.com/", chart_src)
         if (FRONTEND_DIST_DIR / "index.html").exists():
             dist_html = (FRONTEND_DIST_DIR / "index.html").read_text()
             self.assertIn("/assets/", dist_html)

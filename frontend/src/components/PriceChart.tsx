@@ -199,6 +199,12 @@ export function PriceChart({ bars, tf, theme, livePrice, openPosition }: PriceCh
           Waiting for {tf} Nifty candles (09:15–15:30 IST) or Parquet history…
         </div>
       )}
+      <div className="tv-attr mono">
+        Charting by{" "}
+        <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">
+          TradingView Lightweight Charts™
+        </a>
+      </div>
     </div>
   );
 }
