@@ -21,15 +21,19 @@ LIVE_MAX_AGE = 20.0
 class DataFeed:
     """Pulls data from Yahoo Finance and NSE. Results are cached per run."""
 
-    def __init__(self):
+    def __init__(self, nse_equities: bool | None = None, quote_fn=None):
         try:
             import yfinance as yf  # noqa: F401
         except ImportError:
             sys.exit("yfinance is missing. Run:  pip install -r requirements.txt")
         self.yf = yf
+        self.nse_equities = self.DEFAULT_NSE_EQUITIES if nse_equities is None else bool(nse_equities)
+        self.quote_fn = quote_fn
         self._cache: dict[str, pd.DataFrame] = {}
         self.fresh: dict[str, dict] = {}     # per-source health: ok, checked, data_time, error
         self._pcr_open: tuple = (None, None)
+
+    DEFAULT_NSE_EQUITIES: bool = True
 
     def mark(self, source: str, ok: bool, data_time=None, err=None):
         self.fresh[source] = {"ok": ok, "checked": datetime.now(IST).isoformat(timespec="seconds"),
@@ -103,13 +107,14 @@ class DataFeed:
     _yahoo_delay_warned: set = set()
 
     def realtime_equity_price(self, name: str) -> float:
-        """Equity quote preferring fresh LIVE_PRICES or direct live NSE /api/quote-equity
-        (works in both dashboard and isolated paper-bot subprocesses), before Yahoo fallback."""
+        """Equity quote preferring injected quote_fn, fresh LIVE_PRICES, or direct live NSE /api/quote-equity,
+        before falling back to Yahoo Finance."""
+        if self.quote_fn is not None:
+            return float(self.quote_fn(name))
         lp = LIVE_PRICES.get(f"{name}.NS") or LIVE_PRICES.get(name)
         if lp and time.time() - lp[1] <= LIVE_MAX_AGE:
             return float(lp[0])
-        is_offline_test = (DataFeed.history is not _ORIG_DATAFEED_HISTORY and "nse_json" not in self.__dict__)
-        if not is_offline_test:
+        if self.nse_equities:
             hit = self._eq_nse_cache.get(name)
             if hit and time.time() - hit[1] <= 3.0:
                 return float(hit[0])
@@ -409,9 +414,6 @@ class DataFeed:
             return near(ds)
         log.info("%s: no results calendar available - skipping to be safe", name)
         return CFG.stock.results_unknown_skip
-
-
-_ORIG_DATAFEED_HISTORY = DataFeed.history
 
 
 __all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

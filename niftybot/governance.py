@@ -5,6 +5,7 @@ measured latency percentiles, and daily trade/block reconciliation.
 Part of the niftybot package - every module sees every name (see niftybot/__init__.py)."""
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 from collections import deque
 
@@ -111,8 +112,43 @@ S1_BLOCKED_FILE = BASE_DIR / "scalp_blocked.csv"
 S1_RETRAIN_LOG_FILE = BASE_DIR / "scalp_retrain_log.jsonl"
 S1_OPEN_POS_FILE = BASE_DIR / "scalp_open_pos.json"
 BOT_HEARTBEAT_FILE = BASE_DIR / "bot_heartbeat.json"
+RISK_APPROVAL_LOCK_FILE = BASE_DIR / "risk_approval.lock"
 BLOCKED_COLS = ["time", "bar", "source", "side", "spot", "model_ev", "live_ev", "model_cost", "live_cost",
                 "spread_pts", "quality_score", "primary_reason", "all_reasons", "config_id"]
+
+_RISK_PROC_RLOCK = threading.RLock()
+_RISK_PROC_STATE: dict = {"depth": 0, "fd": None}
+
+
+@contextlib.contextmanager
+def cross_process_risk_lock():
+    """Re-entrant cross-thread AND cross-process file lock serializing risk approvals and
+    position state writes across the dashboard server and isolated Bot subprocess."""
+    with _RISK_PROC_RLOCK:
+        if _RISK_PROC_STATE["depth"] == 0:
+            RISK_APPROVAL_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(RISK_APPROVAL_LOCK_FILE, os.O_CREAT | os.O_RDWR)
+            try:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except ImportError:
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            _RISK_PROC_STATE["fd"] = fd
+        _RISK_PROC_STATE["depth"] += 1
+        try:
+            yield
+        finally:
+            _RISK_PROC_STATE["depth"] -= 1
+            if _RISK_PROC_STATE["depth"] == 0 and _RISK_PROC_STATE["fd"] is not None:
+                fd_close = _RISK_PROC_STATE["fd"]
+                _RISK_PROC_STATE["fd"] = None
+                try:
+                    import fcntl
+                    fcntl.flock(fd_close, fcntl.LOCK_UN)
+                except Exception as e:
+                    log.debug("Unlock of risk_approval.lock failed: %s", e)
+                os.close(fd_close)
 
 _HOLIDAY_MEM: dict = {"path": None, "mtime": None, "dates": set()}
 
@@ -264,18 +300,52 @@ def s1_retrain_run_count(only_peeks: bool = True) -> int:
         return 0
 
 
-def s1_record_retrain_run(M: dict, kind: str = "manual_retrain", spec_hash: str = "") -> int:
-    """Append an immutable training run record (`manual_retrain` | `spec_change` | `scheduled_daily_refresh`)."""
+def s1_retrain_extra_trials(default_grid_n: int = 48) -> int:
+    """Cumulative extra trials to add to DSR `n_trials` from historical retrain peeks:
+    - `scheduled_daily_refresh`: +0 trials (routine walk-forward roll, unchanged spec)
+    - `manual_retrain`: +1 trial (same spec re-evaluated manually)
+    - `spec_change`: +grid_n (48) trials (full setup x EV grid re-searched under new spec)."""
+    try:
+        if not S1_RETRAIN_LOG_FILE.exists():
+            return 0
+        total = 0
+        for ln in S1_RETRAIN_LOG_FILE.read_text().splitlines():
+            if not ln.strip():
+                continue
+            try:
+                rec = json.loads(ln)
+                if "trials_added" in rec:
+                    total += max(0, int(rec["trials_added"]))
+                else:
+                    kind = rec.get("kind", "manual_retrain")
+                    if kind == "spec_change":
+                        total += int(default_grid_n)
+                    elif kind == "manual_retrain":
+                        total += 1
+            except Exception:
+                total += 1
+        return total
+    except Exception as e:
+        log.warning("Could not read retrain trial count from %s: %s", S1_RETRAIN_LOG_FILE, e)
+        return 0
+
+
+def s1_record_retrain_run(M: dict, kind: str = "manual_retrain", spec_hash: str = "",
+                          grid_n: int = 48) -> int:
+    """Append an immutable training run record (`manual_retrain` | `spec_change` | `scheduled_daily_refresh`).
+    A `spec_change` adds the full `grid_n` (48) trials to DSR; `scheduled_daily_refresh` adds 0."""
     try:
         S1_RETRAIN_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
         prev_total = s1_retrain_run_count(only_peeks=False)
         run_no = prev_total + 1
+        trials_added = int(grid_n) if kind == "spec_change" else (1 if kind == "manual_retrain" else 0)
         rp = (M or {}).get("report") or {}
         hold = rp.get("holdout") or {}
         bias = rp.get("bias_audit") or {}
         rec = {
             "run": run_no,
             "kind": kind,
+            "trials_added": trials_added,
             "spec_hash": spec_hash,
             "ts": datetime.now(IST).isoformat(timespec="seconds"),
             "git_commit": git_head_commit(),
@@ -292,7 +362,7 @@ def s1_record_retrain_run(M: dict, kind: str = "manual_retrain", spec_hash: str 
         }
         with S1_RETRAIN_LOG_FILE.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, default=str) + "\n")
-        return s1_retrain_run_count(only_peeks=True)
+        return s1_retrain_extra_trials(grid_n)
     except Exception as e:
         log.warning("Could not append retrain audit record: %s", e)
         return 0
@@ -1019,13 +1089,42 @@ class SharedRiskBudget:
         return float(exp["unrealised_rs"])
 
     def exposure(self, scalp_engine=None, day: date | None = None, state: "State | None" = None,
-                 swing_unrealized: float | None = None, pending_val: float = 0.0,
-                 pending_risk: float = 0.0, include_swing: bool = True) -> dict:
+                 swing_unrealized: float | None = None, swing_stock_unrealized: float | None = None,
+                 swing_option_unrealized: float | None = None,
+                 pending_val: float = 0.0, pending_risk: float = 0.0, include_swing: bool = True) -> dict:
         with self._lock:
             day = day or today_ist()
             cap = float(CFG.risk.capital)
             lot = int(nifty_lot_size())
             books: dict[str, dict] = {}
+            ledger_errors: list[str] = []
+            sector_counts: dict[str, int] = {}
+            sector_used_rs: dict[str, float] = {}
+            all_time_realised_rs = 0.0
+            net_beta_rs = 0.0
+
+            # Read closed swing TRADE_LOG to split swing_stocks vs swing_options P&L accurately
+            stk_closed_today = 0.0
+            opt_closed_today = 0.0
+            sw_all_time = 0.0
+            if TRADE_LOG.exists():
+                try:
+                    tlog = pd.read_csv(TRADE_LOG)
+                    if len(tlog):
+                        tlog_pnl = pd.to_numeric(tlog["pnl"], errors="coerce")
+                        if tlog_pnl.isna().all():
+                            raise ValueError("TRADE_LOG pnl column non-numeric")
+                        sw_all_time = float(tlog_pnl.fillna(0.0).sum())
+                        et_str = tlog["exit_time"].astype(str).str[:10]
+                        td_sw = tlog[et_str == str(day)]
+                        if len(td_sw):
+                            is_opt = td_sw.get("asset", pd.Series([""] * len(td_sw))).astype(str).eq("option") | \
+                                td_sw["symbol"].astype(str).str.startswith("NIFTY ")
+                            opt_closed_today = float(pd.to_numeric(td_sw.loc[is_opt, "pnl"], errors="coerce").fillna(0.0).sum())
+                            stk_closed_today = float(pd.to_numeric(td_sw.loc[~is_opt, "pnl"], errors="coerce").fillna(0.0).sum())
+                except Exception as e:
+                    log.error("TRADE_LOG unreadable in SharedRiskBudget: %s", e)
+                    ledger_errors.append(f"TRADE_LOG unreadable ({e})")
 
             if include_swing:
                 try:
@@ -1035,44 +1134,93 @@ class SharedRiskBudget:
                     sw_used = float(pending_val) + sum(p.entry * p.qty for p in st.positions.values())
                     opt_used = sum(o.entry * o.qty for o in st.options.values())
                     opt_dirs = [("CALL" if o.kind == "CE" else "PUT") for o in st.options.values()]
+                    for p in st.positions.values():
+                        sec = NIFTY50_SECTORS.get(p.symbol, "Other")
+                        sector_counts[sec] = sector_counts.get(sec, 0) + 1
+                        sector_used_rs[sec] = sector_used_rs.get(sec, 0.0) + p.entry * p.qty
+                        net_beta_rs += p.entry * p.qty
+                    for o in st.options.values():
+                        spot_ref = float(o.entry_spot or 25000.0)
+                        delta_eq = 0.30 if getattr(o, "short_strike", None) else 0.50
+                        net_beta_rs += (1.0 if o.kind == "CE" else -1.0) * delta_eq * spot_ref * o.qty
+
+                    # Fall back to in-memory st.realised_today only when TRADE_LOG has no entries for today
+                    if stk_closed_today == 0.0 and opt_closed_today == 0.0 and day == today_ist():
+                        stk_real_today = float(st.realised_today)
+                    else:
+                        stk_real_today = stk_closed_today
+                    opt_real_today = opt_closed_today
+                    all_time_realised_rs += max(sw_all_time, float(st.realised_total)) if sw_all_time == 0.0 else sw_all_time
+
+                    if swing_stock_unrealized is not None or swing_option_unrealized is not None:
+                        stk_unr = float(swing_stock_unrealized or 0.0)
+                        opt_unr = float(swing_option_unrealized or 0.0)
+                    else:
+                        stk_unr = float(swing_unrealized or 0.0)
+                        opt_unr = 0.0
+
                     books["swing_stocks"] = {
                         "execution": True, "open_count": len(st.positions),
                         "open_risk_rs": round(sw_risk, 0), "used_rs": round(sw_used, 0),
-                        "realised_today_rs": round(float(st.realised_today), 0),
-                        "unrealised_rs": round(float(swing_unrealized or 0.0), 0),
+                        "realised_today_rs": round(stk_real_today, 0),
+                        "unrealised_rs": round(stk_unr, 0),
                     }
                     books["swing_options"] = {
                         "execution": True, "open_count": len(st.options),
                         "open_risk_rs": round(opt_risk, 0), "used_rs": round(opt_used, 0),
                         "option_prem_rs": round(opt_used, 0),
-                        "directions": opt_dirs, "realised_today_rs": 0.0, "unrealised_rs": 0.0,
+                        "directions": opt_dirs,
+                        "realised_today_rs": round(opt_real_today, 0),
+                        "unrealised_rs": round(opt_unr, 0),
                     }
                 except Exception as e:
-                    log.warning("Swing state exposure read failed: %s", e)
+                    log.error("Swing state exposure read failed: %s", e)
+                    ledger_errors.append(f"bot_state unreadable ({e})")
                     books["swing_stocks"] = {"execution": True, "open_count": 0, "open_risk_rs": 0.0,
                                              "used_rs": 0.0, "realised_today_rs": 0.0, "unrealised_rs": 0.0}
                     books["swing_options"] = {"execution": True, "open_count": 0, "open_risk_rs": 0.0,
                                               "used_rs": 0.0, "option_prem_rs": 0.0, "directions": [],
                                               "realised_today_rs": 0.0, "unrealised_rs": 0.0}
 
-            # 2) 30-Minute Option Advisor paper book
-            m5p = m5_pos_load()
+            # 2) 30-Minute Option Advisor paper book (uses write-time `valid == 1` & net `rs` after charges * lots)
+            m5p = None
+            if M5_POS_FILE.exists():
+                try:
+                    m5p = json.loads(M5_POS_FILE.read_text())
+                    if isinstance(m5p, dict) and int(m5p.get("valid", 1)) == 0:
+                        m5p = None
+                except Exception as e:
+                    log.error("M5_POS_FILE unreadable: %s", e)
+                    ledger_errors.append(f"m5_position unreadable ({e})")
             m5_real = 0.0
             if M5_TRADES_FILE.exists():
                 try:
                     mt = pd.read_csv(M5_TRADES_FILE)
-                    ts_col = "closed" if "closed" in mt.columns else ("exit_time" if "exit_time" in mt.columns else None)
-                    if ts_col:
-                        mt_d = mt[mt[ts_col].astype(str).str[:10] == str(day)]
-                        if "opened" in mt_d.columns:
-                            # Exclude any historical after-hours test rows opened outside 09:15..15:30
-                            hhmm = mt_d["opened"].astype(str).str[11:16]
-                            mt_d = mt_d[(hhmm >= "09:15") & (hhmm <= "15:30")]
-                        m5_real = float(pd.to_numeric(mt_d.get("est_option_pts", 0), errors="coerce").fillna(0).sum() * lot)
+                    if len(mt):
+                        if "valid" in mt.columns:
+                            mt = mt[pd.to_numeric(mt["valid"], errors="coerce").fillna(1).astype(int) == 1]
+                        elif "opened" in mt.columns:
+                            mt = mt[mt["opened"].map(is_regular_session_timestamp)]
+                        if len(mt):
+                            if "rs" in mt.columns and mt["rs"].notna().any():
+                                mt_rs_col = pd.to_numeric(mt["rs"], errors="coerce").fillna(0.0)
+                            else:
+                                mt_lots = pd.to_numeric(mt.get("lots", 1), errors="coerce").fillna(1.0)
+                                mt_rs_col = pd.to_numeric(mt["est_option_pts"], errors="coerce").fillna(0.0) * mt_lots * lot
+                            all_time_realised_rs += float(mt_rs_col.sum())
+                            ts_col = "closed" if "closed" in mt.columns else "exit_time"
+                            mask_d = mt[ts_col].astype(str).str[:10] == str(day)
+                            m5_real = float(mt_rs_col[mask_d].sum())
                 except Exception as e:
-                    log.warning("Could not read m5 paper trades for risk budget: %s", e)
-            m5_prem = float(M5_OPTION_RULES["premium"]) * lot if m5p else 0.0
-            m5_risk = (0.5 * float(m5p.get("stop_pts", 25.0)) + 2.5) * lot if m5p else 0.0
+                    log.error("M5_TRADES_FILE unreadable for risk budget: %s", e)
+                    ledger_errors.append(f"m5_paper_trades unreadable ({e})")
+            m5_lots_open = int(m5p.get("lots", 1)) if m5p else 0
+            m5_prem_unit = float(m5p.get("premium", M5_OPTION_RULES["premium"])) if m5p else 0.0
+            m5_prem = m5_prem_unit * lot * m5_lots_open if m5p else 0.0
+            m5_risk = (0.5 * float(m5p.get("stop_pts", 25.0)) + 2.5) * lot * m5_lots_open if m5p else 0.0
+            if m5p:
+                spot_m5 = float(m5p.get("entry") or 25000.0)
+                net_beta_rs += (1.0 if m5p.get("side") == "CALL" else -1.0) * 0.5 * spot_m5 * lot * m5_lots_open
             books["m5_advisor"] = {
                 "execution": True,
                 "open_count": 1 if m5p else 0,
@@ -1085,32 +1233,55 @@ class SharedRiskBudget:
             }
 
             # 3) 1-Minute Scalper books (execution: signal & manual | non-execution: practice & shadow)
-            # Works both in-process (`scalp_engine`) AND cross-process (`S1_OPEN_POS_FILE` read by isolated Bot subprocess)
             from . import scalp as _sc
-            t_df = _sc.ScalpPaper.trades()
+            t_df = pd.DataFrame(columns=_sc.ScalpPaper.COLS)
+            if _sc.S1_TRADES_FILE.exists():
+                try:
+                    t_df = _sc.ScalpPaper.trades(strict=True)
+                except Exception as e:
+                    log.error("S1_TRADES_FILE unreadable for risk budget: %s", e)
+                    ledger_errors.append(f"scalp_paper_trades unreadable ({e})")
+            if len(t_df):
+                valid_mask = pd.to_numeric(t_df.get("valid", 1), errors="coerce").fillna(1).astype(int) == 1
+                exec_all = t_df[t_df["kind"].isin(["signal", "manual"]) & valid_mask]
+                if len(exec_all):
+                    all_time_realised_rs += float(pd.to_numeric(exec_all["rs"], errors="coerce").fillna(0.0).sum())
             td_df = t_df[t_df["entry_time"].astype(str).str[:10] == str(day)] if len(t_df) else t_df
+
             disk_open, disk_unreal = (None, 0.0)
             if scalp_engine and scalp_engine.paper:
                 p_open = scalp_engine.paper.pos
             else:
-                p_open, disk_unreal = s1_read_open_pos(day=day)
-                disk_open = p_open
-            if p_open and p_open.get("kind") in ("signal", "manual"):
-                et_open = str(p_open.get("entry_time") or "")
-                if et_open and not is_regular_session_timestamp(et_open):
-                    p_open = None
+                if S1_OPEN_POS_FILE.exists():
+                    try:
+                        raw_op = json.loads(S1_OPEN_POS_FILE.read_text())
+                        cand = raw_op.get("pos")
+                        if isinstance(cand, dict) and cand.get("kind") in ("signal", "manual"):
+                            if int(cand.get("valid", 1)) == 1 and str(cand.get("entry_time", ""))[:10] == str(day):
+                                disk_open = cand
+                                disk_unreal = float(raw_op.get("unrealised_rs") or 0.0)
+                    except Exception as e:
+                        log.error("S1_OPEN_POS_FILE unreadable: %s", e)
+                        ledger_errors.append(f"scalp_open_pos unreadable ({e})")
+                p_open = disk_open
+            if p_open and int(p_open.get("valid", 1)) == 0:
+                p_open = None
             pr_open = scalp_engine.practice.pos if scalp_engine and scalp_engine.practice else None
 
             for k, is_exec in (("signal", True), ("manual", True), ("practice", False), ("shadow", False)):
                 sub = td_df[td_df["kind"] == k] if len(td_df) else td_df
                 if is_exec and len(sub):
-                    sub = sub[sub["entry_time"].map(is_regular_session_timestamp)]
+                    sub = sub[pd.to_numeric(sub.get("valid", 1), errors="coerce").fillna(1).astype(int) == 1]
                 real_rs = float(pd.to_numeric(sub["rs"], errors="coerce").fillna(0).sum()) if len(sub) else 0.0
                 active = p_open if (is_exec and p_open and p_open.get("kind") == k) else (
                     pr_open if k == "practice" and pr_open else None
                 )
                 prem_rs = round(float(active.get("used", 0.0)), 0) if active else 0.0
                 if is_exec and active:
+                    spot_sc = float(active.get("entry") or 25000.0)
+                    lots_sc = int(active.get("lots") or 1)
+                    d_sc = float(active.get("delta") or 0.5)
+                    net_beta_rs += (1.0 if active.get("side") == "CALL" else -1.0) * d_sc * spot_sc * lot * lots_sc
                     if scalp_engine and "entry" in active:
                         unreal_k = round(float((scalp_engine.paper.status(scalp_engine.last_px) or {}).get("rs", 0.0)), 0)
                     elif disk_open is active:
@@ -1143,12 +1314,20 @@ class SharedRiskBudget:
             return {
                 "capital": cap,
                 "lot_size": lot,
+                "ledger_ok": len(ledger_errors) == 0,
+                "ledger_errors": ledger_errors,
+                "all_time_realised_rs": round(all_time_realised_rs, 0),
+                "portfolio_equity_rs": round(cap + all_time_realised_rs + unreal_exec, 0),
                 "realised_today_rs": round(realised_exec, 0),
                 "unrealised_rs": round(unreal_exec, 0),
                 "net_today_rs": round(realised_exec + min(0.0, unreal_exec), 0),
                 "open_risk_rs": round(open_risk_exec, 0),
                 "used_rs": round(used_exec, 0),
                 "option_prem_rs": round(opt_prem_exec, 0),
+                "net_beta_rs": round(net_beta_rs, 0),
+                "net_beta_pct": round(net_beta_rs / max(cap, 1.0) * 100.0, 1),
+                "sector_counts": sector_counts,
+                "sector_used_rs": {k: round(v, 0) for k, v in sector_used_rs.items()},
                 "call_exposure_count": dirs.count("CALL"),
                 "put_exposure_count": dirs.count("PUT"),
                 "books": books,
@@ -1157,12 +1336,14 @@ class SharedRiskBudget:
     def check_entry(self, side: str, add_risk_rs: float, add_prem_rs: float,
                     scalp_engine=None, cfg=None, day: date | None = None,
                     book: str = "scalp") -> dict:
-        with self._lock:
+        with cross_process_risk_lock(), self._lock:
             cfg = cfg or PROD_SCALP_CONFIG
             exp = self.exposure(scalp_engine=scalp_engine, day=day)
             cap = exp["capital"]
             reasons = []
 
+            if not exp.get("ledger_ok", True):
+                reasons.append("cross-book P&L ledger unreadable: " + "; ".join(exp.get("ledger_errors") or []))
             if KILL_FILE.exists():
                 reasons.append("global KILL SWITCH is active")
             if RISK_LOCK_FILE.exists():
@@ -1211,6 +1392,32 @@ def portfolio_risk_check(side: str, add_risk_rs: float, add_prem_rs: float,
 # ---------------------------------------------------------------------------
 # 9. BLOCKED-TRADE AUDIT LOG & DAILY RECONCILIATION ENGINE
 # ---------------------------------------------------------------------------
+def evaluate_strategy_kill_rules(M: dict | None, trades_df: pd.DataFrame | None = None,
+                                 min_trades: int = 40, min_pf: float = 1.0,
+                                 max_dd_mult: float = 1.5) -> dict:
+    """Pre-set strategy kill rules: pause auto-signal execution if live/paper profit factor < 1.0
+    after >= 40 trades, or if cumulative option-point drawdown exceeds 1.5x backtest holdout max DD."""
+    if trades_df is None or trades_df.empty or "kind" not in trades_df.columns:
+        return {"ok": True, "killed": False, "reasons": []}
+    valid_m = pd.to_numeric(trades_df.get("valid", 1), errors="coerce").fillna(1).astype(int) == 1
+    sig = trades_df[(trades_df["kind"] == "signal") & valid_m]
+    if not len(sig):
+        return {"ok": True, "killed": False, "reasons": []}
+    pts = pd.to_numeric(sig["option_pts"], errors="coerce").dropna()
+    reasons: list[str] = []
+    if len(pts) >= min_trades:
+        gains = float(pts[pts > 0].sum())
+        losses = float(abs(pts[pts <= 0].sum()))
+        pf = gains / losses if losses > 0 else (99.0 if gains > 0 else 0.0)
+        if pf < min_pf:
+            reasons.append(f"kill rule: profit factor {pf:.2f} < {min_pf:.2f} after {len(pts)} signal trades")
+    bt_dd = abs(float(((M or {}).get("report") or {}).get("holdout", {}).get("max_dd_pts") or 0.0))
+    if bt_dd > 5.0 and len(pts) >= 5:
+        eq = np.cumsum(pts.to_numpy(float))
+        live_dd = abs(float((eq - np.maximum.accumulate(np.r_[0.0, eq])[1:]).min()))
+        if live_dd > max_dd_mult * bt_dd:
+            reasons.append(f"kill rule: live drawdown -{live_dd:.1f}p > {max_dd_mult:.1f}x backtest max DD (-{bt_dd:.1f}p)")
+    return {"ok": len(reasons) == 0, "killed": len(reasons) > 0, "reasons": reasons}
 def s1_log_blocked(row: dict):
     """Record every candidate scalp that had positive raw/model intent or manual attempt but was blocked."""
     try:
@@ -1320,6 +1527,38 @@ def s1_reconcile(day: date | None = None) -> dict:
         except Exception as e:
             log.warning("Blocked-trade reconciliation failed: %s", e)
     out["blocked_trades"] = {"total": total_blocked, "by_reason": blocked_summary}
+
+    # 5) Paper vs Backtest Holdout Comparison (all-time valid execution scalps vs untouched holdout)
+    M_saved = _sc.s1_load_saved() or {}
+    bt_hold = ((M_saved.get("report") or {}).get("holdout")) or {}
+    valid_exec = pd.DataFrame()
+    if len(t_all):
+        vmask = pd.to_numeric(t_all.get("valid", pd.Series(1, index=t_all.index)), errors="coerce").fillna(1).astype(int) == 1
+        valid_exec = t_all[t_all["kind"].isin(["signal", "manual"]) & vmask]
+    if len(valid_exec):
+        p_pts = pd.to_numeric(valid_exec["option_pts"], errors="coerce").fillna(0.0)
+        p_wins = p_pts[p_pts > 0]
+        p_loss = p_pts[p_pts <= 0]
+        p_days = max(1, len(set(valid_exec["entry_time"].astype(str).str[:10])))
+        paper_stats = {
+            "trades": int(len(p_pts)),
+            "win_pct": round(float((p_pts > 0).mean() * 100.0), 1),
+            "avg_win_pts": round(float(p_wins.mean()), 2) if len(p_wins) else 0.0,
+            "avg_loss_pts": round(float(p_loss.mean()), 2) if len(p_loss) else 0.0,
+            "trades_per_day": round(len(p_pts) / p_days, 2),
+        }
+    else:
+        paper_stats = {"trades": 0, "win_pct": None, "avg_win_pts": None, "avg_loss_pts": None, "trades_per_day": 0.0}
+    out["paper_vs_backtest"] = {
+        "paper": paper_stats,
+        "backtest_holdout": {
+            "trades": int(bt_hold.get("trades") or 0),
+            "win_pct": bt_hold.get("win_pct"),
+            "avg_pts": bt_hold.get("avg_pts"),
+            "trades_per_day": bt_hold.get("per_day"),
+            "profit_factor": bt_hold.get("profit_factor"),
+        },
+    }
     return out
 
 

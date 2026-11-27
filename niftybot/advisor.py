@@ -95,16 +95,35 @@ def m5_pos_load() -> dict | None:
         return None
 
 
+M5_TRADE_COLS = ["opened", "closed", "side", "entry", "exit", "nifty_pts", "est_option_pts",
+                 "lots", "qty", "premium", "charges_rs", "rs", "valid", "reason"]
+
+
 def m5_pos_open(side: str, price: float, size30_pts: float, now: datetime | None = None,
-                p_side_entry: float | None = None, best_side: str | None = None) -> dict:
-    """Record a PAPER option the user says they took. Target/stop are in Nifty points, fixed at entry."""
+                p_side_entry: float | None = None, best_side: str | None = None,
+                lots: int | None = None, premium: float | None = None) -> dict:
+    """Record a PAPER option position with lot sizing, planned stop/target, and write-time session validity."""
     if side not in ("CALL", "PUT"):
         raise ValueError("side must be CALL or PUT")
     now = now or datetime.now(IST)
     r = M5_POS_RULES
+    stop_pts = round(max(r["stop_x"] * size30_pts, r["min_stop"]), 1)
+    tgt_pts = round(max(r["target_x"] * size30_pts, r["min_target"]), 1)
+    lot_sz = int(nifty_lot_size())
+    prem = float(premium) if premium and premium > 0 else float(M5_OPTION_RULES["premium"])
+    if lots is None:
+        cost_est = M5_OPTION_COST_PTS()
+        risk_lot = (r["delta"] * stop_pts + cost_est) * lot_sz
+        cap = float(CFG.risk.capital)
+        by_risk = int(cap * float(CFG.options.max_risk_pct) / 100.0 // max(risk_lot, 1.0))
+        by_prem = int(cap * float(CFG.options.max_premium_pct) / 100.0 // max(prem * lot_sz, 1.0))
+        lots = max(1, min(by_risk, by_prem)) if min(by_risk, by_prem) >= 1 else 1
+    from . import governance as _gov
+    is_valid = int(_gov.is_regular_session_timestamp(now.strftime("%Y-%m-%d %H:%M:%S")))
     pos = {"side": side, "entry": round(float(price), 2), "time": now.isoformat(),
-           "target_pts": round(max(r["target_x"] * size30_pts, r["min_target"]), 1),
-           "stop_pts": round(max(r["stop_x"] * size30_pts, r["min_stop"]), 1),
+           "target_pts": tgt_pts, "stop_pts": stop_pts,
+           "lots": int(lots), "lot_size": lot_sz, "qty": int(lots) * lot_sz, "premium": round(prem, 2),
+           "valid": is_valid,
            "p_entry": None if p_side_entry is None else round(float(p_side_entry), 3),
            "against": bool(best_side and best_side != side)}
     tmp = M5_POS_FILE.with_suffix(".tmp")
@@ -119,10 +138,44 @@ def m5_pos_close(price: float, reason: str = "closed by you", now: datetime | No
         return None
     now = now or datetime.now(IST)
     move = (price - pos["entry"]) * (1 if pos["side"] == "CALL" else -1)
+    lot_sz = int(pos.get("lot_size") or nifty_lot_size())
+    lots = max(1, int(pos.get("lots") or 1))
+    qty = int(pos.get("qty") or (lots * lot_sz))
+    prem_in = float(pos.get("premium") or M5_OPTION_RULES["premium"])
+    spread_pts = 2.0 * prem_in * CFG.options.est_half_spread_pct / 100.0
+    gross_opt_pts = M5_POS_RULES["delta"] * move - spread_pts
+    prem_out = max(0.05, prem_in + gross_opt_pts)
+    charges_rs = trade_costs("option", prem_in * qty, prem_out * qty)
+    net_rs = round(gross_opt_pts * qty - charges_rs, 2)
+    net_opt_pts = round(net_rs / max(qty, 1), 1)
+    from . import governance as _gov
+    valid_flag = int(pos["valid"]) if "valid" in pos else int(_gov.is_regular_session_timestamp(pos.get("time")))
     row = {"opened": pos["time"], "closed": now.isoformat(), "side": pos["side"], "entry": pos["entry"],
            "exit": round(float(price), 2), "nifty_pts": round(move, 1),
-           "est_option_pts": round(M5_POS_RULES["delta"] * move - M5_OPTION_COST_PTS(), 1), "reason": reason}
-    pd.DataFrame([row]).to_csv(M5_TRADES_FILE, mode="a", header=not M5_TRADES_FILE.exists(), index=False)
+           "est_option_pts": net_opt_pts, "lots": lots, "qty": qty, "premium": round(prem_in, 2),
+           "charges_rs": charges_rs, "rs": net_rs, "valid": valid_flag, "reason": reason}
+    if M5_TRADES_FILE.exists():
+        try:
+            old_df = pd.read_csv(M5_TRADES_FILE)
+            if list(old_df.columns) != M5_TRADE_COLS:
+                if "valid" not in old_df.columns:
+                    old_df["valid"] = old_df["opened"].map(_gov.is_regular_session_timestamp).astype(int)
+                if "lots" not in old_df.columns:
+                    old_df["lots"] = 1
+                if "qty" not in old_df.columns:
+                    old_df["qty"] = old_df["lots"].astype(int) * lot_sz
+                if "premium" not in old_df.columns:
+                    old_df["premium"] = prem_in
+                if "charges_rs" not in old_df.columns:
+                    old_df["charges_rs"] = trade_costs("option", prem_in * lot_sz, prem_in * lot_sz)
+                if "rs" not in old_df.columns:
+                    old_df["rs"] = (pd.to_numeric(old_df["est_option_pts"], errors="coerce").fillna(0.0) * old_df["qty"]).round(2)
+                old_df.reindex(columns=M5_TRADE_COLS).to_csv(M5_TRADES_FILE, index=False)
+        except Exception as e:
+            log.warning("Could not upgrade m5_paper_trades.csv columns: %s", e)
+    pd.DataFrame([row]).reindex(columns=M5_TRADE_COLS).to_csv(
+        M5_TRADES_FILE, mode="a", header=not M5_TRADES_FILE.exists(), index=False
+    )
     M5_POS_FILE.unlink(missing_ok=True)
     return row
 

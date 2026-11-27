@@ -204,6 +204,11 @@ class RiskConfig:
     max_open_risk_pct: float = 5.0      # total loss if ALL open stop losses hit
     max_capital_use_pct: float = 100.0  # stock value + option premium held, % of capital
     paper_slippage_pct: float = 0.25    # realistic paper slippage aligned with 0.30% live limit collar
+    drawdown_cut_pct: float = 5.0       # cut position size once portfolio equity falls this % from peak
+    drawdown_size_mult: float = 0.5     # position-size multiplier during >= drawdown_cut_pct drawdown
+    max_sector_positions: int = 2       # max open stocks from a single sector (caps Nifty financials concentration)
+    max_sector_pct: float = 35.0        # max % of capital in any single sector
+    max_portfolio_beta_pct: float = 150.0  # max net Nifty-beta-equivalent exposure (% of capital)
     # smaller positions when India VIX is high: (VIX up to, size multiplier)
     vix_size_steps: tuple = ((16.0, 1.0), (20.0, 0.75), (99.0, 0.5))
 
@@ -393,9 +398,31 @@ class Config:
     monitor_interval_sec: int = 60      # price check interval for open positions
     market_open: dtime = dtime(9, 15)
     market_close: dtime = dtime(15, 30)
+    scalp_entry_start: dtime = dtime(9, 20)   # unified intraday option/scalp entry window start (skips 9:15 open whip)
+    scalp_entry_end: dtime = dtime(15, 10)    # unified intraday option/scalp entry window end
 
 
 CFG = Config()
+
+SCALP_ENTRY_START = CFG.scalp_entry_start
+SCALP_ENTRY_END = CFG.scalp_entry_end
+
+NIFTY50_SECTORS: dict[str, str] = {
+    "HDFCBANK": "Financials", "ICICIBANK": "Financials", "SBIN": "Financials", "KOTAKBANK": "Financials",
+    "AXISBANK": "Financials", "BAJFINANCE": "Financials", "BAJAJFINSV": "Financials", "HDFCLIFE": "Financials",
+    "SBILIFE": "Financials", "SHRIRAMFIN": "Financials", "JIOFIN": "Financials", "BSE": "Financials",
+    "TCS": "IT", "INFY": "IT", "HCLTECH": "IT", "TECHM": "IT", "WIPRO": "IT",
+    "RELIANCE": "Energy", "ONGC": "Energy", "NTPC": "Energy", "POWERGRID": "Energy", "COALINDIA": "Energy",
+    "M&M": "Auto", "MARUTI": "Auto", "BAJAJ-AUTO": "Auto", "EICHERMOT": "Auto", "TMPV": "Auto", "TATAMOTORS": "Auto",
+    "HINDUNILVR": "Consumer", "ITC": "Consumer", "NESTLEIND": "Consumer", "TATACONSUM": "Consumer",
+    "TITAN": "Consumer", "TRENT": "Consumer", "ASIANPAINT": "Consumer", "ETERNAL": "Consumer",
+    "SUNPHARMA": "Healthcare", "CIPLA": "Healthcare", "DRREDDY": "Healthcare", "APOLLOHOSP": "Healthcare",
+    "MAXHEALTH": "Healthcare",
+    "TATASTEEL": "Metals", "JSWSTEEL": "Metals", "HINDALCO": "Metals",
+    "LT": "Industrials", "BEL": "Industrials", "ADANIENT": "Industrials", "ADANIPORTS": "Industrials",
+    "ULTRACEMCO": "Materials", "GRASIM": "Materials",
+    "BHARTIARTL": "Telecom", "INDIGO": "Transport",
+}
 
 # Nifty 50 constituents. The bot downloads the live list from NSE Indices
 # each run (get_nifty50_list); this list is only the fallback if that fails.

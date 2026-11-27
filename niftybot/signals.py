@@ -147,33 +147,44 @@ def closed_trades() -> pd.DataFrame:
     return df
 
 
-def all_execution_trades() -> pd.DataFrame:
-    """Unified closed execution trades across ALL books: swing stocks/options (`TRADE_LOG`),
-    1-minute scalper execution books (`signal` & `manual` during regular NSE sessions),
-    and 30-minute option advisor (`M5_TRADES_FILE` during regular NSE sessions)."""
+def all_execution_trades_checked() -> tuple[pd.DataFrame, list[str]]:
+    """Unified closed execution trades across ALL books with fail-closed error reporting.
+    Returns `(merged_df, errors)` so risk checks block new entries whenever any ledger file is unreadable."""
     frames: list[pd.DataFrame] = []
-    sw = closed_trades()
-    if not sw.empty:
-        frames.append(pd.DataFrame({
-            "symbol": sw["symbol"].astype(str),
-            "pnl": pd.to_numeric(sw["pnl"], errors="coerce").fillna(0.0),
-            "exit_time": sw["exit_time"],
-            "reason": sw.get("reason", ""),
-            "book": "swing",
-        }))
-    try:
-        from . import scalp as _sc
-        from . import governance as _gov
-        from . import advisor as _adv
-        from . import sizing as _sz
-        if _sc.S1_TRADES_FILE.exists():
-            st_df = _sc.ScalpPaper.trades()
+    errors: list[str] = []
+    if TRADE_LOG.exists():
+        try:
+            sw = closed_trades()
+            if not sw.empty:
+                sw_pnl = pd.to_numeric(sw["pnl"], errors="coerce")
+                if sw_pnl.isna().all():
+                    raise ValueError("non-numeric pnl in TRADE_LOG")
+                frames.append(pd.DataFrame({
+                    "symbol": sw["symbol"].astype(str),
+                    "pnl": sw_pnl.fillna(0.0),
+                    "exit_time": sw["exit_time"],
+                    "reason": sw.get("reason", ""),
+                    "book": "swing",
+                }))
+        except Exception as e:
+            log.error("Could not read TRADE_LOG for risk limits: %s", e)
+            errors.append(f"TRADE_LOG unreadable ({e})")
+
+    from . import scalp as _sc
+    from . import governance as _gov
+    from . import advisor as _adv
+    from . import sizing as _sz
+
+    if _sc.S1_TRADES_FILE.exists():
+        try:
+            st_df = _sc.ScalpPaper.trades(strict=True)
             if not st_df.empty and "kind" in st_df.columns:
-                ex_s = st_df[st_df["kind"].isin(["signal", "manual"])]
-                if len(ex_s):
-                    ex_s = ex_s[ex_s["entry_time"].map(_gov.is_regular_session_timestamp)]
+                valid_m = pd.to_numeric(st_df.get("valid", 1), errors="coerce").fillna(1).astype(int) == 1
+                ex_s = st_df[st_df["kind"].isin(["signal", "manual"]) & valid_m]
                 if len(ex_s):
                     et_col = pd.to_datetime(ex_s["exit_time"], errors="coerce")
+                    if et_col.isna().all():
+                        raise ValueError("invalid exit_time in scalp_paper_trades")
                     if et_col.dt.tz is None:
                         et_col = et_col.dt.tz_localize(IST)
                     else:
@@ -185,29 +196,49 @@ def all_execution_trades() -> pd.DataFrame:
                         "reason": ex_s.get("reason", ""),
                         "book": "scalp",
                     }).dropna(subset=["exit_time"]))
-        if _adv.M5_TRADES_FILE.exists():
+        except Exception as e:
+            log.error("Could not read S1_TRADES_FILE for risk limits: %s", e)
+            errors.append(f"scalp_paper_trades unreadable ({e})")
+
+    if _adv.M5_TRADES_FILE.exists():
+        try:
             mt = pd.read_csv(_adv.M5_TRADES_FILE)
             ts_col = "closed" if "closed" in mt.columns else ("exit_time" if "exit_time" in mt.columns else None)
-            if ts_col and len(mt):
-                if "opened" in mt.columns:
+            if not ts_col:
+                raise ValueError("missing closed/exit_time column in m5_paper_trades")
+            if len(mt):
+                if "valid" in mt.columns:
+                    mt = mt[pd.to_numeric(mt["valid"], errors="coerce").fillna(1).astype(int) == 1]
+                elif "opened" in mt.columns:
                     mt = mt[mt["opened"].map(_gov.is_regular_session_timestamp)]
                 if len(mt):
                     lot = _sz.nifty_lot_size()
                     mt_ts = pd.to_datetime(mt[ts_col], utc=True, errors="coerce").dt.tz_convert(IST)
+                    if "rs" in mt.columns and mt["rs"].notna().any():
+                        mt_pnl = pd.to_numeric(mt["rs"], errors="coerce").fillna(0.0)
+                    else:
+                        mt_lots = pd.to_numeric(mt.get("lots", 1), errors="coerce").fillna(1.0)
+                        mt_pnl = pd.to_numeric(mt.get("est_option_pts", 0), errors="coerce").fillna(0.0) * mt_lots * lot
                     frames.append(pd.DataFrame({
                         "symbol": "M5 " + mt.get("side", pd.Series(["OPT"] * len(mt))).astype(str),
-                        "pnl": pd.to_numeric(mt.get("est_option_pts", 0), errors="coerce").fillna(0.0) * lot,
+                        "pnl": mt_pnl,
                         "exit_time": mt_ts,
                         "reason": mt.get("reason", ""),
                         "book": "m5_advisor",
                     }).dropna(subset=["exit_time"]))
-    except Exception as e:
-        log.warning("Could not merge cross-book execution trades: %s", e)
+        except Exception as e:
+            log.error("Could not read M5_TRADES_FILE for risk limits: %s", e)
+            errors.append(f"m5_paper_trades unreadable ({e})")
 
     if not frames:
-        return pd.DataFrame(columns=["symbol", "pnl", "exit_time", "reason", "book"])
+        return pd.DataFrame(columns=["symbol", "pnl", "exit_time", "reason", "book"]), errors
     merged = pd.concat(frames, ignore_index=True).sort_values("exit_time").reset_index(drop=True)
-    return merged
+    return merged, errors
+
+
+def all_execution_trades() -> pd.DataFrame:
+    df, _ = all_execution_trades_checked()
+    return df
 
 
 def weekly_pnl() -> float:
@@ -266,13 +297,23 @@ def risk_limit_checks(state=None, unrealized: float = 0.0) -> list[tuple[str, bo
 
     add("Kill switch off", not KILL_FILE.exists(),
         "STOP file present - run: python nifty50_bot.py resume" if KILL_FILE.exists() else "")
+    _, ledger_errs = all_execution_trades_checked()
     other_day = 0.0
     try:
         from . import governance as _gov
         from . import dashboard as _dash
-        other_day = _gov.RISK_BUDGET.non_swing_net_today_rs(getattr(_dash, "_ACTIVE_SCALP", None))
+        exp_ns = _gov.RISK_BUDGET.exposure(
+            scalp_engine=getattr(_dash, "_ACTIVE_SCALP", None), state=State(), include_swing=False
+        )
+        other_day = float(exp_ns["net_today_rs"])
+        for le in exp_ns.get("ledger_errors") or []:
+            if le not in ledger_errs:
+                ledger_errs.append(le)
     except Exception as e:
-        log.warning("Shared cross-book P&L read failed in risk_limit_checks: %s", e)
+        log.error("Shared cross-book P&L read failed in risk_limit_checks: %s", e)
+        ledger_errs.append(f"shared risk budget error ({e})")
+    if ledger_errs:
+        add("Cross-book ledger readable", False, "; ".join(ledger_errs))
     if state is not None or other_day != 0.0:
         sw_day = (state.realised_today if state is not None else 0.0) + min(0.0, unrealized)
         day = sw_day + other_day

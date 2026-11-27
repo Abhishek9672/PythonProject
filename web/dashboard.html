@@ -15,14 +15,15 @@
     --muted: #7689a8;
     --border: #1b2742;
     --border-hi: #2b3e66;
-    --up: #00d48a;
-    --up-txt: #2df0a8;
-    --up-dim: rgba(0, 212, 138, 0.13);
-    --up-line: rgba(0, 212, 138, 0.36);
-    --down: #ff3b69;
-    --down-txt: #ff6e90;
-    --down-dim: rgba(255, 59, 105, 0.13);
-    --down-line: rgba(255, 59, 105, 0.36);
+    /* Deuteranopia/protanopia-safe high-contrast teal-cyan vs vermilion-orange */
+    --up: #00c2a8;
+    --up-txt: #2dd4bf;
+    --up-dim: rgba(0, 194, 168, 0.14);
+    --up-line: rgba(45, 212, 191, 0.38);
+    --down: #ff5a36;
+    --down-txt: #ff7a5c;
+    --down-dim: rgba(255, 90, 54, 0.14);
+    --down-line: rgba(255, 122, 92, 0.38);
     --warn: #f5a623;
     --warn-dim: rgba(245, 166, 35, 0.14);
     --accent: #38bdf8;
@@ -42,14 +43,14 @@
     --muted: #64748b;
     --border: #e2e8f0;
     --border-hi: #cbd5e1;
-    --up: #059669;
-    --up-txt: #047857;
-    --up-dim: rgba(5, 150, 105, 0.11);
-    --up-line: rgba(5, 150, 105, 0.34);
-    --down: #e11d48;
-    --down-txt: #be123c;
-    --down-dim: rgba(225, 29, 72, 0.10);
-    --down-line: rgba(225, 29, 72, 0.34);
+    --up: #0d9488;
+    --up-txt: #0f766e;
+    --up-dim: rgba(13, 148, 136, 0.12);
+    --up-line: rgba(13, 148, 136, 0.36);
+    --down: #d9480f;
+    --down-txt: #c2410c;
+    --down-dim: rgba(217, 72, 15, 0.11);
+    --down-line: rgba(217, 72, 15, 0.35);
     --warn: #d97706;
     --warn-dim: rgba(217, 119, 6, 0.11);
     --accent: #0284c7;
@@ -645,6 +646,47 @@
     display: none;
   }
 
+  .risk-strip {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    background: var(--bg-2);
+    border-bottom: 1px solid var(--border);
+    font-size: 11.5px;
+  }
+  .risk-cell {
+    padding: 5px 12px;
+    border-right: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .risk-cell:last-child { border-right: 0; }
+  .risk-cell .rk { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; }
+  .risk-cell .rv { font-weight: 750; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .gate-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 8px;
+    padding: 6px 8px;
+    background: var(--bg-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+  .gate-pill {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+  }
+  .gate-pill.ok { background: var(--up-dim); color: var(--up-txt); border-color: var(--up-line); }
+  .gate-pill.bad { background: var(--down-dim); color: var(--down-txt); border-color: var(--down-line); }
+  .gate-pill.wait { color: var(--muted); }
+
   /* ================= FLUID RESPONSIVE BREAKPOINTS ================= */
   @media (max-width: 1180px) {
     .hdr-metrics .hide-md { display: none; }
@@ -661,9 +703,12 @@
     .p-col { border-right: 0; border-bottom: 1px solid var(--border); }
     .kpi-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .kpi-cell { border-bottom: 1px solid var(--border); }
+    .risk-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .risk-cell { border-bottom: 1px solid var(--border); }
   }
   @media (max-width: 680px) {
     .hdr-metrics { display: none; }
+    .risk-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .canvas-grid.split { grid-template-columns: 1fr; }
     .canvas-panel { height: 245px; }
     .hz-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -711,6 +756,14 @@
   </div>
 </header>
 
+<div class="risk-strip mono" id="sharedRiskBar" aria-label="Shared Cross-Book Risk Budget">
+  <div class="risk-cell"><span class="rk">Shared Equity</span><span class="rv" id="rbEquity">₹1,00,000</span></div>
+  <div class="risk-cell"><span class="rk">Day Net / Cap</span><span class="rv" id="rbDayNet">₹0 / −₹2,000</span></div>
+  <div class="risk-cell"><span class="rk">Open Stop Risk</span><span class="rv" id="rbOpenRisk">₹0 / ₹5,000</span></div>
+  <div class="risk-cell"><span class="rk">Option Outlay</span><span class="rv" id="rbOptPrem">₹0 / ₹35,000</span></div>
+  <div class="risk-cell"><span class="rk">Net Beta</span><span class="rv" id="rbBeta">0%</span></div>
+  <div class="risk-cell"><span class="rk">Data Gates</span><span class="rv" id="rbFeeds">probing…</span></div>
+</div>
 <div id="degradedBanner" class="degraded-strip mono"></div>
 <div id="error" class="alert-strip"></div>
 
@@ -801,6 +854,9 @@
         <div id="sigLivePreview" class="note mono" style="display:none"></div>
         <div id="sigWhyChips" style="margin-top:6px"></div>
 
+        <!-- EXPLICIT PRE-TRADE GATE CHECKLIST (LOCKS BUTTONS UNTIL ALL GATES PASS) -->
+        <div class="gate-list mono" id="ticketGates"></div>
+
         <!-- PERSISTENT 2-STEP ARM BUTTONS (NO RISK BYPASS) -->
         <div class="order-pad">
           <button class="order-btn call" id="btnBuyCall" type="button">
@@ -887,6 +943,7 @@
         <div id="optionAdvisor"></div>
         <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
           <div class="bar-title" style="margin-bottom:8px">30-MINUTE PAPER POSITION TRACKER</div>
+          <div id="pos30GateNote" class="note mono" style="margin-bottom:6px"></div>
           <div class="ctrl-row" id="pos30Btns">
             <button class="btn CALL" id="btn30Call" type="button">Track 30m CALL</button>
             <button class="btn PUT" id="btn30Put" type="button">Track 30m PUT</button>
@@ -1654,11 +1711,17 @@ function fill1mHorizonCell(cell) {
     return;
   }
   const u = Math.round(R.next1.p_up * 100), dn = 100 - u, wd = Math.min(74, Math.max(26, dn));
-  const bar = el("div", "prob-bar"), bd = el("div", "d", "▼ " + dn + "%"), bu = el("div", "u", "▲ " + u + "%");
-  bd.style.width = wd + "%"; bu.style.width = (100 - wd) + "%";
-  bar.append(bd, bu);
+  const noEdge = Math.abs(u - 50) <= 2;
+  const bar = el("div", "prob-bar");
+  if (noEdge) {
+    bar.append(el("div", "n", "No edge (" + dn + "% / " + u + "%)"));
+  } else {
+    const bd = el("div", "d", "▼ " + dn + "%"), bu = el("div", "u", "▲ " + u + "%");
+    bd.style.width = wd + "%"; bu.style.width = (100 - wd) + "%";
+    bar.append(bd, bu);
+  }
   const ft = el("div", "hz-foot mono");
-  ft.append(el("span", null, "±" + R.next1.move_pts + "p typ"), el("span", cls(R.ev_best), R.best + " " + sgn(R.ev_best, 2) + "p"));
+  ft.append(el("span", null, "±" + R.next1.move_pts + "p typ"), el("span", cls(R.ev_best), (R.ev_best > 0 ? "▲ " : R.ev_best < 0 ? "▼ " : "") + R.best + " " + sgn(R.ev_best, 2) + "p"));
   cell.append(bar, ft);
 }
 
@@ -1674,10 +1737,17 @@ function horizonCell(h) {
     return c;
   }
   const d = Math.round(h.p_down * 100), u = 100 - d, wd = Math.min(74, Math.max(26, d));
-  const bar = el("div", "prob-bar"), bd = el("div", "d", "▼ " + d + "%"), bu = el("div", "u", "▲ " + u + "%");
-  bd.style.width = wd + "%"; bu.style.width = (100 - wd) + "%";
-  if (h.key === "NOW") { bd.id = "nowD"; bu.id = "nowU"; }
-  bar.append(bd, bu); c.append(bar);
+  const noEdge = Math.abs(u - 50) <= 2 && h.key !== "NOW";
+  const bar = el("div", "prob-bar");
+  if (noEdge) {
+    bar.append(el("div", "n", "No edge (" + d + "% / " + u + "%)"));
+  } else {
+    const bd = el("div", "d", "▼ " + d + "%"), bu = el("div", "u", "▲ " + u + "%");
+    bd.style.width = wd + "%"; bu.style.width = (100 - wd) + "%";
+    if (h.key === "NOW") { bd.id = "nowD"; bu.id = "nowU"; }
+    bar.append(bd, bu);
+  }
+  c.append(bar);
 
   const meta = el("div", "hz-foot mono");
   if (h.price !== undefined && h.price !== null) {
@@ -1916,13 +1986,42 @@ function renderPracticeQuarantine(D) {
   }
 }
 
+function renderSharedRiskBar() {
+  const port = (scalp && scalp.portfolio) || (healthData && healthData.portfolio);
+  const fg = (scalp && scalp.feed_gate) || null;
+  if (port) {
+    const cap = port.capital || 100000;
+    const eq = port.portfolio_equity_rs !== undefined ? port.portfolio_equity_rs : (cap + (port.net_today_rs || 0));
+    const dayCap = Math.round(cap * 0.02);
+    const riskCap = Math.round(cap * 0.05);
+    const premCap = Math.round(cap * 0.35);
+    const netToday = port.net_today_rs || 0;
+    setTxt("rbEquity", "₹" + Math.round(eq).toLocaleString("en-IN"), "rv " + cls(eq - cap));
+    setTxt("rbDayNet", (netToday > 0 ? "▲ " : netToday < 0 ? "▼ " : "") + money(netToday) + " / −₹" + dayCap.toLocaleString("en-IN"), "rv " + cls(netToday));
+    setTxt("rbOpenRisk", "₹" + Math.round(port.open_risk_rs || 0).toLocaleString("en-IN") + " / ₹" + riskCap.toLocaleString("en-IN"), "rv " + ((port.open_risk_rs || 0) > riskCap * 0.8 ? "warn-txt" : ""));
+    setTxt("rbOptPrem", "₹" + Math.round(port.option_prem_rs || 0).toLocaleString("en-IN") + " / ₹" + premCap.toLocaleString("en-IN"), "rv");
+    const betaPct = port.net_beta_pct !== undefined ? port.net_beta_pct : 0;
+    setTxt("rbBeta", sgn(betaPct, 0) + "% β" + (port.ledger_ok === false ? " · LEDGER ERR" : ""), "rv " + (port.ledger_ok === false ? "down" : Math.abs(betaPct) > 120 ? "warn-txt" : ""));
+  }
+  if (fg) {
+    const open = !!(scalp && scalp.open);
+    const ok = !!fg.ok && (!port || port.ledger_ok !== false);
+    const txt = !open ? "Market closed (09:20–15:10)" : ok ? "✓ Spot & Chain Fresh" : "✗ " + ((fg.reasons && fg.reasons[0]) || "Gate blocked").slice(0, 24);
+    setTxt("rbFeeds", txt, "rv " + (!open ? "mut" : ok ? "up" : "down"));
+  }
+}
+
 function renderPortfolioTable(port, targetEl) {
   if (!targetEl || !port || !port.books) return;
   clear(targetEl);
+  const cap = port.capital || 100000;
+  const eq = port.portfolio_equity_rs !== undefined ? port.portfolio_equity_rs : cap;
   const summary = kvBox([
-    ["Execution Net Today", money(port.net_today_rs) + " (cap −₹" + Math.round(port.capital * 0.03).toLocaleString("en-IN") + ")", cls(port.net_today_rs)],
-    ["Open Stop Risk", "₹" + Math.round(port.open_risk_rs).toLocaleString("en-IN") + " / ₹" + Math.round(port.capital * 0.05).toLocaleString("en-IN")],
-    ["Option Premium Outlay", "₹" + Math.round(port.option_prem_rs).toLocaleString("en-IN") + " / ₹" + Math.round(port.capital * 0.35).toLocaleString("en-IN")],
+    ["Shared Portfolio Equity (1 Pool)", "₹" + Math.round(eq).toLocaleString("en-IN") + " (base ₹" + Math.round(cap).toLocaleString("en-IN") + ")", cls(eq - cap)],
+    ["Execution Net Today", money(port.net_today_rs) + " (cap −₹" + Math.round(cap * 0.02).toLocaleString("en-IN") + ")", cls(port.net_today_rs)],
+    ["Open Stop Risk", "₹" + Math.round(port.open_risk_rs).toLocaleString("en-IN") + " / ₹" + Math.round(cap * 0.05).toLocaleString("en-IN")],
+    ["Option Premium Outlay", "₹" + Math.round(port.option_prem_rs).toLocaleString("en-IN") + " / ₹" + Math.round(cap * 0.35).toLocaleString("en-IN")],
+    ["Net Nifty Beta Exposure", sgn(port.net_beta_pct || 0, 1) + "% (₹" + Math.round(port.net_beta_rs || 0).toLocaleString("en-IN") + ")"],
     ["Directional Count", port.call_exposure_count + " CALL · " + port.put_exposure_count + " PUT (max 2/side)"]
   ]);
   targetEl.append(summary);
@@ -1932,7 +2031,7 @@ function renderPortfolioTable(port, targetEl) {
     ["Scope", r => r.execution ? "EXECUTION" : "TELEMETRY", r => r.execution ? "up" : "mut"],
     ["Open", r => r.open_count || 0],
     ["Open Risk ₹", r => Math.round(r.open_risk_rs || 0).toLocaleString("en-IN")],
-    ["Today P&L ₹", r => money(r.realised_today_rs || 0), r => cls(r.realised_today_rs || 0)]
+    ["Today P&L ₹", r => money((r.realised_today_rs || 0) + (r.unrealised_rs || 0)), r => cls((r.realised_today_rs || 0) + (r.unrealised_rs || 0))]
   ], rows);
   tbl.style.marginTop = "8px";
   targetEl.append(tbl);
@@ -1945,6 +2044,7 @@ function renderScalp() {
   const P = D.position;
 
   updateDegradedBanner(D);
+  renderSharedRiskBar();
   $("posDot").classList.toggle("show", !!P);
   if (R) {
     const costDisp = R.live_cost_pts !== undefined ? R.live_cost_pts : R.cost_pts;
@@ -1973,11 +2073,12 @@ function renderScalp() {
 
   const infStats = (metrics.latency_ms && metrics.latency_ms.inference) || {};
   const latTxt = infStats.p50_ms !== null && infStats.p50_ms !== undefined
-    ? (" · inf p50 " + infStats.p50_ms + "ms / p99 " + infStats.p99_ms + "ms")
-    : (R && R.latency_ms !== undefined ? (" · inf " + R.latency_ms.toFixed(1) + "ms") : "");
+    ? (" · model p50 " + infStats.p50_ms + "ms / p99 " + infStats.p99_ms + "ms")
+    : (R && R.latency_ms !== undefined ? (" · model " + R.latency_ms.toFixed(1) + "ms") : "");
   setTxt("scalpStatus", (D.open ? "LIVE" : "Last Session") + " · " + (D.history_days || 0) + "d" + latTxt);
   const driftShadow = D.drift && D.drift.shadow_active;
-  setTxt("ticketMeta", !M.ok ? "CALIBRATING" : driftShadow ? "SHADOW (DRIFT)" : (D.config_id || M.version || "s1-v3"));
+  const edgeProven = !!(M.ok && M.gate && M.gate.ok);
+  setTxt("ticketMeta", !M.ok ? "CALIBRATING" : driftShadow ? "SHADOW (DRIFT)" : edgeProven ? ("Edge proven · " + (D.config_id || M.version)) : ("Edge unproven · " + (D.config_id || M.version)));
 
   draw1mCanvas();
   fill1mHorizonCell($("hz1mCell"));
@@ -2026,16 +2127,33 @@ function renderScalp() {
 
   const whyBox = clear($("sigWhyChips"));
   if (C && C.why && C.why.length) {
-    C.why.forEach(w => whyBox.append(el("span", "chip " + (w.includes("STALE") || w.includes("DRIFT") || w.includes("REJECT") ? "bad" : "warn"), w)));
+    C.why.forEach(w => whyBox.append(el("span", "chip " + (w.includes("STALE") || w.includes("DRIFT") || w.includes("REJECT") || w.includes("KILLED") ? "bad" : "warn"), w)));
   }
 
+  // Explicit Ticket Gate Checklist: buttons stay locked until all execution gates pass
   const cd = D.manual_cooldown_s || 0;
-  const feedBlocked = D.feed_gate && D.feed_gate.market_open && !D.feed_gate.ok;
-  $("btnBuyCall").disabled = !!P || !M.ok || cd > 0 || feedBlocked;
-  $("btnBuyPut").disabled = !!P || !M.ok || cd > 0 || feedBlocked;
+  const sessionOk = !!D.open;
+  const feedOk = sessionOk && !(D.feed_gate && !D.feed_gate.ok);
+  const quoteOk = sessionOk && !!(R && (!R.quote || R.quote.ok));
+  const port = D.portfolio || {};
+  const riskOk = port.ledger_ok !== false && (port.net_today_rs === undefined || port.net_today_rs > -(port.capital || 100000) * 0.02);
+  const cdOk = cd <= 0;
+  const gateBox = clear($("ticketGates"));
+  [
+    ["Session 09:20–15:10", sessionOk],
+    ["Feeds Fresh", feedOk],
+    ["Quote & Spread", quoteOk],
+    ["Shared Risk", riskOk],
+    [cd > 0 ? ("Cooldown " + cd + "s") : "No Cooldown", cdOk]
+  ].forEach(([label, ok]) => {
+    gateBox.append(el("span", "gate-pill " + (ok ? "ok" : "bad"), (ok ? "✓ " : "✗ ") + label));
+  });
+  const canArmManual = !P && !!M.ok && sessionOk && feedOk && quoteOk && riskOk && cdOk;
+  $("btnBuyCall").disabled = !canArmManual;
+  $("btnBuyPut").disabled = !canArmManual;
   $("btnFlatten").disabled = !P;
-  setTxt("txtBuyCall", cd > 0 ? ("COOLDOWN " + cd + "s") : "ARM CALL");
-  setTxt("txtBuyPut", cd > 0 ? ("COOLDOWN " + cd + "s") : "ARM PUT");
+  setTxt("txtBuyCall", !sessionOk ? "MARKET CLOSED" : cd > 0 ? ("COOLDOWN " + cd + "s") : "▲ ARM CALL");
+  setTxt("txtBuyPut", !sessionOk ? "MARKET CLOSED" : cd > 0 ? ("COOLDOWN " + cd + "s") : "▼ ARM PUT");
   setTxt("lblBuyCall", R ? ("Win " + Math.round(R.sides.CALL.p_win * 100) + "% · [C]") : "[C]");
   setTxt("lblBuyPut", R ? ("Win " + Math.round(R.sides.PUT.p_win * 100) + "% · [P]") : "[P]");
   $("btnTrail").className = "btn" + (D.trail ? " active" : "");
@@ -2059,8 +2177,8 @@ function renderScalp() {
   if (R && R.setup) {
     const st = R.setup;
     spBox.append(kvBox([
-      ["Target (" + (st.rr || "1.7") + "R)", "Nifty +" + st.target_pts + "p (+" + st.target_opt + " opt pts)", "up"],
-      ["Stop Loss", "Nifty −" + st.stop_pts + "p (−" + st.stop_opt + " opt pts)", "down"],
+      ["Target (" + (st.rr || "1.7") + "R)", "▲ Nifty +" + st.target_pts + "p (+" + st.target_opt + " opt pts)", "up"],
+      ["Stop Loss", "▼ Nifty −" + st.stop_pts + "p (−" + st.stop_opt + " opt pts)", "down"],
       ["Max Hold / Cost", st.hold + "m · " + (R.live_cost_pts ?? R.cost_pts) + "p (" + R.cost_src + ")"]
     ]));
     if (R.drivers && R.drivers.length) {
@@ -2084,22 +2202,23 @@ function renderScalp() {
   } else {
     tape.slice(0, 10).forEach(tk => {
       const r = el("div", "tape-line");
-      r.append(el("span", "mut", tk.t), el("span", cls(tk.d), tk.p.toFixed(2)), el("span", cls(tk.d), tk.d ? sgn(tk.d, 2) : "·"));
+      r.append(el("span", "mut", tk.t), el("span", cls(tk.d), tk.p.toFixed(2)), el("span", cls(tk.d), tk.d ? ((tk.d > 0 ? "▲ " : "▼ ") + sgn(tk.d, 2)) : "·"));
       tapeBox.append(r);
     });
   }
 
-  // Execution-Only Ledger (Practice strictly quarantined off execution desk)
+  // Execution-Only Unified Ledger (Single ₹1,00,000 Shared Capital Pool)
   const T = D.today || {};
   const lKey = JSON.stringify([T, D.portfolio]);
   if (hashes.ledger !== lKey) {
     hashes.ledger = lKey;
     const lp = clear($("lt-paper"));
-    const A = T.account || { capital: 100000, risk_pct: 3, premium_pct: 25, lot: 65 };
+    const A = T.account || { capital: 100000, portfolio_equity: 100000, risk_pct: 1.5, premium_pct: 25, lot: 65 };
+    const sharedEq = (D.portfolio && D.portfolio.portfolio_equity_rs !== undefined) ? D.portfolio.portfolio_equity_rs : (A.portfolio_equity || A.capital);
     const head = el("div", "row-c");
     head.append(
-      el("span", "win", "Paper scalps · ₹" + Math.round(A.capital).toLocaleString("en-IN") + " capital"),
-      el("span", "sub mono", "Risk ≤ " + A.risk_pct + "% · Prem ≤ " + A.premium_pct + "% · Lot " + A.lot + " · Realistic Bid/Ask+Γ/Θ")
+      el("span", "win", "Paper scalps · Shared Portfolio Equity ₹" + Math.round(sharedEq).toLocaleString("en-IN") + " (single ₹" + Math.round(A.capital).toLocaleString("en-IN") + " pool)"),
+      el("span", "sub mono", "Risk ≤ " + A.risk_pct + "% · Prem ≤ " + A.premium_pct + "% · Lot " + A.lot + " · Valid-session rows only")
     );
     lp.append(head);
 
@@ -2112,22 +2231,23 @@ function renderScalp() {
       const lab = k === "signal" ? "Verified Signals (Execution)" : k === "manual" ? "Confirmed Manual (Execution)" : "Shadow Telemetry (Zero Capital)";
       const sec = el("div"); sec.style.marginTop = "10px";
       const r = el("div", "row-c mono");
+      const balLabel = k === "shadow" ? ("Hypothetical ₹" + Math.round(t.balance).toLocaleString("en-IN")) : ("Shared Pool ₹" + Math.round(t.balance).toLocaleString("en-IN"));
       r.append(
         el("span", "win", lab + ": " + t.trades + " trades (" + t.wins + "W, PF " + (t.profit_factor ?? "—") + ")"),
-        el("span", cls(t.rs), "Today " + money(t.rs) + " (" + sgn(t.pct) + "%) · Balance ₹" + Math.round(t.balance).toLocaleString("en-IN"))
+        el("span", cls(t.rs), "Today " + money(t.rs) + " (" + sgn(t.pct) + "%) · " + balLabel)
       );
       sec.append(r);
       if (t.last && t.last.length) {
         sec.append(table(
-          [["Side", x => x.side, x => x.side === "CALL" ? "up" : "down"], ["In", x => x.entry_time], ["Out", x => x.exit_time],
+          [["Side", x => (x.side === "CALL" ? "▲ CALL" : "▼ PUT"), x => x.side === "CALL" ? "up" : "down"], ["In", x => x.entry_time], ["Out", x => x.exit_time],
            ["Exit", x => x.reason], ["Lots", x => x.lots], ["Opt Pts", x => sgn(x.option_pts, 1), x => cls(x.option_pts)],
-           ["P&L ₹", x => money(x.rs), x => cls(x.rs)], ["Balance ₹", x => Math.round(x.balance).toLocaleString("en-IN")]],
+           ["P&L ₹", x => money(x.rs), x => cls(x.rs)], ["Pool Balance ₹", x => Math.round(x.balance).toLocaleString("en-IN")]],
           t.last.slice(0, 8)
         ));
       }
       lp.append(sec);
     });
-    if (!anyBook && !P) lp.append(el("div", "sub", "No execution paper scalps closed yet today."));
+    if (!anyBook && !P) lp.append(el("div", "sub", "No valid-session execution paper scalps closed today."));
     renderPortfolioTable(D.portfolio, $("lt-portfolio"));
   }
 }
@@ -2143,7 +2263,7 @@ function renderQuantProof(M) {
   const hd = el("div", "row-c");
   hd.append(
     el("span", "win", "Setup " + M.setup.tx + "× / " + M.setup.ts + "× ATR · Hold " + M.setup.hold + "m · EV ≥ " + sgn(M.thr, 2) + "p"),
-    el("span", "chip " + (M.gate.ok ? "ok" : "warn"), M.gate.ok ? "EDGE PROVEN" : "SHADOW GATE")
+    el("span", "chip " + (M.gate.ok ? "ok" : "warn"), M.gate.ok ? "Edge proven" : "Edge unproven · shadow")
   );
   box.append(hd);
   if (M.config_id) box.append(el("div", "note mono", "Config Fingerprint: " + M.config_id + " | Purged " + (val.purge_bars ?? 30) + " bars · Embargo " + (val.embargo_days ?? 1) + "d"));
@@ -2178,7 +2298,7 @@ function updateStatusPill() {
   const pill = $("statusPill");
   const isOpen = state && state.status === "market open";
   const hasErr = state && state.error;
-  const gateTxt = scalp && scalp.model && scalp.model.ok ? (scalp.model.gate && scalp.model.gate.ok ? " · PROVEN" : " · SHADOW") : "";
+  const gateTxt = scalp && scalp.model && scalp.model.ok ? (scalp.model.gate && scalp.model.gate.ok ? " · Edge proven" : " · Edge unproven") : "";
   pill.className = "status-pill mono " + (hasErr ? "err" : isOpen ? "live" : "");
   setTxt("status", (state ? state.status : "connecting…") + gateTxt);
 }
@@ -2186,6 +2306,7 @@ function updateStatusPill() {
 function render() {
   const S = state && state.struct;
   updateStatusPill();
+  renderSharedRiskBar();
   const er = $("error");
   if (state && state.error) { er.style.display = "block"; er.textContent = "Feed warning: " + state.error; }
   else er.style.display = "none";
@@ -2216,9 +2337,12 @@ function render() {
   const o = clear($("optionAdvisor"));
   if (S.option) {
     const O = S.option;
+    const pct30 = Math.round(O.prob * 100);
+    const noEdge30 = Math.abs(pct30 - 50) <= 3;
     const r1 = el("div", "row-c");
     r1.append(
-      el("span", "win " + (O.lean === "CALL" ? "up" : "down"), "30-Min Lean: " + O.lean + " (" + Math.round(O.prob * 100) + "%)"),
+      el("span", "win " + (noEdge30 ? "mut" : O.lean === "CALL" ? "up" : "down"),
+         noEdge30 ? ("30-Min: No edge (" + pct30 + "%)") : ((O.lean === "CALL" ? "▲ " : "▼ ") + "30-Min Lean: " + O.lean + " (" + pct30 + "%)")),
       el("span", "chip " + (O.verdict === "NO TRADE" ? "warn" : O.lean), O.verdict)
     );
     o.append(r1, el("div", "sub", O.strength));
@@ -2297,12 +2421,21 @@ function render() {
 
 function renderPosition30(S) {
   const P = S.position;
+  const openSess = !!(scalp ? scalp.open : (state && state.status === "market open"));
+  const feedOk = openSess && !(scalp && scalp.feed_gate && !scalp.feed_gate.ok);
+  const gNote = $("pos30GateNote");
+  if (gNote) {
+    setTxt(gNote, P ? "Active 30m paper position open" : !openSess ? "✗ Locked outside 09:20–15:10 IST NSE session" : !feedOk ? "✗ Locked: live data feed stale" : "✓ Session & feed gates passed (09:20–15:10 IST)");
+    gNote.className = "note mono " + (P || (openSess && feedOk) ? "up" : "down");
+  }
+  if ($("btn30Call")) $("btn30Call").disabled = !!P || !openSess || !feedOk;
+  if ($("btn30Put")) $("btn30Put").disabled = !!P || !openSess || !feedOk;
   $("pos30Btns").style.display = P ? "none" : "grid";
   const box = clear($("position30Card"));
   if (!P) return;
   const card = el("div", "live-pos-card on");
   const top = el("div", "row-c");
-  top.append(el("span", "win " + (P.action === "HOLD" ? "up" : "down"), "30m " + P.side + ": " + P.action), el("span", "sub mono", P.time_left_min + "m left"));
+  top.append(el("span", "win " + (P.action === "HOLD" ? "up" : "down"), "30m " + P.side + " × " + (P.lots || 1) + "L: " + P.action), el("span", "sub mono", P.time_left_min + "m left"));
   card.append(top, el("div", "sub", P.why), kvBox([["Est. Option Move", sgn(P.est_option_pts, 1) + "p", cls(P.est_option_pts)], ["Target / Stop", P.target + " / " + P.stop]]));
   const c = el("button", "btn flat", "Close 30m Tracker"); c.style.marginTop = "8px"; c.style.width = "100%";
   c.onclick = () => post30m({ action: "close" });

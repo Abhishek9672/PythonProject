@@ -303,9 +303,10 @@ def dash_health(now: datetime | None = None) -> tuple[int, dict]:
     }
 
 
-def dash_position(req: dict, now: datetime | None = None, enforce_session: bool = False) -> tuple[int, dict]:
+def dash_position(req: dict, now: datetime | None = None, enforce_session: bool = True) -> tuple[int, dict]:
     """POST /api/position  {"action": "open", "side": "CALL"|"PUT"}  or  {"action": "close"}.
-    Enforces market-hours check, s1_feed_gate freshness, cooldown, and shared RISK_BUDGET."""
+    Safety gates default ON: unified 09:20-15:10 IST session + holiday check, s1_feed_gate freshness,
+    cooldown, and cross-process locked shared RISK_BUDGET."""
     global _M5_LAST_OPEN_TS
     with _DASH_LOCK:
         S = _DASH.get("struct")
@@ -319,63 +320,72 @@ def dash_position(req: dict, now: datetime | None = None, enforce_session: bool 
         side = str(req.get("side", "")).upper()
         if side not in ("CALL", "PUT"):
             return 400, {"error": "side must be CALL or PUT"}
-        if m5_pos_load():
-            return 409, {"error": "a paper position is already open - close it first"}
-        enforce_gates = bool(enforce_session or now is not None or _ACTIVE_LIVEFEED is not None)
+        enforce_gates = bool(enforce_session)
         cur_now = now or datetime.now(IST)
-        if enforce_gates:
-            in_session = is_nse_trading_session(cur_now, dtime(9, 15), dtime(15, 25))
-            if not in_session:
-                s1_log_blocked({
-                    "time": cur_now.strftime("%Y-%m-%d %H:%M:%S"), "bar": cur_now.strftime("%H:%M"),
-                    "source": "m5_advisor", "side": side, "spot": price,
-                    "primary_reason": "market closed or NSE holiday (outside 09:15-15:25 IST)",
-                    "all_reasons": "30-min paper entries blocked outside active NSE session",
-                    "config_id": s1_config_fingerprint(_ACTIVE_SCALP.M if _ACTIVE_SCALP else None),
-                })
-                return 409, {"error": "market closed / holiday - 30-min paper trades only open 09:15-15:25 IST"}
-            sc = _ACTIVE_SCALP
-            oc_w = _ACTIVE_CHAIN or (sc.chain if sc else None)
-            fl_w = _ACTIVE_FLOW or (sc.flow if sc else None)
-            spot_ts = t_ts or (sc.last_tick_ts if sc else None)
-            spot_src = t_src or (sc.last_tick_src if sc else None)
-            fg = s1_feed_gate(
-                cur_now,
-                spot_ts or None,
-                spot_src,
-                oc_w.public() if oc_w is not None else None,
-                fl_w.public() if fl_w is not None else None,
-                enforce_chain=(oc_w is not None),
-            )
-            if not fg["ok"]:
-                why = "; ".join(fg["reasons"]) or "data feed stale"
-                s1_log_blocked({
-                    "time": cur_now.strftime("%Y-%m-%d %H:%M:%S"), "bar": cur_now.strftime("%H:%M"),
-                    "source": "m5_advisor", "side": side, "spot": price,
-                    "primary_reason": why, "all_reasons": why,
-                    "config_id": s1_config_fingerprint(sc.M if sc else None),
-                })
-                return 409, {"error": f"blocked by stale feed: {why}"}
-            cd_s = float(PROD_SCALP_CONFIG["manual_cooldown_s"])
-            elapsed = cur_now.timestamp() - _M5_LAST_OPEN_TS
-            if _M5_LAST_OPEN_TS > 0 and 0 <= elapsed < cd_s:
-                rem = int(math.ceil(cd_s - elapsed))
-                return 409, {"error": f"30-min ticket cooldown active ({rem}s remaining)"}
-        h30 = next((h for h in S["horizons"] if h["key"] == "30 MIN"), {})
-        stop_est = float(h30.get("size_pts") or 30) * 0.6
-        lot = nifty_lot_size()
-        port_g = portfolio_risk_check(side, (0.5 * stop_est + 2.5) * lot, float(M5_OPTION_RULES["premium"]) * lot,
-                                      _ACTIVE_SCALP, day=cur_now.date(), book="m5_advisor")
-        if not port_g["ok"]:
-            return 409, {"error": "; ".join(port_g["reasons"])}
-        pd30 = h30.get("p_down")
-        p_side = None if pd30 is None else (1 - pd30 if side == "CALL" else pd30)
-        best = (S.get("option") or {}).get("lean")
-        pos = m5_pos_open(side, price, float(h30.get("size_pts") or 30), now=cur_now,
-                          p_side_entry=p_side, best_side=best)
-        if enforce_gates:
-            _M5_LAST_OPEN_TS = cur_now.timestamp()
-            rebind(_M5_LAST_OPEN_TS=_M5_LAST_OPEN_TS)
+        with cross_process_risk_lock():
+            if m5_pos_load():
+                return 409, {"error": "a paper position is already open - close it first"}
+            if enforce_gates:
+                in_session = is_nse_trading_session(cur_now, SCALP_ENTRY_START, SCALP_ENTRY_END)
+                if not in_session:
+                    s1_log_blocked({
+                        "time": cur_now.strftime("%Y-%m-%d %H:%M:%S"), "bar": cur_now.strftime("%H:%M"),
+                        "source": "m5_advisor", "side": side, "spot": price,
+                        "primary_reason": "market closed, NSE holiday, or outside 09:20-15:10 IST window",
+                        "all_reasons": "30-min paper entries blocked outside 09:20-15:10 IST NSE session",
+                        "config_id": s1_config_fingerprint(_ACTIVE_SCALP.M if _ACTIVE_SCALP else None),
+                    })
+                    return 409, {"error": "market closed / holiday / outside 09:20-15:10 IST trading window"}
+                sc = _ACTIVE_SCALP
+                oc_w = _ACTIVE_CHAIN or (sc.chain if sc else None)
+                fl_w = _ACTIVE_FLOW or (sc.flow if sc else None)
+                spot_ts = t_ts or (sc.last_tick_ts if sc else None)
+                spot_src = t_src or (sc.last_tick_src if sc else None)
+                fg = s1_feed_gate(
+                    cur_now,
+                    spot_ts or None,
+                    spot_src,
+                    oc_w.public() if oc_w is not None else None,
+                    fl_w.public() if fl_w is not None else None,
+                    enforce_chain=(oc_w is not None),
+                )
+                if not fg["ok"]:
+                    why = "; ".join(fg["reasons"]) or "data feed stale"
+                    s1_log_blocked({
+                        "time": cur_now.strftime("%Y-%m-%d %H:%M:%S"), "bar": cur_now.strftime("%H:%M"),
+                        "source": "m5_advisor", "side": side, "spot": price,
+                        "primary_reason": why, "all_reasons": why,
+                        "config_id": s1_config_fingerprint(sc.M if sc else None),
+                    })
+                    return 409, {"error": f"blocked by stale feed: {why}"}
+                cd_s = float(PROD_SCALP_CONFIG["manual_cooldown_s"])
+                elapsed = cur_now.timestamp() - _M5_LAST_OPEN_TS
+                if _M5_LAST_OPEN_TS > 0 and 0 <= elapsed < cd_s:
+                    rem = int(math.ceil(cd_s - elapsed))
+                    return 409, {"error": f"30-min ticket cooldown active ({rem}s remaining)"}
+            h30 = next((h for h in S["horizons"] if h["key"] == "30 MIN"), {})
+            size30_pts = float(h30.get("size_pts") or 30)
+            stop_est = max(M5_POS_RULES["stop_x"] * size30_pts, M5_POS_RULES["min_stop"])
+            lot = nifty_lot_size()
+            prem_est = float(M5_OPTION_RULES["premium"])
+            risk_1lot = (0.5 * stop_est + M5_OPTION_COST_PTS()) * lot
+            cap = float(CFG.risk.capital)
+            est_lots = max(1, min(
+                int(cap * float(CFG.options.max_risk_pct) / 100.0 // max(risk_1lot, 1.0)),
+                int(cap * float(CFG.options.max_premium_pct) / 100.0 // max(prem_est * lot, 1.0)),
+            ))
+            port_g = portfolio_risk_check(side, risk_1lot * est_lots, prem_est * lot * est_lots,
+                                          _ACTIVE_SCALP, day=cur_now.date(), book="m5_advisor")
+            if not port_g["ok"]:
+                return 409, {"error": "; ".join(port_g["reasons"])}
+            pd30 = h30.get("p_down")
+            p_side = None if pd30 is None else (1 - pd30 if side == "CALL" else pd30)
+            best = (S.get("option") or {}).get("lean")
+            pos = m5_pos_open(side, price, size30_pts, now=cur_now,
+                              p_side_entry=p_side, best_side=best, lots=est_lots, premium=prem_est)
+            if enforce_gates:
+                _M5_LAST_OPEN_TS = cur_now.timestamp()
+                rebind(_M5_LAST_OPEN_TS=_M5_LAST_OPEN_TS)
         _dash_set(struct=dict(S))
         return 200, pos
     if req.get("action") == "close":
@@ -619,50 +629,114 @@ def _bot_lock_held(live: bool = False) -> bool:
         return False
 
 
+BOT_STARTUP_GRACE_S = 120.0
+BOT_MAX_RESTARTS = 3
+BOT_RESTART_WINDOW_S = 300.0
+_BOT_WATCH_STATE: dict = {"pid": None, "spawned_ts": 0.0, "restarts": [], "halted": False}
+
+
+def reset_bot_watchdog_state():
+    """Reset supervisor restart history and grace tracking (used on fresh startup and in unit tests)."""
+    _BOT_WATCH_STATE.update(pid=None, spawned_ts=0.0, restarts=[], halted=False)
+
+
 def handle_bot_watchdog_tick(hb: dict | None, now_ist: datetime, bot_proc=None,
                              alert_fn=None, respawn_fn=None) -> dict:
-    """Active supervisor intervention when the order-bot process exits or its heartbeat stalls."""
+    """PID-matched supervisor watchdog with 120s startup grace and 3-restarts-in-5-minutes circuit breaker."""
     alert_fn = alert_fn or Alerter()
     respawn_fn = respawn_fn or spawn_bot_process
+    now_ep = now_ist.timestamp()
     action = "ok"
     new_proc = bot_proc
 
+    if bot_proc is not None and _BOT_WATCH_STATE.get("pid") != bot_proc.pid:
+        _BOT_WATCH_STATE["pid"] = bot_proc.pid
+        if not _BOT_WATCH_STATE.get("spawned_ts"):
+            _BOT_WATCH_STATE["spawned_ts"] = now_ep
+
+    def _try_respawn(reason_tag: str):
+        recent = [t for t in _BOT_WATCH_STATE["restarts"] if 0.0 <= (now_ep - t) <= BOT_RESTART_WINDOW_S]
+        _BOT_WATCH_STATE["restarts"] = recent
+        if _BOT_WATCH_STATE["halted"] or len(recent) >= BOT_MAX_RESTARTS:
+            if not _BOT_WATCH_STATE["halted"]:
+                _BOT_WATCH_STATE["halted"] = True
+                msg_halt = (f"WATCHDOG HALTED: order bot restarted {len(recent)} times in "
+                            f"{int(BOT_RESTART_WINDOW_S // 60)} minutes ({reason_tag}) - auto-respawn stopped")
+                alert_fn(msg_halt, "CRITICAL")
+                try:
+                    ExecDB().event("-", "WATCHDOG_HALTED", f"restarts={len(recent)} reason={reason_tag}")
+                except Exception as e:
+                    log.warning("Could not record watchdog halt event: %s", e)
+                _dash_set(bot_owner="HALTED by watchdog (3 restarts in 5m)", stale=True)
+            return None, True
+        _BOT_WATCH_STATE["restarts"].append(now_ep)
+        spawned = respawn_fn()
+        if spawned is not None:
+            _BOT_WATCH_STATE["pid"] = spawned.pid
+            _BOT_WATCH_STATE["spawned_ts"] = now_ep
+        return spawned, False
+
     if bot_proc is not None and bot_proc.poll() is not None and not STOP_REQUESTED.is_set():
         rc_exit = bot_proc.returncode
-        alert_fn(f"WATCHDOG: paper order bot subprocess (pid={bot_proc.pid}) exited (code={rc_exit}) - restarting",
-                 "WARNING")
+        if not _BOT_WATCH_STATE["halted"]:
+            alert_fn(f"WATCHDOG: paper order bot subprocess (pid={bot_proc.pid}) exited (code={rc_exit}) - restarting",
+                     "WARNING")
         if not _bot_lock_held(live=False):
-            new_proc = respawn_fn()
+            new_proc, halted_now = _try_respawn(f"exited_rc_{rc_exit}")
+            if halted_now:
+                return {"action": "halted_restart_limit", "proc": None}
             if new_proc is not None:
                 _dash_set(bot_owner=f"isolated subprocess (pid {new_proc.pid}, restarted)")
                 action = "restarted_exited"
+                return {"action": action, "proc": new_proc}
 
-    if hb and is_nse_trading_session(now_ist, CFG.market_open, CFG.market_close):
-        lag = now_ist.timestamp() - float(hb.get("ts") or 0.0)
-        if lag > 150.0:
-            pid = hb.get("pid")
-            mode = hb.get("mode", "PAPER")
-            msg = f"WATCHDOG CRITICAL: order bot (pid={pid}, mode={mode}) heartbeat stalled for {lag:.0f}s"
-            alert_fn(msg, "CRITICAL")
-            try:
-                ExecDB().event("-", "WATCHDOG_STALE_HEARTBEAT", f"pid={pid} mode={mode} lag={lag:.0f}s")
-            except Exception as e:
-                log.warning("Could not record watchdog audit event: %s", e)
-            _dash_set(bot_owner=f"STALLED ({lag:.0f}s lag, pid {pid}) - watchdog intervening", stale=True)
-            action = "alerted_stale"
-            if new_proc is not None and new_proc.poll() is None and mode == "PAPER" and lag > 180.0:
+    if is_nse_trading_session(now_ist, CFG.market_open, CFG.market_close):
+        running_child = new_proc is not None and new_proc.poll() is None
+        proc_age = max(0.0, now_ep - float(_BOT_WATCH_STATE.get("spawned_ts") or now_ep)) if running_child else None
+
+        # 1) Never judge a running child process from a stale heartbeat written by a DIFFERENT PID
+        if running_child and (not hb or hb.get("pid") != new_proc.pid):
+            if proc_age is not None and proc_age < BOT_STARTUP_GRACE_S:
+                return {"action": "starting_grace" if action == "ok" else action, "proc": new_proc}
+            msg_init = f"WATCHDOG CRITICAL: order bot subprocess (pid={new_proc.pid}) wrote no matching heartbeat after {proc_age:.0f}s"
+            alert_fn(msg_init, "CRITICAL")
+            return {"action": "alerted_uninitialized", "proc": new_proc}
+
+        if hb:
+            hb_status = str(hb.get("status") or "")
+            hb_started = float(hb.get("started_ts") or hb.get("ts") or 0.0)
+            # 2) Respect 120s startup grace while startup_checks() runs
+            if hb_status == "starting" and (now_ep - hb_started) < BOT_STARTUP_GRACE_S:
+                return {"action": "starting_grace" if action == "ok" else action, "proc": new_proc}
+
+            lag = now_ep - float(hb.get("ts") or 0.0)
+            if lag > 150.0:
+                pid = hb.get("pid")
+                mode = hb.get("mode", "PAPER")
+                msg = f"WATCHDOG CRITICAL: order bot (pid={pid}, mode={mode}) heartbeat stalled for {lag:.0f}s"
+                alert_fn(msg, "CRITICAL")
                 try:
-                    new_proc.terminate()
-                    try:
-                        new_proc.wait(timeout=3)
-                    except Exception:
-                        new_proc.kill()
+                    ExecDB().event("-", "WATCHDOG_STALE_HEARTBEAT", f"pid={pid} mode={mode} lag={lag:.0f}s")
                 except Exception as e:
-                    log.warning("Watchdog kill of hung paper bot pid=%s failed: %s", new_proc.pid, e)
-                new_proc = respawn_fn()
-                if new_proc is not None:
-                    _dash_set(bot_owner=f"isolated subprocess (pid {new_proc.pid}, respawned after hang)")
-                    action = "respawned_hung"
+                    log.warning("Could not record watchdog audit event: %s", e)
+                _dash_set(bot_owner=f"STALLED ({lag:.0f}s lag, pid {pid}) - watchdog intervening", stale=True)
+                action = "alerted_stale"
+                if running_child and pid == new_proc.pid and mode == "PAPER" and lag > 180.0:
+                    try:
+                        new_proc.terminate()
+                        try:
+                            new_proc.wait(timeout=3)
+                        except Exception:
+                            new_proc.kill()
+                    except Exception as e:
+                        log.warning("Watchdog kill of hung paper bot pid=%s failed: %s", new_proc.pid, e)
+                    resp, halted_now = _try_respawn("hung_heartbeat")
+                    new_proc = resp
+                    if halted_now:
+                        action = "halted_restart_limit"
+                    elif new_proc is not None:
+                        _dash_set(bot_owner=f"isolated subprocess (pid {new_proc.pid}, respawned after hang)")
+                        action = "respawned_hung"
     return {"action": action, "proc": new_proc}
 
 
@@ -677,6 +751,8 @@ def spawn_bot_process() -> subprocess.Popen | None:
             cwd=str(ROOT_DIR),
             stdin=subprocess.DEVNULL,
         )
+        _BOT_WATCH_STATE["pid"] = proc.pid
+        _BOT_WATCH_STATE["spawned_ts"] = time.time()
         log.info("Spawned isolated paper order bot subprocess (pid=%d)", proc.pid)
         return proc
     except Exception as e:

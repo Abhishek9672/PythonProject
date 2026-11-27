@@ -708,7 +708,8 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
         a_cal = y1[ok1_sel] if ok1_sel.sum() > 100 else a_
         dir_rep["cal"] = list(m5_calibrator(p_cal, a_cal))
 
-    extra_peeks = int(R.get("extra_trials", s1_retrain_run_count()))
+    grid_n = len(S1_SETUPS) * len(S1_EV_GRID)
+    extra_peeks = int(R.get("extra_trials", s1_retrain_extra_trials(grid_n)))
     bias_audit = s1_overfit_metrics(hold_tr, dates, grid, fold_scores=fold_scores, extra_trials=extra_peeks)
     min_dsr = float(R.get("min_dsr_prob", RESEARCH_SCALP_CONFIG["min_dsr_prob"]))
     ci_bounds = bias_audit.get("holdout_ci95_pts") or [0.0, 0.0]
@@ -850,19 +851,26 @@ def s1_get_model(force: bool = False, progress=None) -> dict:
         return M
     cur_spec = s1_spec_hash()
     prev_spec = s1_last_retrain_spec_hash()
+    grid_n = len(S1_SETUPS) * len(S1_EV_GRID)
     if force:
         run_kind = "manual_retrain"
     elif prev_spec is not None and prev_spec != cur_spec:
         run_kind = "spec_change"
     else:
         run_kind = "scheduled_daily_refresh"
-    prior_peeks = s1_retrain_run_count(only_peeks=True)
-    extra_peeks = prior_peeks + (1 if run_kind in ("manual_retrain", "spec_change") and prev_spec is not None else 0)
+    prior_peeks = s1_retrain_extra_trials(grid_n)
+    add_trials = 0
+    if prev_spec is not None:
+        if run_kind == "spec_change":
+            add_trials = grid_n
+        elif run_kind == "manual_retrain":
+            add_trials = 1
+    extra_peeks = prior_peeks + add_trials
     M = s1_train(d, s1_history(S1_SYMS["bank"]), s1_history(S1_SYMS["vix"]), cost,
                  rules={"extra_trials": extra_peeks}, progress=progress)
     M["fingerprint"] = fp
     if M.get("ok"):
-        s1_record_retrain_run(M, kind=run_kind, spec_hash=cur_spec)
+        s1_record_retrain_run(M, kind=run_kind, spec_hash=cur_spec, grid_n=grid_n)
         s1_save(M)
     return M
 
@@ -1071,21 +1079,22 @@ def s1_account() -> dict:
 
 
 def s1_size(stop_pts: float, cost: float, premium: float | None, delta: float = 0.5,
-            capital: float | None = None) -> dict:
+            capital: float | None = None, drawdown_pct: float | None = None) -> dict:
     """How many lots a scalp may use: loss at the stop <= risk_pct of capital AND premium paid
-    <= premium_pct of capital. 0 lots = the trade is too big for the account (skipped)."""
+    <= premium_pct of capital, scaled down automatically when portfolio drawdown exceeds the cut threshold."""
     A = s1_account()
     cap = A["capital"] if capital is None else float(capital)
+    dd_mult = drawdown_multiplier(drawdown_pct)
     lot = A["lot"]
     prem = float(premium) if premium and premium > 0 else float(M5_OPTION_RULES["premium"])
     risk_lot = (delta * abs(stop_pts) + cost) * lot
-    by_risk = int(cap * A["risk_pct"] / 100 // risk_lot) if risk_lot > 0 else 0
-    by_prem = int(cap * A["premium_pct"] / 100 // (prem * lot))
+    by_risk = int(cap * A["risk_pct"] / 100 * dd_mult // risk_lot) if risk_lot > 0 else 0
+    by_prem = int(cap * A["premium_pct"] / 100 * dd_mult // (prem * lot))
     lots = max(0, min(by_risk, by_prem))
     why = "" if lots else ("stop too wide for the risk limit" if by_risk < 1 else "premium too high for the account")
     return {"lots": lots, "premium": round(prem, 2), "used": round(prem * lot * lots, 0),
             "risk_rs": round(risk_lot * lots, 0), "risk_pct": round(risk_lot * lots / cap * 100, 2),
-            "by_risk": by_risk, "by_premium": by_prem, "skip": why}
+            "by_risk": by_risk, "by_premium": by_prem, "dd_mult": dd_mult, "skip": why}
 
 
 def _csv_append(path: Path, row: dict, cols: list[str]):
@@ -1094,7 +1103,10 @@ def _csv_append(path: Path, row: dict, cols: list[str]):
         with open(path) as f:
             head = f.readline().strip().split(",")
         if head != cols:
-            pd.read_csv(path).reindex(columns=cols).to_csv(path, index=False)
+            old_df = pd.read_csv(path)
+            if "valid" not in old_df.columns and "entry_time" in old_df.columns:
+                old_df["valid"] = old_df["entry_time"].map(is_regular_session_timestamp).astype(int)
+            old_df.reindex(columns=cols).to_csv(path, index=False)
     pd.DataFrame([row]).reindex(columns=cols).to_csv(path, mode="a", header=not path.exists(), index=False)
 
 
@@ -1103,7 +1115,7 @@ class ScalpPaper:
     target / stop / trailing-lock / time from live ticks, with realistic bid/ask/slippage/gamma/theta fills."""
     COLS = ["kind", "side", "entry_time", "entry", "target", "stop", "exit_by", "exit_time", "exit",
             "reason", "nifty_pts", "option_pts", "rs_lot", "regime", "ev", "lots", "premium", "used", "rs",
-            "config_id", "quality_score", "fill_ratio", "slippage_pts", "spread_pts"]
+            "config_id", "quality_score", "fill_ratio", "slippage_pts", "spread_pts", "valid"]
 
     def __init__(self, trail: bool = False, realistic: bool = False, persist_open: bool = False):
         self.pos: dict | None = None
@@ -1127,7 +1139,8 @@ class ScalpPaper:
         elif "kind" in today.columns:
             today = today[today["kind"].isin(["signal", "manual"])]
             if len(today):
-                today = today[today["entry_time"].map(is_regular_session_timestamp)]
+                v_mask = pd.to_numeric(today["valid"], errors="coerce").fillna(1).astype(int) == 1
+                today = today[v_mask]
         if today.empty:
             return None
         pnl = float(pd.to_numeric(today["rs"], errors="coerce").fillna(0).sum())
@@ -1145,7 +1158,7 @@ class ScalpPaper:
 
     def open(self, R: dict, now: datetime, premium: float | None = None, kind: str | None = None,
              side: str | None = None, bypass_guard: bool = False, chain_pub: dict | None = None,
-             config_id: str = "", quality_score: int | None = None):
+             config_id: str = "", quality_score: int | None = None, drawdown_pct: float | None = None):
         if self.pos is not None:
             return None
         if kind is None:
@@ -1165,7 +1178,7 @@ class ScalpPaper:
         sg = 1 if side == "CALL" else -1
         st = R["setup"]
         delta = float(R.get("delta", 0.5))
-        z = s1_size(st["stop_pts"], R["cost_pts"], premium, delta=delta)
+        z = s1_size(st["stop_pts"], R["cost_pts"], premium, delta=delta, drawdown_pct=drawdown_pct)
         if not z["lots"]:
             self.last_skip = {"time": now.strftime("%H:%M"), "side": side, "kind": kind, "why": z["skip"],
                               "risk_1lot": round((delta * st["stop_pts"] + R["cost_pts"]) * s1_account()["lot"], 0)}
@@ -1202,7 +1215,9 @@ class ScalpPaper:
         init_stop = round(R["price"] - sg * st["stop_pts"], 2)
         ev_val = R.get("ev_live") if R.get("ev_live") is not None else (
             R["sides"][side]["ev"] if "sides" in R and side in R["sides"] else R["ev_best"])
-        self.pos = {"kind": kind, "side": side, "sg": sg, "entry_time": now.strftime("%Y-%m-%d %H:%M:%S"),
+        entry_ts = now.strftime("%Y-%m-%d %H:%M:%S")
+        is_valid = int(is_regular_session_timestamp(entry_ts))
+        self.pos = {"kind": kind, "side": side, "sg": sg, "entry_time": entry_ts,
                     "entry": R["price"], "target": round(R["price"] + sg * st["target_pts"], 2),
                     "stop": init_stop, "init_stop": init_stop, "target_pts": st["target_pts"], "stop_pts": st["stop_pts"],
                     "exit_by": (now + timedelta(minutes=st["hold"])).strftime("%Y-%m-%d %H:%M:%S"),
@@ -1211,6 +1226,7 @@ class ScalpPaper:
                     "lots": lots, "premium": prem_used, "used": used_rs, "risk_rs": risk_rs,
                     "config_id": config_id or R.get("config_id", ""),
                     "quality_score": quality_score if quality_score is not None else (R.get("quality") or {}).get("score"),
+                    "valid": is_valid,
                     "mfe_pts": 0.0, "mae_pts": 0.0, "trailed": False, **fill_meta}
         self._sync_open_disk(0.0)
         return self.pos
@@ -1237,6 +1253,7 @@ class ScalpPaper:
             "init_stop": P.get("init_stop", P["stop"]), "trailed": bool(P.get("trailed", False)),
             "fill_ratio": P.get("fill_ratio", 1.0), "fill_status": P.get("fill_status", "FILLED"),
             "config_id": P.get("config_id", ""), "quality_score": P.get("quality_score"),
+            "valid": int(P.get("valid", 1)),
             "mfe_pts": round(mfe, 1), "mae_pts": round(mae, 1),
             "nifty_pts": round(pts, 1), "option_pts": round(opt, 1),
             "rs": rs_now}
@@ -1255,6 +1272,7 @@ class ScalpPaper:
             opt = use_d * pts - P["cost"]
             slip = 0.0
         lot = s1_account()["lot"]
+        valid_flag = int(P["valid"]) if "valid" in P else int(is_regular_session_timestamp(P.get("entry_time")))
         row = {"kind": P["kind"], "side": P["side"], "entry_time": P["entry_time"], "entry": P["entry"],
                "target": P["target"], "stop": P["stop"], "exit_by": P["exit_by"],
                "exit_time": now.strftime("%Y-%m-%d %H:%M:%S"), "exit": round(price, 2), "reason": reason,
@@ -1263,7 +1281,7 @@ class ScalpPaper:
                "lots": P["lots"], "premium": P["premium"], "used": P["used"], "rs": round(opt * lot * P["lots"], 0),
                "config_id": P.get("config_id", ""), "quality_score": P.get("quality_score"),
                "fill_ratio": P.get("fill_ratio", 1.0), "slippage_pts": round(slip, 2),
-               "spread_pts": P.get("spread_pts")}
+               "spread_pts": P.get("spread_pts"), "valid": valid_flag}
         _csv_append(S1_TRADES_FILE, row, self.COLS)
         self.pos = None
         self._sync_open_disk(0.0)
@@ -1307,13 +1325,28 @@ class ScalpPaper:
         return self.close_now(price, now, reason, delta)
 
     @staticmethod
-    def trades() -> pd.DataFrame:
-        """All paper scalps, with lots and rupees filled in for rows saved before sizing existed."""
+    def trades(strict: bool = False) -> pd.DataFrame:
+        """All paper scalps, with lots, rupees, and write-time `valid` filled in for legacy rows.
+        When `strict=True`, raises on unreadable/corrupted `S1_TRADES_FILE` instead of returning empty."""
+        if not S1_TRADES_FILE.exists():
+            return pd.DataFrame(columns=ScalpPaper.COLS)
         try:
             t = pd.read_csv(S1_TRADES_FILE)
         except Exception:
+            if strict:
+                raise
             return pd.DataFrame(columns=ScalpPaper.COLS)
+        if strict:
+            for req_c in ("kind", "entry_time", "option_pts"):
+                if req_c not in t.columns:
+                    raise ValueError(f"S1_TRADES_FILE missing required column {req_c!r}")
+            if len(t) and pd.to_numeric(t["option_pts"], errors="coerce").isna().all():
+                raise ValueError("S1_TRADES_FILE has non-numeric option_pts")
+        had_valid = "valid" in t.columns
         t = t.reindex(columns=ScalpPaper.COLS)
+        if not had_valid or t["valid"].isna().any():
+            na_v = t["valid"].isna()
+            t.loc[na_v, "valid"] = t.loc[na_v, "entry_time"].map(is_regular_session_timestamp).astype(int)
         old = t["lots"].isna()
         if old.any():
             lot = s1_account()["lot"]
@@ -1322,7 +1355,7 @@ class ScalpPaper:
                 cost = 0.5 * float(r["nifty_pts"]) - float(r["option_pts"])
                 et = str(r["entry_time"])
                 prem = oc_premium_at(et[:10], et[11:16], str(r["side"]))
-                z = s1_size(abs(float(r["entry"]) - float(r["stop"])), cost, prem)
+                z = s1_size(abs(float(r["entry"]) - float(r["stop"])), cost, prem, drawdown_pct=0.0)
                 n = max(1, z["lots"])
                 t.loc[i, ["lots", "premium", "used", "rs"]] = [n, z["premium"], z["premium"] * lot * n,
                                                               round(float(r["option_pts"]) * lot * n, 0)]
@@ -1332,21 +1365,43 @@ class ScalpPaper:
     def today(day: date | None = None) -> dict:
         day = day or today_ist()
         A = s1_account()
+        try:
+            exp = RISK_BUDGET.exposure(day=day)
+            A["portfolio_equity"] = exp.get("portfolio_equity_rs", A["capital"])
+            A["all_books_net_today_rs"] = exp.get("net_today_rs", 0.0)
+            A["all_time_realised_rs"] = exp.get("all_time_realised_rs", 0.0)
+            A["shared_capital"] = True
+        except Exception:
+            A["portfolio_equity"] = A["capital"]
+            A["shared_capital"] = True
         out = {"account": A}
         t = ScalpPaper.trades()
         if not len(t):
             return out
         t = t.sort_values("entry_time")
+        v_col = pd.to_numeric(t["valid"], errors="coerce").fillna(1).astype(int) == 1
+        exec_valid = t[t["kind"].isin(["signal", "manual"]) & v_col]
+        shared_exec_before = float(pd.to_numeric(
+            exec_valid.loc[exec_valid["entry_time"].astype(str).str[:10] < str(day), "rs"], errors="coerce"
+        ).fillna(0.0).sum()) if len(exec_valid) else 0.0
+        shared_exec_today_rs = float(pd.to_numeric(
+            exec_valid.loc[exec_valid["entry_time"].astype(str).str[:10] == str(day), "rs"], errors="coerce"
+        ).fillna(0.0).sum()) if len(exec_valid) else 0.0
+
         for kind in ("signal", "manual", "practice", "shadow"):
             allk = t[t["kind"] == kind]
             if kind in ("signal", "manual") and len(allk):
-                # Exclude any out-of-session / holiday test rows from execution balances and P&L
-                allk = allk[allk["entry_time"].map(is_regular_session_timestamp)]
+                allk = allk[pd.to_numeric(allk["valid"], errors="coerce").fillna(1).astype(int) == 1]
             k = allk[allk["entry_time"].astype(str).str[:10] == str(day)]
             if not len(allk):
                 continue
-            before = float(allk.loc[allk["entry_time"].astype(str).str[:10] < str(day), "rs"].sum())
-            start = A["capital"] + before
+            if kind in ("signal", "manual"):
+                # Unified shared capital pool across execution books (never separate ₹1L balances per book)
+                other_today_before = shared_exec_today_rs - float(k["rs"].sum())
+                start = A["capital"] + shared_exec_before + other_today_before
+            else:
+                before = float(allk.loc[allk["entry_time"].astype(str).str[:10] < str(day), "rs"].sum())
+                start = A["capital"] + before
             bal = start + k["rs"].cumsum()
             peak = np.maximum.accumulate(np.r_[start, bal.to_numpy()])
             dd = float((np.r_[start, bal.to_numpy()] - peak).min()) if len(k) else 0.0
@@ -1362,14 +1417,16 @@ class ScalpPaper:
                          "rs": round(float(k["rs"].sum()), 0),
                          "rs_lot": round(float(k["rs_lot"].sum()), 0),
                          "start": round(start, 0), "balance": round(start + float(k["rs"].sum()), 0),
-                         "pct": round(float(k["rs"].sum()) / start * 100, 2) if start else 0.0,
+                         "portfolio_equity": round(float(A["portfolio_equity"]), 0),
+                         "pct": round(float(k["rs"].sum()) / A["capital"] * 100, 2) if A["capital"] else 0.0,
                          "best": round(float(k["rs"].max()), 0) if len(k) else 0.0,
                          "worst": round(float(k["rs"].min()), 0) if len(k) else 0.0,
                          "max_dd": round(dd, 0),
                          "curve": [round(float(x), 0) for x in np.r_[start, bal.to_numpy()][-30:]],
                          "all_time": {"trades": int(len(allk)), "rs": round(float(allk["rs"].sum()), 0),
                                       "since": str(allk["entry_time"].astype(str).str[:10].min()),
-                                      "balance": round(A["capital"] + float(allk["rs"].sum()), 0)},
+                                      "balance": round(A["portfolio_equity"] if kind in ("signal", "manual")
+                                                       else A["capital"] + float(allk["rs"].sum()), 0)},
                          "last": rows.iloc[::-1][["side", "entry_time", "exit_time", "reason", "lots", "option_pts",
                                                   "rs", "balance"]].head(15).to_dict("records")}
         return out
@@ -1621,6 +1678,7 @@ class ScalpEngine:
             log.debug("ScalpEngine view30 callback failed: %s", e)
             v30 = None
         qual_g = s1_quality_score(R, quote_g, feed_g, v30, fl_pub)
+        kill_g = evaluate_strategy_kill_rules(self.M, ScalpPaper.trades())
         prem_est = (quote_g or {}).get("ask") or (oc_pub or {}).get("ce" if R["best"] == "CALL" else "pe")
         sz_est = s1_size(R["setup"]["stop_pts"], R["live_cost_pts"], prem_est, delta=R["delta"])
         port_g = portfolio_risk_check(R["best"], sz_est["risk_rs"], sz_est["used"], self, day=now.date())
@@ -1629,10 +1687,18 @@ class ScalpEngine:
         R["quote"] = quote_g
         R["feed_gate"] = feed_g
         R["drift"] = drift_g
-        self.last_gates = {"feed": feed_g, "quote": quote_g, "drift": drift_g, "quality": qual_g, "portfolio": port_g}
+        R["kill_rules"] = kill_g
+        self.last_gates = {"feed": feed_g, "quote": quote_g, "drift": drift_g, "quality": qual_g,
+                           "portfolio": port_g, "kill_rules": kill_g}
 
         raw_intent = R["signal"].startswith("BUY")
         block_reasons = []
+        if kill_g["killed"]:
+            msg = "STRATEGY KILLED: " + "; ".join(kill_g["reasons"])
+            block_reasons.append(("strategy_killed", msg))
+            if R["signal"].startswith("BUY"):
+                R["signal"] = "WAIT"
+                R["shadow"] = True
         if drift_g["shadow_active"]:
             msg = "DRIFT SHADOW: " + "; ".join(drift_g["reasons"])
             block_reasons.append(("drift_shadow", msg))
@@ -1695,8 +1761,8 @@ class ScalpEngine:
         fl_pub = self.flow.public() if self.flow is not None else None
         now_ep = now.timestamp()
 
-        if not is_nse_trading_session(now, dtime(9, 15), dtime(15, 25)):
-            return False, "market is closed or NSE holiday - live manual scalps require active NSE market hours (9:15-15:25)", {}
+        if not is_nse_trading_session(now, SCALP_ENTRY_START, SCALP_ENTRY_END):
+            return False, "market closed, holiday, or outside 09:20-15:10 IST unified trading window", {}
 
         feed_g = s1_feed_gate(now, self.last_tick_ts or None, self.last_tick_src, oc_pub, fl_pub,
                               enforce_chain=need_chain)
@@ -1786,12 +1852,13 @@ class ScalpEngine:
                 if not arm or not tok or arm.get("token") != tok or arm.get("side") != side or time.time() > arm.get("exp", 0):
                     return 428, {"error": "confirmation required or expired - click ARM first, then CONFIRM within 15s"}
                 self._manual_arm = None
-                ok, err, ctx = self._manual_precheck(side, now)
-                if not ok:
-                    return 409, {"error": err}
-                cfg_id = s1_config_fingerprint(self.M)
-                pos = self.paper.open(ctx["base_R"], now, ctx["prem"], kind="manual", side=side,
-                                      bypass_guard=False, chain_pub=ctx["oc_pub"], config_id=cfg_id)
+                with cross_process_risk_lock():
+                    ok, err, ctx = self._manual_precheck(side, now)
+                    if not ok:
+                        return 409, {"error": err}
+                    cfg_id = s1_config_fingerprint(self.M)
+                    pos = self.paper.open(ctx["base_R"], now, ctx["prem"], kind="manual", side=side,
+                                          bypass_guard=False, chain_pub=ctx["oc_pub"], config_id=cfg_id)
                 if not pos:
                     return 409, {"error": (self.paper.last_skip or {}).get("why", "order rejected")}
                 self.last_manual_ts = now.timestamp()
@@ -1872,8 +1939,19 @@ class ScalpEngine:
                             (oc_pub or {}).get("ce" if R["best"] == "CALL" else "pe")
                             if oc_pub and not oc_pub.get("cached") else None)
                         with self.lock:
-                            if self.paper.open(R, now, prem, chain_pub=oc_pub, config_id=R.get("config_id", "")):
-                                self.invalidate_today()
+                            with cross_process_risk_lock():
+                                if R["signal"].startswith("BUY"):
+                                    re_port = portfolio_risk_check(
+                                        R["best"],
+                                        ((R.get("setup") or {}).get("stop_pts", 20.0) * R["delta"] + R["live_cost_pts"]) * nifty_lot_size(),
+                                        (prem or M5_OPTION_RULES["premium"]) * nifty_lot_size(),
+                                        self,
+                                        day=now.date(),
+                                    )
+                                    if not re_port["ok"]:
+                                        R["signal"] = "WAIT"
+                                if self.paper.open(R, now, prem, chain_pub=oc_pub, config_id=R.get("config_id", "")):
+                                    self.invalidate_today()
                             if S1_PRACTICE["on"]:
                                 self.try_practice(R, now, self.chain.last if self.chain is not None else None)
             fr_live = self._fast_forming_frames(now, n_tail)
@@ -1934,7 +2012,7 @@ class ScalpEngine:
                              "tested": S1_PRACTICE["tested"].get(S1_PRACTICE["mode"], ""),
                              "position": self.practice.status(self.last_px, (self.M or {}).get("delta", 0.5)),
                              "skipped": self.practice.last_skip},
-                "open": now.weekday() < 5 and dtime(9, 15) <= now.time() <= dtime(15, 30)}
+                "open": is_nse_trading_session(now)}
 
 
 def s1_text(M: dict, R: dict | None = None) -> str:

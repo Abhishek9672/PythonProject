@@ -45,9 +45,10 @@ class Base(unittest.TestCase):
                      "RESULTS_FILE", "M5_LOG", "HIST5_DIR", "M5_POS_FILE", "M5_TRADES_FILE",
                      "HIST1_DIR", "S1_TRADES_FILE", "S1_LOG_FILE", "S1_BLOCKED_FILE",
                      "S1_RETRAIN_LOG_FILE", "S1_OPEN_POS_FILE", "BOT_HEARTBEAT_FILE",
-                     "OC_DIR", "HISTORY_TRIES_FILE", "VOL_DIR", "FLOW_DIR"]:
+                     "RISK_APPROVAL_LOCK_FILE", "OC_DIR", "HISTORY_TRIES_FILE", "VOL_DIR", "FLOW_DIR"]:
             setattr(b, name, self.tmp / name.lower())
         b._M5_LAST_OPEN_TS = 0.0
+        b.reset_bot_watchdog_state()
         b._HOLIDAY_MEM.update(path=None, mtime=None, dates=set())
         b.KNOWN_HOLIDAYS = None
         b.EVENTS_FILE.write_text("date,time,event,block_before_min,block_after_min\n")
@@ -1756,9 +1757,12 @@ class TestPaperPosition(Base):
 
     def test_open_close_via_dashboard_and_log(self):
         b._DASH["struct"] = self.S(25700)
-        code, pos = b.dash_position({"action": "open", "side": "PUT"})
+        # Safety gate defaults to ON: after-hours call without enforce_session=False is blocked!
+        after_hrs = dt.datetime(2026, 11, 26, 23, 15, tzinfo=b.IST)
+        self.assertEqual(b.dash_position({"action": "open", "side": "PUT"}, now=after_hrs)[0], 409)
+        code, pos = b.dash_position({"action": "open", "side": "PUT"}, enforce_session=False)
         self.assertEqual(code, 200)
-        self.assertEqual(b.dash_position({"action": "open", "side": "CALL"})[0], 409)     # one at a time
+        self.assertEqual(b.dash_position({"action": "open", "side": "CALL"}, enforce_session=False)[0], 409)  # one at a time
         self.assertEqual(b._DASH["struct"]["position"]["side"], "PUT")
         b._DASH["struct"] = self.S(25680)
         code, row = b.dash_position({"action": "close"})
@@ -3387,9 +3391,8 @@ class TestAuditFixes1To15(Base):
         self.assertTrue(pos2.protected)
 
         # 9:15 AM opening gap-down sweep immediately market-sells positions gapping through stop
-        bot_gap = b.Bot()
+        bot_gap = b.Bot(price_fn=lambda sym: 91.0)
         bot_gap.state.positions = {"ABC": b.Position("ABC", 10, 100.0, "2026-11-26", 95.0, 110.0, protected=True)}
-        bot_gap.price = lambda sym: 91.0
         exited = bot_gap.opening_gap_stop_check(dt.datetime(2026, 11, 27, 9, 15, 5, tzinfo=b.IST))
         self.assertEqual(exited, ["ABC"])
         self.assertNotIn("ABC", bot_gap.state.positions)
@@ -3702,6 +3705,232 @@ class TestNineFollowupFixes(Base):
         exited = bot.opening_gap_stop_check(dt.datetime(2026, 11, 26, 9, 15, 5, tzinfo=b.IST))
         self.assertEqual(exited, ["ABC"])
         self.assertNotIn("ABC", bot.state.positions)
+
+
+class TestMasterChecklistItems1To32(Base):
+    """Regression suite covering the consolidated master checklist:
+    Items 1-5 (pre-open criticals), Items 6-12 (correctness & single ledger),
+    Items 17-20 (drawdown sizing, sector/beta caps, kill rules, paper-vs-backtest),
+    and Items 29-32 (UI shared risk bar, ticket gates, honest labels, colour-blind cues)."""
+
+    def test_item1_watchdog_pid_match_startup_grace_and_3_restart_halt(self):
+        open_dt = dt.datetime(2026, 11, 26, 10, 30, 0, tzinfo=b.IST)
+        alerts = []
+        spawned_pids = iter([60001, 60002, 60003, 60004])
+
+        class ChildProc:
+            def __init__(self, pid):
+                self.pid = pid
+                self.terminated = False
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                self.terminated = True
+
+            def wait(self, timeout=None):
+                return 0
+
+        # 1a) Newly spawned child must NOT be killed because of an old heartbeat from a previous PID!
+        child = ChildProc(50001)
+        b._BOT_WATCH_STATE.update(pid=50001, spawned_ts=open_dt.timestamp() - 15.0, restarts=[], halted=False)
+        old_pid_hb = {"pid": 99999, "mode": "PAPER", "status": "running", "ts": open_dt.timestamp() - 900.0}
+        r1 = b.handle_bot_watchdog_tick(
+            old_pid_hb, open_dt, bot_proc=child,
+            alert_fn=lambda m, l="INFO": alerts.append((l, m)),
+            respawn_fn=lambda: ChildProc(next(spawned_pids)),
+        )
+        self.assertFalse(child.terminated)
+        self.assertEqual(r1["action"], "starting_grace")
+
+        # 1b) "starting" heartbeat written before startup_checks() gets 120s grace
+        starting_hb = {
+            "pid": 50001, "mode": "PAPER", "status": "starting",
+            "started_ts": open_dt.timestamp() - 65.0, "ts": open_dt.timestamp() - 65.0,
+        }
+        r2 = b.handle_bot_watchdog_tick(
+            starting_hb, open_dt, bot_proc=child,
+            alert_fn=lambda m, l="INFO": alerts.append((l, m)),
+            respawn_fn=lambda: ChildProc(next(spawned_pids)),
+        )
+        self.assertFalse(child.terminated)
+        self.assertEqual(r2["action"], "starting_grace")
+
+        # 1c) Stop auto-restarting with a CRITICAL alert after 3 restarts in 5 minutes
+        b.reset_bot_watchdog_state()
+        cur_proc = ChildProc(60000)
+        actions = []
+        for step_i in range(4):
+            t_now = open_dt + dt.timedelta(seconds=30 * step_i)
+            hung_hb = {"pid": cur_proc.pid, "mode": "PAPER", "status": "running", "ts": t_now.timestamp() - 220.0}
+            res = b.handle_bot_watchdog_tick(
+                hung_hb, t_now, bot_proc=cur_proc,
+                alert_fn=lambda m, l="INFO": alerts.append((l, m)),
+                respawn_fn=lambda: ChildProc(next(spawned_pids)),
+            )
+            actions.append(res["action"])
+            if res["proc"] is not None:
+                cur_proc = res["proc"]
+        self.assertEqual(actions[:3], ["respawned_hung", "respawned_hung", "respawned_hung"])
+        self.assertEqual(actions[3], "halted_restart_limit")
+        self.assertTrue(b._BOT_WATCH_STATE["halted"])
+        self.assertTrue(any(l == "CRITICAL" and "WATCHDOG HALTED" in m for l, m in alerts))
+
+    def test_item2_short_leg_liquidity_checks_on_debit_spread(self):
+        feed = b.DataFeed()
+        feed.spot = lambda sym: 25800.0 if sym == "^NSEI" else 16.5
+        exp_dt = b.today_ist() + dt.timedelta(days=12)
+        # Long leg 25800 CE is liquid, but OTM short leg 26000 CE has wide spread & thin OI -> must reject!
+        chain_df = pd.DataFrame([
+            {
+                "expiry": exp_dt, "strike": 25800.0,
+                "ce_ltp": 260.0, "ce_bid": 259.5, "ce_ask": 260.5, "ce_oi": 45000, "ce_vol": 20000,
+                "pe_ltp": 245.0, "pe_bid": 244.5, "pe_ask": 245.5, "pe_oi": 40000, "pe_vol": 18000,
+            },
+            {
+                "expiry": exp_dt, "strike": 26000.0,
+                "ce_ltp": 140.0, "ce_bid": 120.0, "ce_ask": 150.0, "ce_oi": 50, "ce_vol": 10,
+                "pe_ltp": 350.0, "pe_bid": 349.0, "pe_ask": 351.0, "pe_oi": 35000, "pe_vol": 12000,
+            },
+        ])
+        feed.option_chain = lambda: chain_df
+        plan_bad = b.plan_option(feed, {"regime": "BULLISH", "score": 5, "confidence": 80,
+                                        "hard_blocks": [], "vix": 16.5}, 100_000.0)
+        self.assertIsInstance(plan_bad, str)
+        self.assertIn("short leg", plan_bad.lower())
+
+    def test_item3_item4_fail_closed_corrupt_ledger_and_cross_process_lock(self):
+        # Corrupt S1_TRADES_FILE must fail closed across BOTH RiskManager.approve() and portfolio_risk_check()
+        b.S1_TRADES_FILE.write_text("not,a,valid,scalp,csv\n1,2,3,4,abc\n")
+        bot = b.Bot()
+        dec = bot.risk.approve("stock", "ABC", 100.0, 5, 95.0)
+        self.assertFalse(dec.ok)
+        self.assertTrue(any("Cross-book" in r or "ledger" in r.lower() for r in dec.reasons), dec.reasons)
+
+        port_chk = b.portfolio_risk_check("CALL", 800.0, 10000.0, None)
+        self.assertFalse(port_chk["ok"])
+        self.assertTrue(any("ledger" in r.lower() for r in port_chk["reasons"]), port_chk["reasons"])
+
+        # Re-entrant cross-process lock creates lock file and supports nested acquisition without deadlock
+        b.S1_TRADES_FILE.unlink(missing_ok=True)
+        with b.cross_process_risk_lock():
+            with b.cross_process_risk_lock():
+                dec_ok = bot.risk.approve("stock", "ABC", 100.0, 5, 95.0)
+        self.assertTrue(dec_ok.ok, dec_ok.reasons)
+        self.assertTrue(b.RISK_APPROVAL_LOCK_FILE.exists())
+
+    def test_item5_item6_item7_item12_valid_column_net_m5_charges_and_unified_window(self):
+        # Item 6: After-hours scalp gets valid=0 written once in CSV and excluded from execution balance;
+        # regular session scalp gets valid=1 and counts.
+        P = b.ScalpPaper()
+        R = {"signal": "BUY CALL", "shadow": False, "best": "CALL", "price": 25000.0, "cost_pts": 2.0,
+             "regime": "UP", "ev_best": 1.2, "setup": {"hold": 5, "target_pts": 30.0, "stop_pts": 18.0}}
+        late_dt = dt.datetime(2026, 11, 26, 22, 4, 0, tzinfo=b.IST)
+        P.open(R, late_dt, premium=180.0, kind="manual", side="CALL")
+        P.close_now(24980.0, late_dt + dt.timedelta(minutes=1), "stop")
+
+        reg_dt = dt.datetime(2026, 11, 26, 10, 25, 0, tzinfo=b.IST)
+        P.open(R, reg_dt, premium=180.0, kind="signal", side="CALL")
+        row_ok = P.close_now(25020.0, reg_dt + dt.timedelta(minutes=2), "target")
+
+        df_s1 = pd.read_csv(b.S1_TRADES_FILE)
+        self.assertIn("valid", df_s1.columns)
+        self.assertEqual(df_s1["valid"].astype(int).tolist(), [0, 1])
+        T = b.ScalpPaper.today(dt.date(2026, 11, 26))
+        self.assertNotIn("manual", T)  # invalid after-hours manual row excluded!
+        self.assertEqual(T["signal"]["rs"], row_ok["rs"])
+
+        # Item 7: 5m advisor computes lots, deducts option charges_rs, and stores net rs + valid
+        pos_m5 = b.m5_pos_open("CALL", 25000.0, 30.0, now=reg_dt, lots=2, premium=150.0)
+        self.assertEqual(pos_m5["lots"], 2)
+        self.assertEqual(pos_m5["valid"], 1)
+        b._DASH["struct"] = {"close": 25040.0, "horizons": [{"key": "NOW", "price": 25040.0}, {"key": "30 MIN", "size_pts": 30}]}
+        closed_m5 = b.m5_pos_close(25040.0, "target", now=reg_dt + dt.timedelta(minutes=15))
+        self.assertEqual(closed_m5["lots"], 2)
+        self.assertGreater(closed_m5["charges_rs"], 0.0)
+        # Net rs is strictly less than raw gross delta*move*qty because spread + brokerage/STT/GST are deducted
+        self.assertLess(closed_m5["rs"], 0.5 * 40.0 * (2 * 65))
+
+        # Item 5 & 12: Unified 09:20-15:10 IST window blocks 09:16 & 15:15 entries on both dash_position and manual precheck
+        b._TICK.update(price=25040.0, source="NSE live", t=dt.datetime(2026, 11, 26, 9, 16, tzinfo=b.IST).timestamp())
+        self.assertEqual(b.dash_position({"action": "open", "side": "CALL"},
+                                         now=dt.datetime(2026, 11, 26, 9, 16, tzinfo=b.IST))[0], 409)
+        self.assertEqual(b.dash_position({"action": "open", "side": "CALL"},
+                                         now=dt.datetime(2026, 11, 26, 15, 15, tzinfo=b.IST))[0], 409)
+
+    def test_item8_item9_item10_item11_dsr_48_trials_clean_di_and_per_book_split(self):
+        # Item 8: A spec_change re-runs all 48 setups*thresholds and adds +48 trials to DSR, while daily refresh adds 0
+        b.s1_record_retrain_run({"version": "s1-v3"}, kind="scheduled_daily_refresh", spec_hash="s1", grid_n=48)
+        self.assertEqual(b.s1_retrain_extra_trials(48), 0)
+        b.s1_record_retrain_run({"version": "s1-v3"}, kind="manual_retrain", spec_hash="s1", grid_n=48)
+        self.assertEqual(b.s1_retrain_extra_trials(48), 1)
+        b.s1_record_retrain_run({"version": "s1-v3"}, kind="spec_change", spec_hash="s2", grid_n=48)
+        self.assertEqual(b.s1_retrain_extra_trials(48), 49)
+
+        # Item 9: Zero test-introspection hacks remain in niftybot/*.py
+        fresh_src = "\n".join(p.read_text() for p in sorted((ROOT / "niftybot").glob("*.py")))
+        self.assertNotIn('"price" in self.__dict__', fresh_src)
+        self.assertNotIn("_ORIG_DATAFEED_HISTORY", fresh_src)
+        self.assertNotIn("is_offline_test", fresh_src)
+
+        # Item 10 & 11: Single ₹1L portfolio_equity_rs + separate swing_stocks vs swing_options P&L breakdown
+        day = dt.date(2026, 11, 26)
+        pd.DataFrame([
+            {c: "" for c in b.TRADE_COLS} | {"symbol": "RELIANCE", "asset": "stock", "pnl": 600.0,
+                                             "exit_time": "2026-11-26T11:00:00+05:30"},
+            {c: "" for c in b.TRADE_COLS} | {"symbol": "NIFTY25800CE", "asset": "option", "pnl": -250.0,
+                                             "exit_time": "2026-11-26T12:00:00+05:30"},
+        ]).to_csv(b.TRADE_LOG, index=False)
+        exp = b.RISK_BUDGET.exposure(day=day)
+        self.assertEqual(exp["books"]["swing_stocks"]["realised_today_rs"], 600.0)
+        self.assertEqual(exp["books"]["swing_options"]["realised_today_rs"], -250.0)
+        self.assertEqual(exp["portfolio_equity_rs"], 100_000.0 + 350.0)
+
+    def test_item17_item18_item19_item20_item29_to_32_sizing_sector_kill_reconcile_and_ui(self):
+        # Item 17: Drawdown >= 5% cuts both stock position_size and scalp s1_size by 0.5x
+        self.assertEqual(b.drawdown_multiplier(2.0), 1.0)
+        self.assertEqual(b.drawdown_multiplier(5.5), 0.5)
+        q_full = b.position_size(100.0, 100_000.0, drawdown_pct=1.0)
+        q_cut = b.position_size(100.0, 100_000.0, drawdown_pct=6.0)
+        self.assertLess(q_cut, q_full)
+        sz_full = b.s1_size(12.0, 2.0, 60.0, drawdown_pct=1.0)
+        sz_cut = b.s1_size(12.0, 2.0, 60.0, drawdown_pct=6.0)
+        self.assertLess(sz_cut["lots"], sz_full["lots"])
+
+        # Item 18: Sector concentration cap blocks a 3rd stock in Financials (max_sector_positions = 2)
+        bot = b.Bot()
+        bot.state.positions = {
+            "HDFCBANK": b.Position("HDFCBANK", 5, 1600.0, "2026-11-26", 1550.0, 1700.0, protected=True),
+            "ICICIBANK": b.Position("ICICIBANK", 5, 1200.0, "2026-11-26", 1150.0, 1300.0, protected=True),
+        }
+        dec_bank = bot.risk.approve("stock", "SBIN", 800.0, 5, 770.0)
+        self.assertFalse(dec_bank.ok)
+        self.assertTrue(any("sector" in r.lower() for r in dec_bank.reasons), dec_bank.reasons)
+        dec_it = bot.risk.approve("stock", "TCS", 3800.0, 2, 3700.0)
+        self.assertTrue(dec_it.ok, dec_it.reasons)
+
+        # Item 19: Automated strategy kill rules trigger when PF < 1.0 after >= 40 signal trades
+        bad_trades = pd.DataFrame([
+            {"kind": "signal", "option_pts": -5.0 if i % 2 == 0 else 2.0, "valid": 1}
+            for i in range(42)
+        ])
+        kill_eval = b.evaluate_strategy_kill_rules({"report": {"holdout": {"max_dd_pts": -25.0}}}, bad_trades)
+        self.assertTrue(kill_eval["killed"])
+
+        # Item 20: s1_reconcile includes paper_vs_backtest comparison block
+        rec = b.s1_reconcile(dt.date(2026, 11, 26))
+        self.assertIn("paper_vs_backtest", rec)
+        self.assertIn("paper", rec["paper_vs_backtest"])
+        self.assertIn("backtest_holdout", rec["paper_vs_backtest"])
+
+        # Items 29-32: UI has sharedRiskBar, ticketGates, honest labels, and zero "inf " latency abbreviation
+        html = (ROOT / "web" / "dashboard.html").read_text()
+        self.assertIn('id="sharedRiskBar"', html)
+        self.assertIn('id="ticketGates"', html)
+        self.assertIn("Edge unproven", html)
+        self.assertNotIn(" · inf ", html)
+
 
 
 

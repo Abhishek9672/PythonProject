@@ -154,20 +154,25 @@ class RiskManager:
     def __init__(self, bot: "Bot"):
         self.bot = bot
 
-    def unrealized_net(self) -> float:
-        """Open P&L after the charges it would cost to exit now."""
-        b, total = self.bot, 0.0
+    def unrealized_by_asset(self) -> tuple[float, float]:
+        """Return `(stock_unrealized_net, option_unrealized_net)` separately for accurate per-book P&L."""
+        b, stk_tot, opt_tot = self.bot, 0.0, 0.0
         for p in b.state.positions.values():
             px = b.last_px.get(p.symbol, p.entry)
-            total += (px - p.entry) * p.qty - trade_costs("stock", p.entry * p.qty, px * p.qty)
+            stk_tot += (px - p.entry) * p.qty - trade_costs("stock", p.entry * p.qty, px * p.qty)
         for o in b.state.options.values():
             px = b.last_px.get(o.name, o.entry)
             if o.short_strike:
                 est_c = 2.0 * trade_costs("option", o.entry * o.qty, px * o.qty)
             else:
                 est_c = trade_costs("option", o.entry * o.qty, px * o.qty)
-            total += (px - o.entry) * o.qty - est_c
-        return float(total)
+            opt_tot += (px - o.entry) * o.qty - est_c
+        return float(stk_tot), float(opt_tot)
+
+    def unrealized_net(self) -> float:
+        """Open P&L after the charges it would cost to exit now."""
+        s_u, o_u = self.unrealized_by_asset()
+        return s_u + o_u
 
     def account_checks(self) -> list[tuple[str, bool, str]]:
         checks = risk_limit_checks(self.bot.state, self.unrealized_net())
@@ -199,63 +204,85 @@ class RiskManager:
     def approve(self, asset: str, symbol: str, price: float, qty: int, stop: float) -> Approval:
         from . import governance as _gov
         from . import dashboard as _dash
-        b, rc, st = self.bot, CFG.risk, self.bot.state
-        reasons = [f"{n}: {d}" for n, ok, d in self.account_checks() if not ok]
-        reasons += [f"startup check: {x}" for x in b.startup_blocks]
-        if not b.reconcile_ok:
-            reasons.append("positions do not match broker")
-        if b.broker.live and b.db.unresolved("live"):
-            reasons.append(f"{len(b.db.unresolved('live'))} order(s) with unresolved status")
-        new_value, new_risk = price * qty, max(0.0, price - stop) * qty
-        per_trade = (CFG.options.max_risk_pct if asset == "option" else rc.risk_per_trade_pct)
-        cap = b.effective_capital()
-        if cap <= 0:
-            reasons.append("capital unknown - broker funds could not be read")
-        elif new_risk > cap * per_trade / 100 * 1.05:
-            reasons.append(f"trade risk Rs {new_risk:,.0f} > {per_trade}% of capital Rs {cap:,.0f}")
-        if b.broker.live and asset == "stock":
-            cash = b.available_funds(fresh=True)
-            if cash is None:
-                reasons.append("broker funds unavailable")
-            elif new_value > cash:
-                reasons.append(f"order value Rs {new_value:,.0f} > available cash Rs {cash:,.0f}")
-        pv, pr = self.pending_entries()
-        shared = _gov.RISK_BUDGET.exposure(
-            scalp_engine=getattr(_dash, "_ACTIVE_SCALP", None),
-            state=st,
-            swing_unrealized=self.unrealized_net(),
-            pending_val=pv,
-            pending_risk=pr,
-        )
-        open_risk = float(shared["open_risk_rs"])
-        if open_risk + new_risk > cap * rc.max_open_risk_pct / 100:
-            reasons.append(f"total open risk across books would be Rs {open_risk + new_risk:,.0f} "
-                           f"(limit Rs {cap * rc.max_open_risk_pct / 100:,.0f})")
-        used = float(shared["used_rs"])
-        if used + new_value > cap * rc.max_capital_use_pct / 100:
-            reasons.append(f"capital in use across books would be Rs {used + new_value:,.0f} of Rs {cap:,.0f}")
-        if asset == "option":
-            opt_prem = float(shared["option_prem_rs"])
-            opt_cap = cap * float(_gov.PROD_SCALP_CONFIG["portfolio_max_option_prem_pct"]) / 100.0
-            if opt_prem + new_value > opt_cap:
-                reasons.append(f"portfolio option premium Rs {opt_prem + new_value:,.0f} > Rs {opt_cap:,.0f}")
-        if asset == "stock":
-            if len(st.positions) >= rc.max_open_positions:
-                reasons.append(f"already {len(st.positions)} open stock positions")
-            if st.trades_today >= rc.max_new_trades_per_day:
-                reasons.append("daily stock entry limit reached")
-        else:
-            if st.options:
-                reasons.append("an option position is already open")
-            if st.option_trades_today >= rc.max_option_trades_per_day:
-                reasons.append("daily option entry limit reached")
-        a = Approval(uuid.uuid4().hex[:10], asset, symbol, qty, not reasons, reasons,
-                     time.time() + 60, stop_price=float(stop))
-        _gov.RISK_BUDGET.record_decision("swing_" + asset, symbol, a.ok, new_risk, new_value)
-        b.db.con.execute("INSERT INTO risk_checks VALUES (?,?,?,?,?,?,?)",
-                         (datetime.now(IST).isoformat(timespec="seconds"), a.id, asset, symbol, qty,
-                          int(a.ok), "; ".join(reasons) or "approved"))
-        return a
+        with _gov.cross_process_risk_lock():
+            b, rc, st = self.bot, CFG.risk, self.bot.state
+            reasons = [f"{n}: {d}" for n, ok, d in self.account_checks() if not ok]
+            reasons += [f"startup check: {x}" for x in b.startup_blocks]
+            if not b.reconcile_ok:
+                reasons.append("positions do not match broker")
+            if b.broker.live and b.db.unresolved("live"):
+                reasons.append(f"{len(b.db.unresolved('live'))} order(s) with unresolved status")
+            new_value, new_risk = price * qty, max(0.0, price - stop) * qty
+            per_trade = (CFG.options.max_risk_pct if asset == "option" else rc.risk_per_trade_pct)
+            cap = b.effective_capital()
+            if cap <= 0:
+                reasons.append("capital unknown - broker funds could not be read")
+            elif new_risk > cap * per_trade / 100 * 1.05:
+                reasons.append(f"trade risk Rs {new_risk:,.0f} > {per_trade}% of capital Rs {cap:,.0f}")
+            if b.broker.live and asset == "stock":
+                cash = b.available_funds(fresh=True)
+                if cash is None:
+                    reasons.append("broker funds unavailable")
+                elif new_value > cash:
+                    reasons.append(f"order value Rs {new_value:,.0f} > available cash Rs {cash:,.0f}")
+            pv, pr = self.pending_entries()
+            stk_u, opt_u = self.unrealized_by_asset()
+            shared = _gov.RISK_BUDGET.exposure(
+                scalp_engine=getattr(_dash, "_ACTIVE_SCALP", None),
+                state=st,
+                swing_unrealized=stk_u + opt_u,
+                swing_stock_unrealized=stk_u,
+                swing_option_unrealized=opt_u,
+                pending_val=pv,
+                pending_risk=pr,
+            )
+            if not shared.get("ledger_ok", True):
+                reasons.append("cross-book P&L unreadable: " + "; ".join(shared.get("ledger_errors") or []))
+            open_risk = float(shared["open_risk_rs"])
+            if open_risk + new_risk > cap * rc.max_open_risk_pct / 100:
+                reasons.append(f"total open risk across books would be Rs {open_risk + new_risk:,.0f} "
+                               f"(limit Rs {cap * rc.max_open_risk_pct / 100:,.0f})")
+            used = float(shared["used_rs"])
+            if used + new_value > cap * rc.max_capital_use_pct / 100:
+                reasons.append(f"capital in use across books would be Rs {used + new_value:,.0f} of Rs {cap:,.0f}")
+            if asset == "stock":
+                sec = NIFTY50_SECTORS.get(symbol)
+                if sec:
+                    sec_cnt = int((shared.get("sector_counts") or {}).get(sec, 0))
+                    sec_used = float((shared.get("sector_used_rs") or {}).get(sec, 0.0))
+                    max_sec_pos = int(getattr(rc, "max_sector_positions", 2))
+                    max_sec_pct = float(getattr(rc, "max_sector_pct", 35.0))
+                    if sec_cnt >= max_sec_pos:
+                        reasons.append(f"sector cap: already holding {sec_cnt} {sec} stock(s)")
+                    if cap > 0 and sec_used + new_value > cap * max_sec_pct / 100.0:
+                        reasons.append(f"sector exposure in {sec} would be Rs {sec_used + new_value:,.0f} "
+                                       f"(limit {max_sec_pct:.0f}% of capital)")
+                if len(st.positions) >= rc.max_open_positions:
+                    reasons.append(f"already {len(st.positions)} open stock positions")
+                if st.trades_today >= rc.max_new_trades_per_day:
+                    reasons.append("daily stock entry limit reached")
+            else:
+                opt_prem = float(shared["option_prem_rs"])
+                opt_cap = cap * float(_gov.PROD_SCALP_CONFIG["portfolio_max_option_prem_pct"]) / 100.0
+                if opt_prem + new_value > opt_cap:
+                    reasons.append(f"portfolio option premium Rs {opt_prem + new_value:,.0f} > Rs {opt_cap:,.0f}")
+                if st.options:
+                    reasons.append("an option position is already open")
+                if st.option_trades_today >= rc.max_option_trades_per_day:
+                    reasons.append("daily option entry limit reached")
+            a = Approval(uuid.uuid4().hex[:10], asset, symbol, qty, not reasons, reasons,
+                         time.time() + 60, stop_price=float(stop))
+            _gov.RISK_BUDGET.record_decision("swing_" + asset, symbol, a.ok, new_risk, new_value)
+            b.db.con.execute("BEGIN IMMEDIATE")
+            try:
+                b.db.con.execute("INSERT INTO risk_checks VALUES (?,?,?,?,?,?,?)",
+                                 (datetime.now(IST).isoformat(timespec="seconds"), a.id, asset, symbol, qty,
+                                  int(a.ok), "; ".join(reasons) or "approved"))
+                b.db.con.execute("COMMIT")
+            except Exception:
+                b.db.con.execute("ROLLBACK")
+                raise
+            return a
 
 
 __all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

@@ -25,8 +25,10 @@ from .state import *  # noqa: F401,F403
 
 
 class Bot:
-    def __init__(self, live: bool = False, broker: str = "angel"):
-        self.feed = DataFeed()
+    def __init__(self, live: bool = False, broker: str = "angel",
+                 feed: DataFeed | None = None, price_fn=None):
+        self.feed = feed if feed is not None else DataFeed()
+        self.price_fn = price_fn
         if not live:
             self.broker = PaperBroker()
         elif broker == "zerodha":
@@ -49,8 +51,11 @@ class Bot:
         self.scan_started: datetime | None = None
         self._px_fail: dict[str, int] = {}        # consecutive failed price checks per position
         self._sameday_alerted: set = set()
+        self._started_ts: float = time.time()
 
     def price(self, symbol: str) -> float:
+        if self.price_fn is not None:
+            return float(self.price_fn(symbol))
         if self.broker.live:
             return self.broker.ltp(symbol)
         return self.feed.last_price(symbol)
@@ -1091,12 +1096,11 @@ class Bot:
 
     def realtime_price(self, symbol: str) -> float:
         """Real-time equity price for gap-down sweeps and exit checks:
-        uses live broker LTP in live mode, custom self.price override if set, or live NSE equity quote
-        directly in paper mode (even inside the isolated bot subprocess) before Yahoo fallback."""
+        uses injected price_fn, live broker LTP in live mode, or live NSE equity quote in paper mode."""
+        if self.price_fn is not None:
+            return float(self.price_fn(symbol))
         if self.broker.live:
             return self.broker.ltp(symbol)
-        if "price" in self.__dict__:
-            return self.price(symbol)
         return self.feed.realtime_equity_price(symbol)
 
     def opening_gap_stop_check(self, now: datetime | None = None) -> list[str]:
@@ -1323,6 +1327,7 @@ class Bot:
                 "pid": os.getpid(),
                 "mode": "LIVE" if self.broker.live else "PAPER",
                 "status": status,
+                "started_ts": round(float(getattr(self, "_started_ts", time.time())), 3),
                 "ts": time.time(),
                 "iso": datetime.now(IST).isoformat(timespec="seconds"),
                 "open_stocks": len(self.state.positions),
@@ -1337,8 +1342,12 @@ class Bot:
 
     def run(self, auto: bool = False):
         mode = "LIVE" if self.broker.live else "PAPER"
+        self._started_ts = time.time()
+        self._last_beat_t = self._started_ts
+        self._write_heartbeat("starting")
         log.info("Bot started (%s mode%s, pid=%d). Ctrl+C to stop.", mode, ", auto" if auto else "", os.getpid())
         if auto and not self.trading_day():
+            self._write_heartbeat("stopped")
             log.info("Not a trading day - exiting.")
             return
         self.startup_checks()

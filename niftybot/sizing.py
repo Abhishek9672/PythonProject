@@ -26,13 +26,37 @@ def vix_multiplier(vix: float | None, rc: RiskConfig = CFG.risk) -> float:
     return rc.vix_size_steps[-1][1]
 
 
+_DD_TLS = threading.local()
+
+
+def drawdown_multiplier(drawdown_pct: float | None = None, rc: RiskConfig = CFG.risk) -> float:
+    """Cut position size (default 0.5x) once portfolio equity drawdown reaches rc.drawdown_cut_pct (default 5%)."""
+    if drawdown_pct is None:
+        if getattr(_DD_TLS, "busy", False):
+            return 1.0
+        _DD_TLS.busy = True
+        try:
+            drawdown_pct = equity_drawdown_pct()
+        except Exception as e:
+            log.warning("Could not read drawdown for sizing multiplier: %s", e)
+            drawdown_pct = 0.0
+        finally:
+            _DD_TLS.busy = False
+    cut = float(getattr(rc, "drawdown_cut_pct", 5.0))
+    if cut > 0 and float(drawdown_pct) >= cut:
+        return float(getattr(rc, "drawdown_size_mult", 0.5))
+    return 1.0
+
+
 def position_size(price: float, capital: float, rc: RiskConfig = CFG.risk,
-                  vix: float | None = None, atr_pct: float | None = None) -> int:
+                  vix: float | None = None, atr_pct: float | None = None,
+                  drawdown_pct: float | None = None) -> int:
     atr_mult = 1.0 if not atr_pct else max(0.4, min(1.0, rc.atr_ref_pct / atr_pct))
-    risk_amt = capital * rc.risk_per_trade_pct / 100 * vix_multiplier(vix, rc) * atr_mult
+    dd_mult = drawdown_multiplier(drawdown_pct, rc)
+    risk_amt = capital * rc.risk_per_trade_pct / 100 * vix_multiplier(vix, rc) * atr_mult * dd_mult
     per_share_risk = price * rc.stop_loss_pct / 100
     qty_risk = math.floor(risk_amt / per_share_risk)
-    qty_cap = math.floor(capital * rc.max_position_pct / 100 / price)
+    qty_cap = math.floor(capital * rc.max_position_pct / 100 * dd_mult / price)
     return max(0, min(qty_risk, qty_cap))
 
 
