@@ -380,3 +380,6 @@ def main() -> None:
 
 
 __all__ = ["FRONTEND_DIST_DIR", "create_app", "main", "run_fastapi_server"]
+
+if __name__ == "__main__":
+    main()

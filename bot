@@ -108,7 +108,9 @@ case "$CMD" in
     if kill -0 "$API_PID" 2>/dev/null; then
       echo "Started everything (pid $API_PID) -> http://127.0.0.1:$PORT"
       echo "Logs: $LOG_FILE"
-      open "http://127.0.0.1:$PORT" 2>/dev/null || true
+      if [[ "${NO_BROWSER:-0}" != "1" ]]; then
+        open "http://127.0.0.1:$PORT" 2>/dev/null || true
+      fi
     else
       echo "Failed to start. Last log lines:"
       tail -n 20 "$LOG_FILE" || true

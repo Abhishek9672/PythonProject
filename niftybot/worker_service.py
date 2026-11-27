@@ -48,7 +48,7 @@ def run_worker_service(live: bool = False, broker: str = "angel", auto: bool = F
     )
     sched.start()
     try:
-        bot = nb.Bot(live=live, broker_name=broker)
+        bot = nb.Bot(live=live, broker=broker)
         bot.run(auto=auto)
     finally:
         sched.shutdown()
@@ -64,3 +64,6 @@ def main() -> None:
 
 
 __all__ = ["main", "run_worker_service"]
+
+if __name__ == "__main__":
+    main()
