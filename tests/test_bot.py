@@ -1562,9 +1562,7 @@ class TestDashboard(Base):
         self.assertGreaterEqual(json.loads(b.dash_state_json())["version"], v)
 
     def test_server_serves_page_and_state_on_localhost_only(self):
-        import threading, urllib.request
-        from http.server import ThreadingHTTPServer
-        self.assertIn("127.0.0.1", PKG_SOURCE.split("def run_dashboard")[1].split("srv =")[1][:80])
+        self.assertIn('"127.0.0.1"', PKG_SOURCE.split("def run_dashboard")[1][:220])
         html = (Path(b.__file__).parent / "web" / "dashboard.html").read_text()
         self.assertIn("/api/state", html)
         self.assertNotIn("innerHTML", html)              # headlines are inserted as text, never as HTML
@@ -1772,11 +1770,10 @@ class TestPaperPosition(Base):
         self.assertEqual(len(pd.read_csv(b.M5_TRADES_FILE)), 1)
 
     def test_post_needs_page_token(self):
-        import threading, urllib.request, urllib.error, json
-        from http.server import ThreadingHTTPServer
         b.DASH_HTML_FILE.exists() or self.skipTest("no page")
-        src = PKG_SOURCE
-        self.assertIn('self.headers.get("X-Token") != _DASH["token"]', src)
+        api_src = (ROOT / "niftybot" / "api_server.py").read_text()
+        self.assertIn('alias="X-Token"', api_src)
+        self.assertIn("_verify_csrf_token(x_token)", api_src)
         html = (Path(b.__file__).parent / "web" / "dashboard.html").read_text()
         self.assertIn('"X-Token":state.token', html)
 

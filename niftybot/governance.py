@@ -188,12 +188,48 @@ def cross_process_risk_lock(timeout_s: float = RISK_LOCK_TIMEOUT_S):
     finally:
         _RISK_PROC_RLOCK.release()
 
+# Official historical NSE Capital Market / F&O weekday trading holidays (2019-2025)
+# Ensures multi-year walk-forward backtests and `s1_is_expiry` shift holiday Thursdays/Tuesdays accurately.
+HISTORICAL_NSE_HOLIDAYS: frozenset[date] = frozenset(
+    date.fromisoformat(s)
+    for s in (
+        # 2019
+        "2019-03-04", "2019-03-21", "2019-04-17", "2019-04-19", "2019-04-29", "2019-05-01",
+        "2019-06-05", "2019-08-12", "2019-08-15", "2019-09-02", "2019-09-10", "2019-10-02",
+        "2019-10-08", "2019-10-21", "2019-10-28", "2019-11-12", "2019-12-25",
+        # 2020
+        "2020-02-21", "2020-03-10", "2020-04-02", "2020-04-06", "2020-04-10", "2020-04-14",
+        "2020-05-01", "2020-05-25", "2020-10-02", "2020-11-16", "2020-11-30", "2020-12-25",
+        # 2021
+        "2021-01-26", "2021-03-11", "2021-03-29", "2021-04-02", "2021-04-14", "2021-04-21",
+        "2021-05-13", "2021-07-21", "2021-08-19", "2021-09-10", "2021-10-15", "2021-11-04",
+        "2021-11-05", "2021-11-19",
+        # 2022
+        "2022-01-26", "2022-03-01", "2022-03-18", "2022-04-14", "2022-04-15", "2022-05-03",
+        "2022-08-09", "2022-08-15", "2022-08-31", "2022-10-05", "2022-10-24", "2022-10-26",
+        "2022-11-08",
+        # 2023
+        "2023-01-26", "2023-03-07", "2023-03-30", "2023-04-04", "2023-04-07", "2023-04-14",
+        "2023-05-01", "2023-06-29", "2023-08-15", "2023-09-19", "2023-10-02", "2023-10-24",
+        "2023-11-14", "2023-11-27", "2023-12-25",
+        # 2024
+        "2024-01-22", "2024-01-26", "2024-03-08", "2024-03-25", "2024-03-29", "2024-04-11",
+        "2024-04-17", "2024-05-01", "2024-05-20", "2024-06-17", "2024-07-17", "2024-08-15",
+        "2024-10-02", "2024-11-01", "2024-11-15", "2024-11-20", "2024-12-25",
+        # 2025
+        "2025-02-26", "2025-03-14", "2025-03-31", "2025-04-10", "2025-04-14", "2025-04-18",
+        "2025-05-01", "2025-08-15", "2025-08-27", "2025-10-02", "2025-10-21", "2025-10-22",
+        "2025-11-05", "2025-12-25",
+    )
+)
+
 _HOLIDAY_MEM: dict = {"path": None, "mtime": None, "dates": set()}
 
 
-def nse_holiday_dates() -> set[date]:
-    """Fast cached set of NSE equity/derivatives holiday dates from KNOWN_HOLIDAYS and HOLIDAY_FILE."""
-    out: set[date] = set()
+def nse_holiday_dates(include_historical: bool = True) -> set[date]:
+    """Fast cached set of NSE equity/derivatives holiday dates from HISTORICAL_NSE_HOLIDAYS (2019-2025),
+    KNOWN_HOLIDAYS, and HOLIDAY_FILE."""
+    out: set[date] = set(HISTORICAL_NSE_HOLIDAYS) if include_historical else set()
     if KNOWN_HOLIDAYS:
         out.update(KNOWN_HOLIDAYS)
     try:

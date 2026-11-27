@@ -243,6 +243,14 @@ class TestModernStackUpgrade(unittest.TestCase):
         hb_file.write_text(json.dumps({"pid": 1234, "status": "running", "ts": open_ep - 250.0}))
         self.assertFalse(check_worker_heartbeat_health(hb_file, now_ts=open_ep)[0])
 
+        # Historical NSE holidays (2019-2025) shift backtest weekly expiry flags automatically
+        # e.g. Thursday 2023-01-26 (Republic Day) shifts weekly expiry to Wednesday 2023-01-25
+        exp_flags = b.s1_is_expiry(b.np.array(["2023-01-25", "2023-01-26"], dtype="datetime64[D]"))
+        self.assertEqual(exp_flags.tolist(), [1.0, 0.0])
+        # Single web server: duplicate ThreadingHTTPServer retired from dashboard.py
+        dash_src = (ROOT / "niftybot" / "dashboard.py").read_text()
+        self.assertNotIn("ThreadingHTTPServer", dash_src)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -82,34 +82,65 @@ def _start_live_runtime(spawn_worker: bool = True) -> TradingScheduler:
     nb._ACTIVE_SCALP = scalp
 
     chain = nb.OptionChainWatch(
-        feed,
-        on_update=lambda c: nb._scalp_set(scalp.state()) if (scalp.M or {}).get("ok") else None,
-    )
+        nb.DataFeed(),
+        spot=lambda: (nb.tick_fresh() or (None,))[0],
+        on_update=lambda _s: nb._scalp_set(scalp.state()) if (scalp.M or {}).get("ok") else None,
+    ).start()
     scalp.chain = chain
     nb._ACTIVE_CHAIN = chain
-    chain.start()
+    scalp.view30 = lambda: ((nb._DASH.get("struct") or {}).get("option") or {}).get("lean")
 
     flow = nb.FlowWatch(
-        feed,
-        chain,
-        on_update=lambda f: nb._scalp_set(scalp.state()) if (scalp.M or {}).get("ok") else None,
-    )
+        nb.DataFeed(),
+        on_update=lambda: nb._scalp_set(scalp.state()) if (scalp.M or {}).get("ok") else None,
+        chain=chain,
+    ).start()
     scalp.flow = flow
     nb._ACTIVE_FLOW = flow
-    scalp.view30 = lambda: ((nb._DASH.get("struct") or {}).get("option") or {}).get("lean")
-    flow.start()
 
-    livefeed = nb.LiveFeed(
-        feed,
-        on_tick=lambda p, src, ts, ex: (scalp.on_tick(p, src, ts, ex), nb._tick_set(p, src, ts)),
-    )
-    nb._ACTIVE_LIVEFEED = livefeed
-    livefeed.start()
+    st_worker: Dict[str, Any] = {"live": nb.LivePrice(feed), "bot_t": 0.0, "fast_sec": 3}
+    lp = st_worker["live"]
+
+    def _on_tick(p: float, src: str, t: Optional[float]) -> None:
+        ts_use = t or time.time()
+        nb.LIVE_PRICES[nb.YF["nifty"]] = (p, ts_use)
+        scalp.on_tick(p, src, ts_use)
+        nb._tick_set(p, src, ts_use)
+
+    def _on_extra(e: Dict[str, Any], t: Optional[float]) -> None:
+        ts_use = t or time.time()
+        for k, sym in (("bank", nb.YF["banknifty"]), ("vix", nb.YF["vix"])):
+            if e.get(k):
+                nb.LIVE_PRICES[sym] = (e[k], ts_use)
+        scalp.on_tick(None, "", ts_use, e)
+
+    nb._ACTIVE_LIVEFEED = nb.LiveFeed(nb.DataFeed(), _on_tick, angel=lp.angel, on_extra=_on_extra).start()
 
     def _history_and_train() -> None:
         h5 = nb.hist5_load(nb.YF["nifty"])
         days = 0 if h5 is None else len(set(h5.index.date))
         nb._dash_set(history={"status": "ok" if days else "no history yet", "days": days})
+        if days < 1000 and nb.history_attempt_due("5m"):
+            nb._dash_set(history={"status": "downloading 5 years of 5-min history...", "days": days})
+            try:
+                src_5m, got_5m = nb.backfill_5m(5.0)
+                nb._M5_SER.clear()
+                days = got_5m.get(nb.YF["nifty"], days)
+                nb._dash_set(history={"status": f"ok (from {src_5m})", "days": days})
+            except Exception as exc:
+                nb._dash_set(history={
+                    "status": f"download failed: {str(exc)[:120]}" if not days else "ok",
+                    "days": days,
+                    "note": f"5-year download failed: {str(exc)[:120]}",
+                })
+        if nb.s1_days() < 200 and nb.history_attempt_due("1m"):
+            scalp.status = "downloading 5 years of 1-minute history (a few minutes)..."
+            nb._scalp_set(scalp.state())
+            try:
+                nb.backfill_5m(5.0, minutes=1)
+            except Exception as exc:
+                scalp.dl_error = f"1-minute download failed: {str(exc)[:120]}"
+                log.warning("1-minute history download failed: %s", exc)
         scalp.load_tails()
         scalp.train()
         LAKEHOUSE.sync_all(force=False)
@@ -117,17 +148,33 @@ def _start_live_runtime(spawn_worker: bool = True) -> TradingScheduler:
     threading.Thread(target=_history_and_train, daemon=True, name="scalp-init").start()
 
     def _scalp_loop() -> None:
+        last_seq = -1
+        last_idle = 0.0
+        last_close = nb.today_ist() if datetime.now(_cfg.IST).time() >= nb.dtime(15, 36) else None
         while not nb.STOP_REQUESTED.is_set():
-            nb._WORKERS["scalp"] = time.time()
             nb._SCALP_WAKE.wait(timeout=1.0)
             nb._SCALP_WAKE.clear()
             if nb.STOP_REQUESTED.is_set():
                 break
-            nb._scalp_set(scalp.step())
+            nb._WORKERS["scalp"] = time.time()
+            with nb._DASH_LOCK:
+                seq = nb._TICK["seq"]
+            now_t = time.time()
+            if seq == last_seq and now_t - last_idle < 5.0:
+                continue
+            last_seq, last_idle = seq, now_t
+            now_ist = datetime.now(_cfg.IST)
+            try:
+                nb._scalp_set(scalp.step(now_ist))
+            except Exception as exc:
+                log.info("Scalp step failed: %s", exc)
+            if now_ist.time() >= nb.dtime(15, 36) and last_close != now_ist.date() and (scalp.M or {}).get("ok"):
+                last_close = now_ist.date()
+                scalp.load_tails()
+                scalp.train()
 
     threading.Thread(target=_scalp_loop, daemon=True, name="scalp-1m-loop").start()
 
-    st_worker: Dict[str, Any] = {"live": nb.LivePrice(feed), "bot_t": 0.0}
     alerter = nb.Alerter()
 
     def _step_job() -> None:

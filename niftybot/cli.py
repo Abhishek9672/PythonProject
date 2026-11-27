@@ -70,7 +70,6 @@ def main():
     db.add_argument("--port", type=int, default=8050)
     db.add_argument("--no-browser", action="store_true", help="don't open the browser automatically")
     db.add_argument("--no-worker", action="store_true", help="don't auto-spawn paper bot subprocess")
-    db.add_argument("--legacy-http", action="store_true", help="use legacy stdlib HTTP server instead of FastAPI")
     wk = sub.add_parser("worker", help="standalone order & risk engine worker service (for systemd / Docker)")
     wk.add_argument("--live", action="store_true", help="place REAL orders")
     wk.add_argument("--broker", choices=["angel", "zerodha"], default="angel")
@@ -273,16 +272,13 @@ def main():
         print(s1_text(M, R))
 
     elif args.cmd == "dashboard":
-        if getattr(args, "legacy_http", False):
-            run_dashboard(args.port, not args.no_browser)
-        else:
-            from .api_server import run_fastapi_server
-            run_fastapi_server(
-                host=getattr(args, "host", "127.0.0.1"),
-                port=args.port,
-                open_browser=not args.no_browser,
-                spawn_worker=not getattr(args, "no_worker", False),
-            )
+        from .api_server import run_fastapi_server
+        run_fastapi_server(
+            host=getattr(args, "host", "127.0.0.1"),
+            port=args.port,
+            open_browser=not args.no_browser,
+            spawn_worker=not getattr(args, "no_worker", False),
+        )
 
     elif args.cmd == "worker":
         from .worker_service import run_worker_service
