@@ -113,27 +113,57 @@ S1_RETRAIN_LOG_FILE = BASE_DIR / "scalp_retrain_log.jsonl"
 S1_OPEN_POS_FILE = BASE_DIR / "scalp_open_pos.json"
 BOT_HEARTBEAT_FILE = BASE_DIR / "bot_heartbeat.json"
 RISK_APPROVAL_LOCK_FILE = BASE_DIR / "risk_approval.lock"
+RISK_RESERVATIONS_FILE = BASE_DIR / "risk_reservations.json"
+RISK_LOCK_TIMEOUT_S = 2.0
+RESERVATION_TTL_S = 60.0
+S1_OPEN_POS_MAX_AGE_S = 30.0
 BLOCKED_COLS = ["time", "bar", "source", "side", "spot", "model_ev", "live_ev", "model_cost", "live_cost",
                 "spread_pts", "quality_score", "primary_reason", "all_reasons", "config_id"]
 
+
+class RiskLockTimeoutError(RuntimeError):
+    """Raised when cross_process_risk_lock cannot acquire the non-blocking flock within timeout_s."""
+
+
 _RISK_PROC_RLOCK = threading.RLock()
 _RISK_PROC_STATE: dict = {"depth": 0, "fd": None}
+_REAL_OS_SLEEP = time.sleep
 
 
 @contextlib.contextmanager
-def cross_process_risk_lock():
-    """Re-entrant cross-thread AND cross-process file lock serializing risk approvals and
-    position state writes across the dashboard server and isolated Bot subprocess."""
-    with _RISK_PROC_RLOCK:
+def cross_process_risk_lock(timeout_s: float = RISK_LOCK_TIMEOUT_S):
+    """Re-entrant cross-thread AND non-blocking bounded cross-process file lock (`LOCK_NB` with retry
+    up to `timeout_s`). Raises `RiskLockTimeoutError` if contended past `timeout_s` so exits never stall."""
+    deadline = time.monotonic() + max(0.01, float(timeout_s))
+    got_rlock = _RISK_PROC_RLOCK.acquire(timeout=max(0.01, float(timeout_s)))
+    if not got_rlock:
+        raise RiskLockTimeoutError(f"in-process risk lock busy after {timeout_s:.2f}s")
+    try:
         if _RISK_PROC_STATE["depth"] == 0:
             RISK_APPROVAL_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(RISK_APPROVAL_LOCK_FILE, os.O_CREAT | os.O_RDWR)
+            locked = False
             try:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            except ImportError:
-                import msvcrt
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                while True:
+                    try:
+                        try:
+                            import fcntl
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except ImportError:
+                            import msvcrt
+                            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise RiskLockTimeoutError(
+                                f"cross-process risk lock busy after {timeout_s:.2f}s - entry refused"
+                            )
+                        _REAL_OS_SLEEP(0.02)
+            except BaseException:
+                if not locked:
+                    os.close(fd)
+                raise
             _RISK_PROC_STATE["fd"] = fd
         _RISK_PROC_STATE["depth"] += 1
         try:
@@ -146,9 +176,17 @@ def cross_process_risk_lock():
                 try:
                     import fcntl
                     fcntl.flock(fd_close, fcntl.LOCK_UN)
+                except ImportError:
+                    try:
+                        import msvcrt
+                        msvcrt.locking(fd_close, msvcrt.LK_UNLCK, 1)
+                    except Exception as e:
+                        log.debug("Windows unlock of risk_approval.lock failed: %s", e)
                 except Exception as e:
                     log.debug("Unlock of risk_approval.lock failed: %s", e)
                 os.close(fd_close)
+    finally:
+        _RISK_PROC_RLOCK.release()
 
 _HOLIDAY_MEM: dict = {"path": None, "mtime": None, "dates": set()}
 
@@ -214,24 +252,115 @@ def s1_write_open_pos(pos: dict | None, unrealised_rs: float = 0.0) -> None:
         log.warning("Could not persist open scalp position %s: %s", S1_OPEN_POS_FILE, e)
 
 
-def s1_read_open_pos(day: date | None = None) -> tuple[dict | None, float]:
-    """Read cross-process open execution scalp position from disk if opened during today's regular session."""
-    try:
-        if not S1_OPEN_POS_FILE.exists():
-            return None, 0.0
-        raw = json.loads(S1_OPEN_POS_FILE.read_text())
-        pos = raw.get("pos")
-        if not isinstance(pos, dict) or pos.get("kind") not in ("signal", "manual"):
-            return None, 0.0
-        et = str(pos.get("entry_time") or "")
-        if day is not None and et[:10] != str(day):
-            return None, 0.0
-        if et and not is_regular_session_timestamp(et):
-            return None, 0.0
-        return pos, float(raw.get("unrealised_rs") or 0.0)
-    except Exception as e:
-        log.warning("Could not read open scalp position %s: %s", S1_OPEN_POS_FILE, e)
+def shift_expiry_for_holidays(d: date, holidays: set[date] | None = None) -> date:
+    """When scheduled NSE weekly expiry falls on a holiday or weekend, shift to the preceding trading day."""
+    hols = nse_holiday_dates() if holidays is None else holidays
+    cur = d
+    for _ in range(10):
+        if cur.weekday() < 5 and cur not in hols:
+            return cur
+        cur -= timedelta(days=1)
+    return cur
+
+
+def s1_read_open_pos(day: date | None = None, now_ts: float | None = None,
+                     max_age_s: float = S1_OPEN_POS_MAX_AGE_S) -> tuple[dict | None, float]:
+    """Read cross-process open execution scalp position from disk if opened during today's regular session.
+    If the file timestamp is older than `max_age_s` (~30s, e.g. after a dashboard crash), keeps counting
+    the position's open risk/outlay while zeroing out stale unrealized P&L."""
+    if not S1_OPEN_POS_FILE.exists():
         return None, 0.0
+    raw = json.loads(S1_OPEN_POS_FILE.read_text())
+    pos = raw.get("pos")
+    if not isinstance(pos, dict) or pos.get("kind") not in ("signal", "manual"):
+        return None, 0.0
+    if int(pos.get("valid", 1)) == 0:
+        return None, 0.0
+    et = str(pos.get("entry_time") or "")
+    if day is not None and et[:10] != str(day):
+        return None, 0.0
+    if et and not is_regular_session_timestamp(et):
+        return None, 0.0
+    ref_ts = float(now_ts if now_ts is not None else time.time())
+    file_ts = float(raw.get("ts") or 0.0)
+    age_s = max(0.0, ref_ts - file_ts) if file_ts > 0 else (max_age_s + 1.0)
+    is_stale = age_s > max_age_s
+    pos_out = {**pos, "stale_open_pos": is_stale, "age_s": round(age_s, 1)}
+    unreal = 0.0 if is_stale else float(raw.get("unrealised_rs") or 0.0)
+    return pos_out, unreal
+
+
+def write_risk_reservation(approval_id: str, book: str, asset: str, symbol: str, qty: int,
+                           value_rs: float, risk_rs: float, direction: str = "",
+                           ttl_s: float = RESERVATION_TTL_S, now_ts: float | None = None) -> dict:
+    """Persist a pending risk reservation atomically under `cross_process_risk_lock` so concurrent
+    processes cannot overspend the shared risk budget while an order is in flight to the broker."""
+    cur_t = float(now_ts if now_ts is not None else time.time())
+    items = active_risk_reservations(now_ts=cur_t)
+    items = [r for r in items if r.get("id") != approval_id]
+    rec = {
+        "id": str(approval_id),
+        "book": str(book),
+        "asset": str(asset),
+        "symbol": str(symbol),
+        "qty": int(qty),
+        "value_rs": round(float(value_rs), 2),
+        "risk_rs": round(float(risk_rs), 2),
+        "direction": str(direction or ""),
+        "created_ts": cur_t,
+        "expires_ts": cur_t + float(ttl_s),
+    }
+    items.append(rec)
+    RISK_RESERVATIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = RISK_RESERVATIONS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"reservations": items}, default=str))
+    os.replace(tmp, RISK_RESERVATIONS_FILE)
+    return rec
+
+
+def release_risk_reservation(approval_id: str | None) -> None:
+    """Clear a pending risk reservation upon fill, cancel, or terminal order error."""
+    if not approval_id or not RISK_RESERVATIONS_FILE.exists():
+        return
+    try:
+        with cross_process_risk_lock(timeout_s=0.5):
+            if not RISK_RESERVATIONS_FILE.exists():
+                return
+            raw = json.loads(RISK_RESERVATIONS_FILE.read_text())
+            items = [r for r in (raw.get("reservations") or [])
+                     if r.get("id") != approval_id and float(r.get("expires_ts") or 0.0) > time.time()]
+            if not items:
+                RISK_RESERVATIONS_FILE.unlink(missing_ok=True)
+            else:
+                tmp = RISK_RESERVATIONS_FILE.with_suffix(".tmp")
+                tmp.write_text(json.dumps({"reservations": items}, default=str))
+                os.replace(tmp, RISK_RESERVATIONS_FILE)
+    except Exception as e:
+        log.warning("Could not release risk reservation %s: %s", approval_id, e)
+
+
+def active_risk_reservations(now_ts: float | None = None,
+                             exclude_ids: set[str] | None = None) -> list[dict]:
+    """Return all unexpired pending risk reservations across processes, pruning expired ones."""
+    if not RISK_RESERVATIONS_FILE.exists():
+        return []
+    cur_t = float(now_ts if now_ts is not None else time.time())
+    raw = json.loads(RISK_RESERVATIONS_FILE.read_text())
+    all_items = list(raw.get("reservations") or [])
+    live_items = [r for r in all_items if float(r.get("expires_ts") or 0.0) > cur_t]
+    if len(live_items) != len(all_items):
+        try:
+            if not live_items:
+                RISK_RESERVATIONS_FILE.unlink(missing_ok=True)
+            else:
+                tmp = RISK_RESERVATIONS_FILE.with_suffix(".tmp")
+                tmp.write_text(json.dumps({"reservations": live_items}, default=str))
+                os.replace(tmp, RISK_RESERVATIONS_FILE)
+        except Exception as e:
+            log.debug("Could not prune expired risk reservations: %s", e)
+    if exclude_ids:
+        return [r for r in live_items if r.get("id") not in exclude_ids]
+    return live_items
 
 
 def git_head_commit() -> str:
@@ -1091,7 +1220,8 @@ class SharedRiskBudget:
     def exposure(self, scalp_engine=None, day: date | None = None, state: "State | None" = None,
                  swing_unrealized: float | None = None, swing_stock_unrealized: float | None = None,
                  swing_option_unrealized: float | None = None,
-                 pending_val: float = 0.0, pending_risk: float = 0.0, include_swing: bool = True) -> dict:
+                 pending_val: float = 0.0, pending_risk: float = 0.0, include_swing: bool = True,
+                 exclude_reservation_ids: set[str] | None = None) -> dict:
         with self._lock:
             day = day or today_ist()
             cap = float(CFG.risk.capital)
@@ -1249,17 +1379,14 @@ class SharedRiskBudget:
             td_df = t_df[t_df["entry_time"].astype(str).str[:10] == str(day)] if len(t_df) else t_df
 
             disk_open, disk_unreal = (None, 0.0)
+            stale_open_scalp = False
             if scalp_engine and scalp_engine.paper:
                 p_open = scalp_engine.paper.pos
             else:
                 if S1_OPEN_POS_FILE.exists():
                     try:
-                        raw_op = json.loads(S1_OPEN_POS_FILE.read_text())
-                        cand = raw_op.get("pos")
-                        if isinstance(cand, dict) and cand.get("kind") in ("signal", "manual"):
-                            if int(cand.get("valid", 1)) == 1 and str(cand.get("entry_time", ""))[:10] == str(day):
-                                disk_open = cand
-                                disk_unreal = float(raw_op.get("unrealised_rs") or 0.0)
+                        disk_open, disk_unreal = s1_read_open_pos(day=day)
+                        stale_open_scalp = bool(disk_open and disk_open.get("stale_open_pos"))
                     except Exception as e:
                         log.error("S1_OPEN_POS_FILE unreadable: %s", e)
                         ledger_errors.append(f"scalp_open_pos unreadable ({e})")
@@ -1301,21 +1428,45 @@ class SharedRiskBudget:
                     "directions": [active["side"]] if active and active.get("side") else [],
                     "realised_today_rs": round(real_rs, 0),
                     "unrealised_rs": unreal_k,
+                    "stale_open_pos": bool(is_exec and active and active.get("stale_open_pos")),
                 }
+
+            # 4) Pending cross-process risk reservations (in-flight approved orders not yet filled/settled)
+            reservations: list[dict] = []
+            try:
+                reservations = active_risk_reservations(exclude_ids=exclude_reservation_ids)
+            except Exception as e:
+                log.error("RISK_RESERVATIONS_FILE unreadable: %s", e)
+                ledger_errors.append(f"risk_reservations unreadable ({e})")
+
+            res_risk = sum(float(r.get("risk_rs") or 0.0) for r in reservations)
+            res_val = sum(float(r.get("value_rs") or 0.0) for r in reservations)
+            res_opt_prem = sum(float(r.get("value_rs") or 0.0) for r in reservations if r.get("asset") == "option")
+            res_dirs = [str(r["direction"]) for r in reservations if r.get("direction") in ("CALL", "PUT")]
+            for r in reservations:
+                if r.get("asset") == "stock":
+                    sec = NIFTY50_SECTORS.get(str(r.get("symbol") or ""), "Other")
+                    sector_counts[sec] = sector_counts.get(sec, 0) + 1
+                    sector_used_rs[sec] = sector_used_rs.get(sec, 0.0) + float(r.get("value_rs") or 0.0)
+                    net_beta_rs += float(r.get("value_rs") or 0.0)
 
             exec_books = [v for v in books.values() if v.get("execution")]
             realised_exec = sum(v.get("realised_today_rs", 0.0) for v in exec_books)
             unreal_exec = sum(v.get("unrealised_rs", 0.0) for v in exec_books)
-            open_risk_exec = sum(v.get("open_risk_rs", 0.0) for v in exec_books)
-            opt_prem_exec = sum(v.get("option_prem_rs", 0.0) for v in exec_books)
-            used_exec = sum(v.get("used_rs", v.get("option_prem_rs", 0.0)) for v in exec_books)
-            dirs = [d for v in exec_books for d in v.get("directions", ())]
+            open_risk_exec = sum(v.get("open_risk_rs", 0.0) for v in exec_books) + res_risk
+            opt_prem_exec = sum(v.get("option_prem_rs", 0.0) for v in exec_books) + res_opt_prem
+            used_exec = sum(v.get("used_rs", v.get("option_prem_rs", 0.0)) for v in exec_books) + res_val
+            dirs = [d for v in exec_books for d in v.get("directions", ())] + res_dirs
 
             return {
                 "capital": cap,
                 "lot_size": lot,
                 "ledger_ok": len(ledger_errors) == 0,
                 "ledger_errors": ledger_errors,
+                "stale_open_scalp": stale_open_scalp,
+                "reservations_count": len(reservations),
+                "reserved_risk_rs": round(res_risk, 0),
+                "reserved_value_rs": round(res_val, 0),
                 "all_time_realised_rs": round(all_time_realised_rs, 0),
                 "portfolio_equity_rs": round(cap + all_time_realised_rs + unreal_exec, 0),
                 "realised_today_rs": round(realised_exec, 0),
@@ -1336,40 +1487,51 @@ class SharedRiskBudget:
     def check_entry(self, side: str, add_risk_rs: float, add_prem_rs: float,
                     scalp_engine=None, cfg=None, day: date | None = None,
                     book: str = "scalp") -> dict:
-        with cross_process_risk_lock(), self._lock:
-            cfg = cfg or PROD_SCALP_CONFIG
-            exp = self.exposure(scalp_engine=scalp_engine, day=day)
-            cap = exp["capital"]
-            reasons = []
+        try:
+            lock_ctx = cross_process_risk_lock()
+        except RiskLockTimeoutError as e:
+            return {"ok": False, "reasons": [str(e)], "exposure": {}}
+        try:
+            with lock_ctx, self._lock:
+                cfg = cfg or PROD_SCALP_CONFIG
+                exp = self.exposure(scalp_engine=scalp_engine, day=day)
+                cap = exp["capital"]
+                reasons = []
 
-            if not exp.get("ledger_ok", True):
-                reasons.append("cross-book P&L ledger unreadable: " + "; ".join(exp.get("ledger_errors") or []))
-            if KILL_FILE.exists():
-                reasons.append("global KILL SWITCH is active")
-            if RISK_LOCK_FILE.exists():
-                reasons.append("global RISK LOCK is active")
+                if not exp.get("ledger_ok", True):
+                    reasons.append("cross-book P&L ledger unreadable: " + "; ".join(exp.get("ledger_errors") or []))
+                if KILL_FILE.exists():
+                    reasons.append("global KILL SWITCH is active")
+                if RISK_LOCK_FILE.exists():
+                    reasons.append("global RISK LOCK is active")
 
-            daily_pct = min(float(cfg["portfolio_daily_loss_pct"]), float(CFG.risk.daily_loss_limit_pct))
-            max_daily_loss = -cap * daily_pct / 100.0
-            if exp["net_today_rs"] <= max_daily_loss:
-                reasons.append(f"portfolio daily loss ₹{abs(exp['net_today_rs']):,.0f} breached ₹{abs(max_daily_loss):,.0f} ({daily_pct}%) limit")
+                kill_chk = evaluate_book_kill_rules(book, M=(scalp_engine.M if scalp_engine else None))
+                if kill_chk.get("killed"):
+                    reasons.extend(kill_chk.get("reasons") or [])
 
-            open_pct = min(float(cfg["portfolio_max_open_risk_pct"]), float(CFG.risk.max_open_risk_pct))
-            max_open_risk = cap * open_pct / 100.0
-            if exp["open_risk_rs"] + add_risk_rs > max_open_risk:
-                reasons.append(f"portfolio open risk ₹{exp['open_risk_rs'] + add_risk_rs:,.0f} > ₹{max_open_risk:,.0f} cap")
+                daily_pct = min(float(cfg["portfolio_daily_loss_pct"]), float(CFG.risk.daily_loss_limit_pct))
+                max_daily_loss = -cap * daily_pct / 100.0
+                if exp["net_today_rs"] <= max_daily_loss:
+                    reasons.append(f"portfolio daily loss ₹{abs(exp['net_today_rs']):,.0f} breached ₹{abs(max_daily_loss):,.0f} ({daily_pct}%) limit")
 
-            max_opt_prem = cap * float(cfg["portfolio_max_option_prem_pct"]) / 100.0
-            if exp["option_prem_rs"] + add_prem_rs > max_opt_prem:
-                reasons.append(f"option premium outlay ₹{exp['option_prem_rs'] + add_prem_rs:,.0f} > ₹{max_opt_prem:,.0f} cap")
+                open_pct = min(float(cfg["portfolio_max_open_risk_pct"]), float(CFG.risk.max_open_risk_pct))
+                max_open_risk = cap * open_pct / 100.0
+                if exp["open_risk_rs"] + add_risk_rs > max_open_risk:
+                    reasons.append(f"portfolio open risk ₹{exp['open_risk_rs'] + add_risk_rs:,.0f} > ₹{max_open_risk:,.0f} cap")
 
-            dir_cnt = exp["call_exposure_count"] if side == "CALL" else exp["put_exposure_count"]
-            if side in ("CALL", "PUT") and dir_cnt >= int(cfg["max_directional_positions"]):
-                reasons.append(f"directional concentration: already holding {dir_cnt} {side} position(s) across books")
+                max_opt_prem = cap * float(cfg["portfolio_max_option_prem_pct"]) / 100.0
+                if exp["option_prem_rs"] + add_prem_rs > max_opt_prem:
+                    reasons.append(f"option premium outlay ₹{exp['option_prem_rs'] + add_prem_rs:,.0f} > ₹{max_opt_prem:,.0f} cap")
 
-            ok = len(reasons) == 0
-            self.record_decision(book, side, ok, add_risk_rs, add_prem_rs)
-            return {"ok": ok, "reasons": reasons, "exposure": exp}
+                dir_cnt = exp["call_exposure_count"] if side == "CALL" else exp["put_exposure_count"]
+                if side in ("CALL", "PUT") and dir_cnt >= int(cfg["max_directional_positions"]):
+                    reasons.append(f"directional concentration: already holding {dir_cnt} {side} position(s) across books")
+
+                ok = len(reasons) == 0
+                self.record_decision(book, side, ok, add_risk_rs, add_prem_rs)
+                return {"ok": ok, "reasons": reasons, "exposure": exp}
+        except RiskLockTimeoutError as e:
+            return {"ok": False, "reasons": [str(e)], "exposure": {}}
 
 
 RISK_BUDGET = SharedRiskBudget()
@@ -1418,6 +1580,71 @@ def evaluate_strategy_kill_rules(M: dict | None, trades_df: pd.DataFrame | None 
         if live_dd > max_dd_mult * bt_dd:
             reasons.append(f"kill rule: live drawdown -{live_dd:.1f}p > {max_dd_mult:.1f}x backtest max DD (-{bt_dd:.1f}p)")
     return {"ok": len(reasons) == 0, "killed": len(reasons) > 0, "reasons": reasons}
+
+
+def _pnl_series_kill_eval(book_label: str, pnl_series: pd.Series, min_trades: int = 40,
+                          min_pf: float = 1.0, max_dd_rs: float | None = None) -> dict:
+    """Evaluate profit-factor and drawdown kill rules on a rupee P&L series for any execution book."""
+    vals = pd.to_numeric(pnl_series, errors="coerce").dropna()
+    if not len(vals):
+        return {"ok": True, "killed": False, "reasons": [], "trades": 0}
+    reasons: list[str] = []
+    if len(vals) >= min_trades:
+        gains = float(vals[vals > 0].sum())
+        losses = float(abs(vals[vals <= 0].sum()))
+        pf = gains / losses if losses > 0 else (99.0 if gains > 0 else 0.0)
+        if pf < min_pf:
+            reasons.append(f"kill rule ({book_label}): profit factor {pf:.2f} < {min_pf:.2f} after {len(vals)} trades")
+    dd_cap = max_dd_rs if max_dd_rs is not None else (float(CFG.risk.capital) * float(CFG.risk.max_drawdown_pct) / 100.0 * 1.5)
+    if dd_cap > 0 and len(vals) >= 5:
+        eq = np.cumsum(vals.to_numpy(float))
+        live_dd = abs(float((eq - np.maximum.accumulate(np.r_[0.0, eq])[1:]).min()))
+        if live_dd > dd_cap:
+            reasons.append(f"kill rule ({book_label}): cumulative drawdown ₹{live_dd:,.0f} > ₹{dd_cap:,.0f} limit")
+    return {"ok": len(reasons) == 0, "killed": len(reasons) > 0, "reasons": reasons, "trades": int(len(vals))}
+
+
+def evaluate_book_kill_rules(book: str, M: dict | None = None, min_trades: int = 40,
+                             min_pf: float = 1.0, max_dd_mult: float = 1.5) -> dict:
+    """Evaluate pre-set strategy kill rules across ANY execution book:
+    `scalp` / `scalp_signal`, `swing_stocks`, `swing_options`, or `m5_advisor`."""
+    from . import scalp as _sc
+    b_norm = str(book or "scalp").lower()
+    if b_norm in ("scalp", "scalp_signal", "signal"):
+        return evaluate_strategy_kill_rules(M, _sc.ScalpPaper.trades(), min_trades=min_trades,
+                                            min_pf=min_pf, max_dd_mult=max_dd_mult)
+    if b_norm in ("swing_stocks", "swing_options"):
+        if not TRADE_LOG.exists():
+            return {"ok": True, "killed": False, "reasons": [], "trades": 0}
+        try:
+            tlog = pd.read_csv(TRADE_LOG)
+            if tlog.empty:
+                return {"ok": True, "killed": False, "reasons": [], "trades": 0}
+            is_opt = tlog.get("asset", pd.Series([""] * len(tlog))).astype(str).eq("option") | \
+                tlog["symbol"].astype(str).str.startswith("NIFTY ")
+            sub = tlog[is_opt] if b_norm == "swing_options" else tlog[~is_opt]
+            return _pnl_series_kill_eval(b_norm, sub["pnl"], min_trades=min_trades, min_pf=min_pf)
+        except Exception as e:
+            log.warning("Could not evaluate kill rules for %s: %s", b_norm, e)
+            return {"ok": True, "killed": False, "reasons": [], "trades": 0}
+    if b_norm in ("m5", "m5_advisor", "advisor"):
+        if not M5_TRADES_FILE.exists():
+            return {"ok": True, "killed": False, "reasons": [], "trades": 0}
+        try:
+            mdf = pd.read_csv(M5_TRADES_FILE)
+            if mdf.empty:
+                return {"ok": True, "killed": False, "reasons": [], "trades": 0}
+            vmask = pd.to_numeric(mdf.get("valid", 1), errors="coerce").fillna(1).astype(int) == 1
+            sub = mdf[vmask]
+            if "rs" in sub.columns:
+                pnl_s = pd.to_numeric(sub["rs"], errors="coerce")
+            else:
+                pnl_s = pd.to_numeric(sub["est_option_pts"], errors="coerce") * nifty_lot_size()
+            return _pnl_series_kill_eval("m5_advisor", pnl_s, min_trades=min_trades, min_pf=min_pf)
+        except Exception as e:
+            log.warning("Could not evaluate kill rules for m5_advisor: %s", e)
+            return {"ok": True, "killed": False, "reasons": [], "trades": 0}
+    return {"ok": True, "killed": False, "reasons": [], "trades": 0}
 def s1_log_blocked(row: dict):
     """Record every candidate scalp that had positive raw/model intent or manual attempt but was blocked."""
     try:

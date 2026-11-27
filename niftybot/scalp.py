@@ -195,10 +195,22 @@ def _shift(a: np.ndarray, day: np.ndarray, k: int) -> np.ndarray:
 
 
 def s1_is_expiry(dates: np.ndarray) -> np.ndarray:
-    """Nifty weekly expiry: Thursday until Aug 2025, Tuesday from Sep 2025 (holiday shifts ignored)."""
+    """Nifty weekly expiry: Thursday until Aug 2025, Tuesday from Sep 2025, shifted to the
+    preceding NSE trading day whenever scheduled expiry falls on an NSE holiday."""
+    if len(dates) == 0:
+        return np.zeros(0, dtype=float)
     d = pd.DatetimeIndex(pd.to_datetime(dates))
-    tue = d >= pd.Timestamp("2025-09-01")
-    return np.where(tue, d.weekday == 1, d.weekday == 3).astype(float)
+    hols = nse_holiday_dates()
+    if not hols:
+        tue = d >= pd.Timestamp("2025-09-01")
+        return np.where(tue, d.weekday == 1, d.weekday == 3).astype(float)
+    uniq_days = sorted({ts.date() for ts in d})
+    exp_days: set[date] = set()
+    for u in uniq_days:
+        target_wd = 1 if u >= date(2025, 9, 1) else 3
+        sched = u + timedelta(days=(target_wd - u.weekday()))
+        exp_days.add(shift_expiry_for_holidays(sched, hols))
+    return np.array([1.0 if ts.date() in exp_days else 0.0 for ts in d], dtype=float)
 
 
 def _aligned_close(other: pd.DataFrame | None, idx: pd.DatetimeIndex) -> np.ndarray | None:
@@ -1808,9 +1820,35 @@ class ScalpEngine:
         return True, "", {"base_R": base_R, "prem": prem, "sz": sz, "quote": quote_g, "oc_pub": oc_pub}
 
     def action(self, req: dict, now: datetime | None = None) -> tuple[int, dict]:
-        """Interactive scalper desk actions with strict 2-step manual confirmation & full risk enforcement."""
+        """Interactive scalper desk actions with strict 2-step manual confirmation & full risk enforcement.
+        Never nests `cross_process_risk_lock` inside `self.lock` so tick exits can never stall."""
         now = now or datetime.now(IST)
         act = str(req.get("action") or "")
+        if act == "open":
+            side = str(req.get("side") or "").upper()
+            tok = str(req.get("confirm_token") or "")
+            with self.lock:
+                arm = self._manual_arm
+                if not arm or not tok or arm.get("token") != tok or arm.get("side") != side or time.time() > arm.get("exp", 0):
+                    return 428, {"error": "confirmation required or expired - click ARM first, then CONFIRM within 15s"}
+                self._manual_arm = None
+            try:
+                with cross_process_risk_lock():
+                    with self.lock:
+                        ok, err, ctx = self._manual_precheck(side, now)
+                        if not ok:
+                            return 409, {"error": err}
+                        cfg_id = s1_config_fingerprint(self.M)
+                        pos = self.paper.open(ctx["base_R"], now, ctx["prem"], kind="manual", side=side,
+                                              bypass_guard=False, chain_pub=ctx["oc_pub"], config_id=cfg_id)
+                        if not pos:
+                            return 409, {"error": (self.paper.last_skip or {}).get("why", "order rejected")}
+                        self.last_manual_ts = now.timestamp()
+                        self.invalidate_today()
+                        st_now = self.paper.status(ctx["base_R"]["price"], ctx["base_R"]["delta"], now, ctx["oc_pub"])
+                    return 200, {"ok": True, "position": st_now}
+            except RiskLockTimeoutError as exc:
+                return 409, {"error": str(exc)}
         with self.lock:
             if act == "arm_manual":
                 side = str(req.get("side") or "").upper()
@@ -1845,25 +1883,6 @@ class ScalpEngine:
                         "used_rs": sz["used"],
                     }
                 }
-            if act == "open":
-                side = str(req.get("side") or "").upper()
-                tok = str(req.get("confirm_token") or "")
-                arm = self._manual_arm
-                if not arm or not tok or arm.get("token") != tok or arm.get("side") != side or time.time() > arm.get("exp", 0):
-                    return 428, {"error": "confirmation required or expired - click ARM first, then CONFIRM within 15s"}
-                self._manual_arm = None
-                with cross_process_risk_lock():
-                    ok, err, ctx = self._manual_precheck(side, now)
-                    if not ok:
-                        return 409, {"error": err}
-                    cfg_id = s1_config_fingerprint(self.M)
-                    pos = self.paper.open(ctx["base_R"], now, ctx["prem"], kind="manual", side=side,
-                                          bypass_guard=False, chain_pub=ctx["oc_pub"], config_id=cfg_id)
-                if not pos:
-                    return 409, {"error": (self.paper.last_skip or {}).get("why", "order rejected")}
-                self.last_manual_ts = now.timestamp()
-                self.invalidate_today()
-                return 200, {"ok": True, "position": self.paper.status(ctx["base_R"]["price"], ctx["base_R"]["delta"], now, ctx["oc_pub"])}
             if act == "cancel_arm":
                 self._manual_arm = None
                 return 200, {"ok": True}
@@ -1938,7 +1957,8 @@ class ScalpEngine:
                         prem = (R.get("quote") or {}).get("ask") or (
                             (oc_pub or {}).get("ce" if R["best"] == "CALL" else "pe")
                             if oc_pub and not oc_pub.get("cached") else None)
-                        with self.lock:
+                        # Acquire cross_process_risk_lock OUTSIDE self.lock so tick exits are never blocked
+                        try:
                             with cross_process_risk_lock():
                                 if R["signal"].startswith("BUY"):
                                     re_port = portfolio_risk_check(
@@ -1950,8 +1970,13 @@ class ScalpEngine:
                                     )
                                     if not re_port["ok"]:
                                         R["signal"] = "WAIT"
-                                if self.paper.open(R, now, prem, chain_pub=oc_pub, config_id=R.get("config_id", "")):
-                                    self.invalidate_today()
+                                with self.lock:
+                                    if self.paper.open(R, now, prem, chain_pub=oc_pub, config_id=R.get("config_id", "")):
+                                        self.invalidate_today()
+                        except RiskLockTimeoutError as exc_lock:
+                            log.warning("Scalper signal skipped due to risk lock timeout: %s", exc_lock)
+                            R["signal"] = "WAIT"
+                        with self.lock:
                             if S1_PRACTICE["on"]:
                                 self.try_practice(R, now, self.chain.last if self.chain is not None else None)
             fr_live = self._fast_forming_frames(now, n_tail)

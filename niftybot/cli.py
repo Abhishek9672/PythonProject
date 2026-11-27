@@ -166,8 +166,7 @@ def main():
         score = historical_scores(nifty, vix, us, macro, ind)
         blocks = historical_blocks(nifty)
         gate = score.where(~blocks.reindex(score.index, fill_value=False), -99)
-        print(f"Universe: {len(data)} stocks (current Nifty 50 + stocks that left since 2024). "
-              "Membership before 2024 is not modelled, so some survivorship bias remains.")
+        print(f"Universe: {len(data)} stocks (current Nifty 50 + NSE constituent changes 2019-2026).")
         t1, e1 = portfolio_backtest(data, nifty["Close"], vix, None, current=set(current))
         t2, e2 = portfolio_backtest(data, nifty["Close"], vix, gate, current=set(current))
         print(backtest_report(t1, e1, "Stock rules only (portfolio limits, costs, VIX/ATR sizing)"))

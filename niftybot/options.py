@@ -23,11 +23,15 @@ def pick_expiry(feed: DataFeed, oc: OptionsConfig = CFG.options) -> date:
         for e in sorted(chain.expiry.unique()):
             if (e - today).days >= oc.min_days_to_expiry:
                 return e
-    d = today  # fallback: Nifty weekly expiry is Tuesday
+    from . import governance as _gov
+    hols = _gov.nse_holiday_dates()
+    d = today  # fallback: Nifty weekly expiry is Tuesday, shifted earlier when Tuesday is an NSE holiday
     while True:
         d += timedelta(days=1)
-        if d.weekday() == 1 and (d - today).days >= oc.min_days_to_expiry:
-            return d
+        if d.weekday() == 1:
+            exp = _gov.shift_expiry_for_holidays(d, hols)
+            if (exp - today).days >= oc.min_days_to_expiry:
+                return exp
 
 
 def option_quote(feed: DataFeed, kind: str, strike: float, expiry: date,

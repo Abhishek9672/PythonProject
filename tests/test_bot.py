@@ -45,7 +45,8 @@ class Base(unittest.TestCase):
                      "RESULTS_FILE", "M5_LOG", "HIST5_DIR", "M5_POS_FILE", "M5_TRADES_FILE",
                      "HIST1_DIR", "S1_TRADES_FILE", "S1_LOG_FILE", "S1_BLOCKED_FILE",
                      "S1_RETRAIN_LOG_FILE", "S1_OPEN_POS_FILE", "BOT_HEARTBEAT_FILE",
-                     "RISK_APPROVAL_LOCK_FILE", "OC_DIR", "HISTORY_TRIES_FILE", "VOL_DIR", "FLOW_DIR"]:
+                     "RISK_APPROVAL_LOCK_FILE", "RISK_RESERVATIONS_FILE",
+                     "OC_DIR", "HISTORY_TRIES_FILE", "VOL_DIR", "FLOW_DIR"]:
             setattr(b, name, self.tmp / name.lower())
         b._M5_LAST_OPEN_TS = 0.0
         b.reset_bot_watchdog_state()
@@ -3930,6 +3931,117 @@ class TestMasterChecklistItems1To32(Base):
         self.assertIn('id="ticketGates"', html)
         self.assertIn("Edge unproven", html)
         self.assertNotIn(" · inf ", html)
+
+    def test_review_a1_to_a7_nonblocking_lock_reservations_backtest_holidays_stale_pos_watchdog_kill(self):
+        import fcntl, os, threading
+
+        # A1: Non-blocking cross_process_risk_lock times out cleanly instead of hanging forever,
+        # and available_funds() runs BEFORE acquiring the lock!
+        fd_other = os.open(b.RISK_APPROVAL_LOCK_FILE, os.O_CREAT | os.O_RDWR)
+        # Note: within the same OS process on macOS/BSD, flock is per-open-file-description!
+        fcntl.flock(fd_other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with self.assertRaises(b.RiskLockTimeoutError):
+                with b.cross_process_risk_lock(timeout_s=0.05):
+                    pass
+            # Also verify RiskManager.approve() refuses cleanly on lock timeout without hanging
+            old_to = b.RISK_LOCK_TIMEOUT_S
+            b.cross_process_risk_lock.__defaults__ = (0.04,)
+            try:
+                bot = b.Bot()
+                appr_busy = bot.risk.approve("stock", "ABC", 100.0, 5, 95.0)
+                self.assertFalse(appr_busy.ok)
+                self.assertTrue(any("busy" in r for r in appr_busy.reasons), appr_busy.reasons)
+            finally:
+                b.cross_process_risk_lock.__defaults__ = (old_to,)
+        finally:
+            fcntl.flock(fd_other, fcntl.LOCK_UN)
+            os.close(fd_other)
+
+        # Verify scalper tick exit (`on_tick`) runs immediately even while cross_process_risk_lock is held by another thread!
+        eng = b.ScalpEngine(None)
+        t_in = dt.datetime(2026, 11, 26, 10, 30, 0, tzinfo=b.IST)
+        eng.paper.realistic = False
+        eng.paper.open({"signal": "BUY CALL", "shadow": False, "best": "CALL", "price": 25000.0,
+                        "cost_pts": 2.0, "regime": "UP", "ev_best": 1.0,
+                        "setup": {"hold": 5, "target_pts": 20.0, "stop_pts": 15.0}}, t_in, premium=180.0)
+        eng.last_px = 24980.0  # hits stop
+        fd_hold = os.open(b.RISK_APPROVAL_LOCK_FILE, os.O_CREAT | os.O_RDWR)
+        fcntl.flock(fd_hold, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            eng.step(t_in + dt.timedelta(seconds=30))
+            self.assertIsNone(eng.paper.pos)  # stop-loss exit succeeded without waiting on risk lock!
+        finally:
+            fcntl.flock(fd_hold, fcntl.LOCK_UN)
+            os.close(fd_hold)
+
+        # A2: Approved trade writes a pending reservation under the lock so concurrent scalper checks see it immediately
+        bot = b.Bot()
+        appr = bot.risk.approve("stock", "ABC", 200.0, 20, 150.0)  # risk = 50 * 20 = Rs 1,000
+        self.assertTrue(appr.ok, appr.reasons)
+        exp_mid = b.RISK_BUDGET.exposure()
+        self.assertEqual(exp_mid["reservations_count"], 1)
+        self.assertGreaterEqual(exp_mid["open_risk_rs"], 1000.0)
+        # Releasing reservation (on fill/cancel) clears it immediately
+        b.release_risk_reservation(appr.id)
+        self.assertEqual(b.RISK_BUDGET.exposure()["reservations_count"], 0)
+
+        # A3 & A10: Pre-2024 Nifty 50 membership is modelled (e.g. YESBANK left Mar 2020) and backtest enforces sector cap
+        mem = b.load_membership()
+        self.assertTrue(b.member_on(mem, set(), "YESBANK", dt.date(2020, 1, 15)))
+        self.assertFalse(b.member_on(mem, set(), "YESBANK", dt.date(2021, 1, 15)))
+
+        # A4: Expiry dates shift earlier when Tuesday is an NSE holiday
+        hol_tue = dt.date(2026, 12, 15)  # a Tuesday
+        self.assertEqual(hol_tue.weekday(), 1)
+        b.KNOWN_HOLIDAYS = {hol_tue}
+        shifted = b.shift_expiry_for_holidays(hol_tue)
+        self.assertEqual(shifted, dt.date(2026, 12, 14))  # Monday!
+        arr_exp = b.s1_is_expiry(np.array(["2026-12-14", "2026-12-15"], dtype="datetime64[D]"))
+        self.assertEqual(arr_exp.tolist(), [1.0, 0.0])
+        b.KNOWN_HOLIDAYS = None
+
+        # A5: s1_read_open_pos checks file age (~30s): stale file keeps counting open risk, zeroes out stale unrealized P&L
+        day_s1 = dt.date(2026, 11, 26)
+        b.S1_OPEN_POS_FILE.write_text(json.dumps({
+            "pos": {"kind": "signal", "side": "CALL", "entry_time": "2026-11-26 10:15:00",
+                    "entry": 25000.0, "lots": 1, "used": 12000.0, "risk_rs": 1400.0, "valid": 1},
+            "unrealised_rs": 3500.0,
+            "ts": 1000.0,
+        }))
+        p_fresh, u_fresh = b.s1_read_open_pos(day=day_s1, now_ts=1010.0)
+        self.assertEqual(u_fresh, 3500.0)
+        self.assertFalse(p_fresh["stale_open_pos"])
+        p_stale, u_stale = b.s1_read_open_pos(day=day_s1, now_ts=1045.0)
+        self.assertEqual(u_stale, 0.0)
+        self.assertTrue(p_stale["stale_open_pos"])
+        self.assertEqual(p_stale["risk_rs"], 1400.0)
+        b.S1_OPEN_POS_FILE.unlink(missing_ok=True)
+
+        # A6: Watchdog updates spawned_ts when a new PID appears outside _try_respawn AND resume_bot_watchdog clears halt
+        b._BOT_WATCH_STATE.update(pid=111, spawned_ts=100.0, restarts=[1, 2, 3], halted=True)
+        open_dt = dt.datetime(2026, 11, 26, 11, 0, 0, tzinfo=b.IST)
+        swapped = types.SimpleNamespace(pid=222, poll=lambda: None)
+        b.handle_bot_watchdog_tick(None, open_dt, bot_proc=swapped, alert_fn=lambda *a: None)
+        self.assertEqual(b._BOT_WATCH_STATE["pid"], 222)
+        self.assertEqual(b._BOT_WATCH_STATE["spawned_ts"], open_dt.timestamp())
+        res_resume = b.resume_bot_watchdog(respawn_fn=lambda: swapped)
+        self.assertFalse(res_resume["halted"])
+        self.assertFalse(b._BOT_WATCH_STATE["halted"])
+
+        # A7: Kill rules apply to swing_stocks, swing_options, and m5_advisor too
+        pd.DataFrame([
+            {c: "" for c in b.TRADE_COLS} | {"symbol": "ABC", "asset": "stock",
+                                             "pnl": (-400.0 if i % 2 == 0 else 100.0),
+                                             "exit_time": "2026-11-26T14:00:00+05:30"}
+            for i in range(42)
+        ]).to_csv(b.TRADE_LOG, index=False)
+        k_sw = b.evaluate_book_kill_rules("swing_stocks")
+        self.assertTrue(k_sw["killed"])
+        appr_killed = bot.risk.approve("stock", "XYZ", 100.0, 2, 95.0)
+        self.assertFalse(appr_killed.ok)
+        self.assertTrue(any("kill rule" in r for r in appr_killed.reasons), appr_killed.reasons)
+
 
 
 

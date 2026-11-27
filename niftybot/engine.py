@@ -105,6 +105,9 @@ class Bot:
                     raise OrderStatusUnknown(f"earlier SELL {symbol} has unknown status")
         why = self.fat_finger(asset, symbol, side, qty, expected)
         if why:
+            if approval:
+                from . import governance as _gov
+                _gov.release_risk_reservation(approval.id)
             self.db.event("-", "FAT_FINGER_REFUSED", f"{side} {qty} {symbol} @ {expected}: {why}")
             raise RiskViolation(f"{side} {symbol} refused by fat-finger guard: {why}")
         oid = self.db.new_order("live" if live else "paper", asset, symbol, side, qty, expected, purpose,
@@ -120,9 +123,18 @@ class Bot:
             log.info("[PAPER] %s %s x%d @ %.2f (%s)", side, symbol, qty, price, purpose)
             return {"order_id": oid, "broker_order_id": f"PAPER-{oid}", "qty": qty, "price": price}
         if side == "BUY" and symbol not in get_nifty50_list():
+            if approval:
+                from . import governance as _gov
+                _gov.release_risk_reservation(approval.id)
             self.db.update(oid, status="FAILED", note="not a Nifty 50 stock - blocked")
             raise RuntimeError(f"{symbol} is not in the Nifty 50 list - order blocked")
-        return self.broker.place_and_confirm(self.db, oid, symbol, side, qty, expected)
+        try:
+            return self.broker.place_and_confirm(self.db, oid, symbol, side, qty, expected)
+        except Exception as e:
+            if approval and not isinstance(e, OrderStatusUnknown):
+                from . import governance as _gov
+                _gov.release_risk_reservation(approval.id)
+            raise
 
     def live_entries_done(self) -> int:
         return int(self.db.con.execute(
@@ -688,7 +700,13 @@ class Bot:
                 if not appr.ok:
                     log.info("%s: Risk Manager refused - %s", sym, "; ".join(appr.reasons))
                     break
-                fill = self.execute("stock", sym, "BUY", qty, px, "entry: all filters passed", approval=appr)
+                try:
+                    fill = self.execute("stock", sym, "BUY", qty, px, "entry: all filters passed", approval=appr)
+                except Exception as exc_buy:
+                    if not isinstance(exc_buy, OrderStatusUnknown):
+                        from . import governance as _gov
+                        _gov.release_risk_reservation(appr.id)
+                    raise
                 entry, qty = fill["price"], fill["qty"]
                 pos = Position(sym, qty, entry, today_ist().isoformat(),
                                stop_loss=round(entry * (1 - rc.stop_loss_pct / 100), 2),
@@ -696,7 +714,9 @@ class Bot:
                                entry_order=fill["order_id"], expected_entry=px)
                 st.positions[sym] = pos
                 st.trades_today += 1
-                st.save()                                   # persisted BEFORE any GTT call
+                st.save()                                   # persisted BEFORE releasing reservation or GTT call
+                from . import governance as _gov
+                _gov.release_risk_reservation(appr.id)
                 self.mark_tracked(fill["order_id"], qty)
                 self.protect(pos)
                 bought += 1
@@ -771,13 +791,20 @@ class Bot:
         if not appr.ok:
             log.info("Options: Risk Manager refused - %s", "; ".join(appr.reasons))
             return
-        fill = self.execute("option", op.name, "BUY", q, px, f"entry: {view['regime']} confirmed",
-                            approval=appr, paper_price=plan["fill"])
+        try:
+            fill = self.execute("option", op.name, "BUY", q, px, f"entry: {view['regime']} confirmed",
+                                approval=appr, paper_price=plan["fill"])
+        except Exception:
+            from . import governance as _gov
+            _gov.release_risk_reservation(appr.id)
+            raise
         op.entry, op.entry_order, op.entry_spot = fill["price"], fill["order_id"], plan["spot"]
         op.target, op.stop_loss = plan["target"], plan["stop_loss"]
         st.options[op.name] = op
         st.option_trades_today += 1
         st.save()
+        from . import governance as _gov
+        _gov.release_risk_reservation(appr.id)
         self.alert(f"[PAPER] BUY {op.name} x{op.qty} @ {op.entry:.2f} [{op.source}] | "
                    f"SL {op.stop_loss} | TGT {op.target} | {plan.get('liquidity')}")
         return f"bought {op.name}"

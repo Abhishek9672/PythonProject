@@ -24,20 +24,33 @@ from .engine import *  # noqa: F401,F403
 
 MEMBERSHIP_FILE = CONFIG_DIR / "nifty50_membership.csv"
 DEFAULT_MEMBERSHIP = """symbol,start,end
-# Nifty 50 changes since 2024, from the NSE Indices semi-annual review press releases
-# (niftyindices.com > Resources > Press Release; announced Feb/Aug, effective end-Mar/end-Sep).
-# Effective dates used below: 28-Mar-2024, 30-Sep-2024, 28-Mar-2025, 30-Sep-2025, 30-Sep-2026
-# (the Mar-2026 review made no Nifty 50 change). Check new reviews and add rows here.
-# A blank start = member since before 2024; blank end = still a member.
-# Membership BEFORE 2024 is not modelled (survivorship bias remains for earlier years).
+# NSE Indices semi-annual & ad-hoc Nifty 50 constituent changes (2019-2026) from official
+# NSE Indices press releases (effective end-Mar / end-Sep + merger/replacement dates).
+# A blank start = member since before 2019; blank end = still a member.
+HPCL,,2019-03-28
+BRITANNIA,2019-03-29,2025-03-27
+IBULHSGFIN,,2019-09-26
+NESTLEIND,2019-09-27,
+YESBANK,,2020-03-18
+SHREECEM,2020-03-19,2022-09-29
+VEDL,,2020-09-24
+ZEEL,,2020-09-24
+SBILIFE,2020-09-25,
+DIVISLAB,2020-09-25,2024-09-27
+INFRATEL,,2020-11-18
+HDFCLIFE,2020-07-31,
+GAIL,,2021-03-30
+TATACONSUM,2021-03-31,
+IOC,,2022-03-30
+APOLLOHOSP,2022-03-31,
+ADANIENT,2022-09-30,
+HDFC,,2023-07-12
+LTIM,2023-07-13,2024-09-27
 UPL,,2024-03-27
 SHRIRAMFIN,2024-03-28,
-DIVISLAB,,2024-09-27
-LTIM,,2024-09-27
 BEL,2024-09-30,
 TRENT,2024-09-30,
 BPCL,,2025-03-27
-BRITANNIA,,2025-03-27
 JIOFIN,2025-03-28,
 ETERNAL,2025-03-28,
 HEROMOTOCO,,2025-09-29
@@ -213,9 +226,14 @@ def portfolio_backtest(data: dict[str, pd.DataFrame], nifty_close: pd.Series,
              if (start is None or d >= pd.Timestamp(start)) and (end is None or d < pd.Timestamp(end))]
     slip = slippage_pct / 100
     cash, pos, trades, equity = rc.capital, {}, [], []
+    peak_eq = float(rc.capital)
     m = membership if membership is not None else load_membership()
     cur = current if current is not None else set(get_nifty50_list())
     vix_d = vix.reindex(nifty_close.index, method="ffill") if vix is not None else None
+    max_sec_pos = int(getattr(rc, "max_sector_positions", 2))
+    max_sec_pct = float(getattr(rc, "max_sector_pct", 35.0))
+    max_beta_pct = float(getattr(rc, "max_portfolio_beta_pct", 150.0))
+    max_cap_use_pct = float(getattr(rc, "max_capital_use_pct", 80.0))
     for d in dates:
         for sym, p in list(pos.items()):
             df = ind[sym]
@@ -267,32 +285,58 @@ def portfolio_backtest(data: dict[str, pd.DataFrame], nifty_close: pd.Series,
                     continue
                 cands.append((float(rank.at[d, sym]), sym, ind[sym].loc[d]))
             open_risk = sum(p["risk"] for p in pos.values())
+            used_val = sum(p["entry"] * p["qty"] for p in pos.values())
+            mtm_pre = sum(p["qty"] * float(ind[s].loc[d].Close if d in ind[s].index else p["entry"])
+                          for s, p in pos.items())
+            cur_eq = cash + mtm_pre
+            peak_eq = max(peak_eq, cur_eq)
+            dd_pct = max(0.0, (peak_eq - cur_eq) / max(peak_eq, 1.0) * 100.0)
+            dd_mult = drawdown_multiplier(dd_pct, rc)
+            sec_counts: dict[str, int] = {}
+            sec_vals: dict[str, float] = {}
+            for s_held, p_held in pos.items():
+                sec_h = NIFTY50_SECTORS.get(s_held)
+                if sec_h:
+                    sec_counts[sec_h] = sec_counts.get(sec_h, 0) + 1
+                    sec_vals[sec_h] = sec_vals.get(sec_h, 0.0) + p_held["entry"] * p_held["qty"]
+
             for _, sym, r in sorted(cands, key=lambda x: x[0], reverse=True):
                 if slots <= 0:
                     break
+                sec = NIFTY50_SECTORS.get(sym)
+                if sec and sec_counts.get(sec, 0) >= max_sec_pos:
+                    continue
                 price = r.Close * (1 + slip)
                 v = float(vix_d.get(d)) if vix_d is not None and not pd.isna(vix_d.get(d)) else None
                 a = float(r.atr_pct) / 100 * float(r.Close)          # ATR in rupees, known at entry
                 if st.exit == "fixed":
-                    qty = position_size(price, rc.capital, vix=v, atr_pct=float(r.atr_pct))
+                    qty = position_size(price, rc.capital, rc=rc, vix=v, atr_pct=float(r.atr_pct), drawdown_pct=dd_pct)
                     sl, tgt = price * (1 - rc.stop_loss_pct / 100), price * (1 + rc.target_pct / 100)
                 else:
                     sl = price - st.atr_stop * a
                     tgt = price + st.atr_target * a if st.exit == "atr" else float("inf")
-                    budget = rc.capital * rc.risk_per_trade_pct / 100 * vix_multiplier(v, rc)
+                    budget = rc.capital * rc.risk_per_trade_pct / 100 * vix_multiplier(v, rc) * dd_mult
                     qty = max(0, min(math.floor(budget / max(price - sl, 0.01)),
-                                     math.floor(rc.capital * rc.max_position_pct / 100 / price)))
+                                     math.floor(rc.capital * rc.max_position_pct / 100 * dd_mult / price)))
+                new_val = price * qty
                 risk = (price - sl) * qty
-                if qty < 1 or price * qty > cash or \
-                        open_risk + risk > rc.capital * rc.max_open_risk_pct / 100:
+                if (qty < 1 or new_val > cash
+                        or open_risk + risk > rc.capital * rc.max_open_risk_pct / 100
+                        or used_val + new_val > rc.capital * min(max_cap_use_pct, max_beta_pct) / 100
+                        or (sec and sec_vals.get(sec, 0.0) + new_val > rc.capital * max_sec_pct / 100)):
                     continue
                 pos[sym] = {"qty": qty, "entry": price, "date": d, "bars": 0, "be": False, "risk": risk,
                             "sl": sl, "tgt": tgt, "atr": a, "hi": price, "trailed": False}
-                cash -= price * qty
+                cash -= new_val
+                used_val += new_val
                 open_risk += risk
+                if sec:
+                    sec_counts[sec] = sec_counts.get(sec, 0) + 1
+                    sec_vals[sec] = sec_vals.get(sec, 0.0) + new_val
                 slots -= 1
         mtm = sum(p["qty"] * float(ind[s].loc[d].Close if d in ind[s].index else p["entry"])
                   for s, p in pos.items())
+        peak_eq = max(peak_eq, cash + mtm)
         equity.append((d, cash + mtm))
     if close_at_end and dates:
         # walk-forward windows: sell what's left at the last day's close, with charges, so the

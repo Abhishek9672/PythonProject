@@ -294,7 +294,7 @@ def dash_health(now: datetime | None = None) -> tuple[int, dict]:
         "connections": {"sse_clients": sse_n, "client_resets": _METRICS["client_resets"]},
         "feeds": feed_g["feeds"],
         "feed_errors": feed_errors,
-        "workers": workers,
+        "workers": {**workers, "watchdog_halted": bool(_BOT_WATCH_STATE.get("halted"))},
         "latency_ms": LATENCY.snapshot(),
         "drift": drift_g,
         "portfolio": portfolio_exposure(sc, day=now.date()),
@@ -322,9 +322,14 @@ def dash_position(req: dict, now: datetime | None = None, enforce_session: bool 
             return 400, {"error": "side must be CALL or PUT"}
         enforce_gates = bool(enforce_session)
         cur_now = now or datetime.now(IST)
-        with cross_process_risk_lock():
-            if m5_pos_load():
-                return 409, {"error": "a paper position is already open - close it first"}
+        try:
+            lock_cm = cross_process_risk_lock()
+        except RiskLockTimeoutError as e:
+            return 409, {"error": str(e)}
+        try:
+            with lock_cm:
+                if m5_pos_load():
+                    return 409, {"error": "a paper position is already open - close it first"}
             if enforce_gates:
                 in_session = is_nse_trading_session(cur_now, SCALP_ENTRY_START, SCALP_ENTRY_END)
                 if not in_session:
@@ -386,6 +391,8 @@ def dash_position(req: dict, now: datetime | None = None, enforce_session: bool 
             if enforce_gates:
                 _M5_LAST_OPEN_TS = cur_now.timestamp()
                 rebind(_M5_LAST_OPEN_TS=_M5_LAST_OPEN_TS)
+        except RiskLockTimeoutError as e:
+            return 409, {"error": str(e)}
         _dash_set(struct=dict(S))
         return 200, pos
     if req.get("action") == "close":
@@ -640,6 +647,28 @@ def reset_bot_watchdog_state():
     _BOT_WATCH_STATE.update(pid=None, spawned_ts=0.0, restarts=[], halted=False)
 
 
+def resume_bot_watchdog(respawn_fn=None) -> dict:
+    """Clear a halted watchdog circuit-breaker and respawn the isolated paper bot if needed."""
+    global _BOT_PROC
+    respawn_fn = respawn_fn or spawn_bot_process
+    _BOT_WATCH_STATE.update(restarts=[], halted=False)
+    try:
+        ExecDB().event("-", "WATCHDOG_RESUMED", "manual watchdog resume requested")
+    except Exception as e:
+        log.warning("Could not record WATCHDOG_RESUMED event: %s", e)
+    spawned_pid = None
+    if (_BOT_PROC is None or _BOT_PROC.poll() is not None) and not _bot_lock_held(live=False):
+        _BOT_PROC = respawn_fn()
+        if _BOT_PROC is not None:
+            spawned_pid = _BOT_PROC.pid
+            _BOT_WATCH_STATE["pid"] = spawned_pid
+            _BOT_WATCH_STATE["spawned_ts"] = time.time()
+            _dash_set(bot_owner=f"isolated subprocess (pid {spawned_pid}, watchdog resumed)", stale=False)
+    else:
+        _dash_set(bot_owner="watchdog resumed", stale=False)
+    return {"ok": True, "halted": False, "pid": spawned_pid or (_BOT_PROC.pid if _BOT_PROC else None)}
+
+
 def handle_bot_watchdog_tick(hb: dict | None, now_ist: datetime, bot_proc=None,
                              alert_fn=None, respawn_fn=None) -> dict:
     """PID-matched supervisor watchdog with 120s startup grace and 3-restarts-in-5-minutes circuit breaker."""
@@ -651,8 +680,7 @@ def handle_bot_watchdog_tick(hb: dict | None, now_ist: datetime, bot_proc=None,
 
     if bot_proc is not None and _BOT_WATCH_STATE.get("pid") != bot_proc.pid:
         _BOT_WATCH_STATE["pid"] = bot_proc.pid
-        if not _BOT_WATCH_STATE.get("spawned_ts"):
-            _BOT_WATCH_STATE["spawned_ts"] = now_ep
+        _BOT_WATCH_STATE["spawned_ts"] = now_ep
 
     def _try_respawn(reason_tag: str):
         recent = [t for t in _BOT_WATCH_STATE["restarts"] if 0.0 <= (now_ep - t) <= BOT_RESTART_WINDOW_S]
@@ -818,7 +846,7 @@ def run_dashboard(port: int = 8050, open_browser: bool = True):
 
         def do_POST(self):
             p = self.path.split("?")[0]
-            if p not in ("/api/position", "/api/scalp/action", "/api/telemetry"):
+            if p not in ("/api/position", "/api/scalp/action", "/api/telemetry", "/api/watchdog/resume"):
                 return self._send(404, b"not found", "text/plain")
             if self.headers.get("X-Token") != _DASH["token"]:          # only our own page can post
                 return self._send(403, b"forbidden", "text/plain")
@@ -829,6 +857,8 @@ def run_dashboard(port: int = 8050, open_browser: bool = True):
                     code, out = dash_position(req, enforce_session=True)
                 elif p == "/api/telemetry":
                     code, out = dash_telemetry(req)
+                elif p == "/api/watchdog/resume":
+                    code, out = 200, resume_bot_watchdog()
                 else:
                     code, out = dash_scalp_action(req)
             except Exception as e:
