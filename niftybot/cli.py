@@ -65,9 +65,17 @@ def main():
     sub.add_parser("flow-test", help="does the recorded live money flow predict the next 1 / 30 minutes?")
     sc = sub.add_parser("scalp", help="1-minute scalp model: honest test report and the reading now")
     sc.add_argument("--retrain", action="store_true", help="train again even if the saved model is current")
-    db = sub.add_parser("dashboard", help="local web page with the 5-min view: http://127.0.0.1:8050")
+    db = sub.add_parser("dashboard", help="FastAPI + React 4-Workspace Terminal: http://127.0.0.1:8050")
+    db.add_argument("--host", default="127.0.0.1")
     db.add_argument("--port", type=int, default=8050)
     db.add_argument("--no-browser", action="store_true", help="don't open the browser automatically")
+    db.add_argument("--no-worker", action="store_true", help="don't auto-spawn paper bot subprocess")
+    db.add_argument("--legacy-http", action="store_true", help="use legacy stdlib HTTP server instead of FastAPI")
+    wk = sub.add_parser("worker", help="standalone order & risk engine worker service (for systemd / Docker)")
+    wk.add_argument("--live", action="store_true", help="place REAL orders")
+    wk.add_argument("--broker", choices=["angel", "zerodha"], default="angel")
+    wk.add_argument("--auto", action="store_true", help="exit on holidays and after market close")
+    sub.add_parser("lakehouse", help="sync CSV ledgers & candles to Parquet and print DuckDB rollup")
     r = sub.add_parser("run", help="trade during market hours")
     r.add_argument("--live", action="store_true", help="place REAL orders")
     r.add_argument("--broker", choices=["angel", "zerodha"], default="angel",
@@ -265,7 +273,25 @@ def main():
         print(s1_text(M, R))
 
     elif args.cmd == "dashboard":
-        run_dashboard(args.port, not args.no_browser)
+        if getattr(args, "legacy_http", False):
+            run_dashboard(args.port, not args.no_browser)
+        else:
+            from .api_server import run_fastapi_server
+            run_fastapi_server(
+                host=getattr(args, "host", "127.0.0.1"),
+                port=args.port,
+                open_browser=not args.no_browser,
+                spawn_worker=not getattr(args, "no_worker", False),
+            )
+
+    elif args.cmd == "worker":
+        from .worker_service import run_worker_service
+        run_worker_service(live=args.live, broker=args.broker, auto=args.auto)
+
+    elif args.cmd == "lakehouse":
+        from .lakehouse import LAKEHOUSE
+        LAKEHOUSE.sync_all(force=True)
+        print(json.dumps(LAKEHOUSE.summary(), indent=2, default=str))
 
     elif args.cmd == "nifty-5m":
         feed = DataFeed()

@@ -650,15 +650,16 @@ def reset_bot_watchdog_state():
 def resume_bot_watchdog(respawn_fn=None) -> dict:
     """Clear a halted watchdog circuit-breaker and respawn the isolated paper bot if needed."""
     global _BOT_PROC
-    respawn_fn = respawn_fn or spawn_bot_process
+    allow_spawn = respawn_fn is not None or _ACTIVE_LIVEFEED is not None or _BOT_PROC is not None
+    use_respawn = respawn_fn or spawn_bot_process
     _BOT_WATCH_STATE.update(restarts=[], halted=False)
     try:
         ExecDB().event("-", "WATCHDOG_RESUMED", "manual watchdog resume requested")
     except Exception as e:
         log.warning("Could not record WATCHDOG_RESUMED event: %s", e)
     spawned_pid = None
-    if (_BOT_PROC is None or _BOT_PROC.poll() is not None) and not _bot_lock_held(live=False):
-        _BOT_PROC = respawn_fn()
+    if allow_spawn and (_BOT_PROC is None or _BOT_PROC.poll() is not None) and not _bot_lock_held(live=False):
+        _BOT_PROC = use_respawn()
         if _BOT_PROC is not None:
             spawned_pid = _BOT_PROC.pid
             _BOT_WATCH_STATE["pid"] = spawned_pid

@@ -4,13 +4,20 @@ backups/
 backups_live/
 *.log
 
-# Virtual environments & Python bytecode
+# Virtual environments, caches & Python bytecode
 .venv/
 venv/
 __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Frontend build & dependencies
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
 
 # IDE & OS metadata
 .idea/

@@ -1,0 +1,98 @@
+"""APScheduler job orchestration for 5m readings, supervisor watchdog, and Parquet compaction."""
+from __future__ import annotations
+
+import logging
+import time
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
+
+from . import config as _cfg
+from .lakehouse import LAKEHOUSE
+
+log = logging.getLogger("niftybot.scheduler")
+
+
+class TradingScheduler:
+    """Wraps APScheduler BackgroundScheduler with coalesced, single-instance market & ops jobs."""
+
+    def __init__(self) -> None:
+        self.scheduler = BackgroundScheduler(
+            timezone=_cfg.IST,
+            job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 15},
+        )
+        self._started = False
+
+    def configure_dashboard_jobs(
+        self,
+        step_fn: Callable[[], None],
+        watchdog_fn: Callable[[], None],
+        save_fn: Callable[[], None],
+    ) -> None:
+        self.scheduler.add_job(
+            step_fn,
+            trigger=IntervalTrigger(seconds=2.5, timezone=_cfg.IST),
+            id="dashboard_5m_step",
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+            watchdog_fn,
+            trigger=IntervalTrigger(seconds=10.0, timezone=_cfg.IST),
+            id="bot_supervisor_watchdog",
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+            lambda: LAKEHOUSE.sync_all(force=False),
+            trigger=IntervalTrigger(seconds=30.0, timezone=_cfg.IST),
+            id="parquet_lakehouse_sync",
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+            save_fn,
+            trigger=IntervalTrigger(seconds=60.0, timezone=_cfg.IST),
+            id="state_snapshot_persist",
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+             lambda: LAKEHOUSE.sync_all(force=True),
+            trigger=CronTrigger(day_of_week="mon-fri", hour=15, minute=32, timezone=_cfg.IST),
+            id="eod_parquet_compaction",
+            replace_existing=True,
+        )
+
+    def start(self) -> None:
+        if not self._started:
+            self.scheduler.start()
+            self._started = True
+            log.info("APScheduler started (%d jobs registered)", len(self.scheduler.get_jobs()))
+
+    def shutdown(self) -> None:
+        if self._started:
+            try:
+                self.scheduler.shutdown(wait=False)
+            except Exception as exc:
+                log.debug("APScheduler shutdown warning: %s", exc)
+            self._started = False
+
+    def status(self) -> Dict[str, Any]:
+        jobs_info: List[Dict[str, Optional[str]]] = []
+        if self._started:
+            for j in self.scheduler.get_jobs():
+                nxt: Optional[datetime] = getattr(j, "next_run_time", None)
+                jobs_info.append({
+                    "id": str(j.id),
+                    "next_run": nxt.isoformat(timespec="seconds") if nxt else None,
+                })
+        return {
+            "running": self._started,
+            "engine": "APScheduler",
+            "job_count": len(jobs_info),
+            "jobs": jobs_info,
+            "ts": round(time.time(), 2),
+        }
+
+
+__all__ = ["TradingScheduler"]

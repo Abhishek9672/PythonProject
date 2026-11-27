@@ -1,0 +1,177 @@
+"""Automated integration tests for the upgraded FastAPI + Pydantic + APScheduler + DuckDB/Parquet
++ React/TypeScript/Vite + Docker/systemd architecture."""
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import nifty50_bot as _b_mod  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+from niftybot.api_server import FRONTEND_DIST_DIR, create_app  # noqa: E402
+from niftybot.lakehouse import ParquetLakehouse  # noqa: E402
+from niftybot.scheduler import TradingScheduler  # noqa: E402
+
+b: Any = _b_mod
+
+
+class TestModernStackUpgrade(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self._saved = {}
+        for name in [
+            "STATE_FILE", "TRADE_LOG", "KILL_FILE", "EVENTS_FILE", "DECISIONS_FILE",
+            "LOCK_FILE", "DB_FILE", "HOLIDAY_FILE", "RISK_LOCK_FILE",
+            "M5_POS_FILE", "M5_TRADES_FILE", "HIST5_DIR", "HIST1_DIR",
+            "S1_TRADES_FILE", "S1_LOG_FILE", "S1_BLOCKED_FILE",
+            "S1_RETRAIN_LOG_FILE", "S1_OPEN_POS_FILE", "BOT_HEARTBEAT_FILE",
+            "RISK_APPROVAL_LOCK_FILE", "RISK_RESERVATIONS_FILE",
+        ]:
+            self._saved[name] = getattr(b, name)
+            b.rebind(**{name: self.tmp / name.lower()})
+        b.reset_bot_watchdog_state()
+
+    def tearDown(self) -> None:
+        b.rebind(**self._saved)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_parquet_duckdb_lakehouse_sync_and_sql_rollups(self) -> None:
+        # Seed scalp trades (one valid=1 in-session, one valid=0 after-hours), swing trades, and 1m candles
+        pd.DataFrame([
+            {c: None for c in b.ScalpPaper.COLS}
+            | {
+                "kind": "signal", "side": "CALL", "entry_time": "2026-11-26 10:15:00",
+                "exit_time": "2026-11-26 10:19:00", "regime": "UP", "option_pts": 8.5,
+                "lots": 1, "rs": 552.0, "valid": 1,
+            },
+            {
+                **{c: None for c in b.ScalpPaper.COLS},
+                "kind": "manual", "side": "PUT", "entry_time": "2026-11-26 22:04:00",
+                "exit_time": "2026-11-26 22:05:00", "regime": "DOWN", "option_pts": -2.0,
+                "lots": 2, "rs": -260.0, "valid": 0,
+            },
+        ]).to_csv(b.S1_TRADES_FILE, index=False)
+
+        pd.DataFrame([
+            {c: "" for c in b.TRADE_COLS}
+            | {"symbol": "TCS", "asset": "stock", "pnl": 820.0, "exit_time": "2026-11-26T14:30:00+05:30"},
+        ]).to_csv(b.TRADE_LOG, index=False)
+
+        b.HIST1_DIR.mkdir(parents=True, exist_ok=True)
+        idx = pd.date_range("2026-11-26 09:15:00+05:30", periods=25, freq="1min")
+        pd.DataFrame({
+            "Open": 25000.0, "High": 25012.0, "Low": 24995.0, "Close": 25008.0, "Volume": 1000,
+        }, index=idx).to_csv(b.HIST1_DIR / "NSEI.csv")
+
+        lake = ParquetLakehouse(root=self.tmp / "parquet")
+        counts = lake.sync_all(force=True)
+        self.assertEqual(counts["scalp_trades"], 2)
+        self.assertEqual(counts["swing_trades"], 1)
+        self.assertEqual(counts["nifty_1m"], 25)
+
+        rep = lake.summary()
+        self.assertTrue(rep["ok"])
+        self.assertIn("duckdb", rep["engine"])
+        # Only valid=1 row should be included in SQL book rollup (manual valid=0 row excluded!)
+        books = {r["book"]: r for r in rep["book_rollup"]}
+        self.assertEqual(books["scalp_signal"]["total_rs"], 552.0)
+        self.assertNotIn("scalp_manual", books)
+        self.assertEqual(books["swing_stocks"]["total_rs"], 820.0)
+
+        bars = lake.query_bars(tf="1m", limit=15)
+        self.assertEqual(len(bars), 15)
+        self.assertIn("vwap", bars[0])
+        self.assertIn("ema20", bars[0])
+
+    def test_apscheduler_registers_and_runs_coalesced_jobs(self) -> None:
+        sched = TradingScheduler()
+        sched.configure_dashboard_jobs(
+            step_fn=lambda: None,
+            watchdog_fn=lambda: None,
+            save_fn=lambda: None,
+        )
+        sched.start()
+        try:
+            st = sched.status()
+            self.assertTrue(st["running"])
+            self.assertEqual(st["engine"], "APScheduler")
+            self.assertEqual(st["job_count"], 5)
+            job_ids = {j["id"] for j in st["jobs"]}
+            self.assertIn("bot_supervisor_watchdog", job_ids)
+            self.assertIn("parquet_lakehouse_sync", job_ids)
+        finally:
+            sched.shutdown()
+
+    def test_fastapi_pydantic_endpoints_csrf_and_spa_serving(self) -> None:
+        app = create_app(start_workers=False)
+        tok = b._DASH["token"]
+        with TestClient(app) as client:
+            h = client.get("/health")
+            self.assertIn(h.status_code, (200, 503))
+            hj = h.json()
+            self.assertEqual(hj["stack"], "fastapi+pydantic+apscheduler+duckdb+parquet")
+            self.assertIn("portfolio", hj)
+
+            s = client.get("/api/state")
+            self.assertEqual(s.status_code, 200)
+            self.assertEqual(s.headers.get("cache-control"), "no-store")
+            self.assertEqual(json.loads(s.content)["token"], tok)
+
+            rec = client.get("/api/reconcile")
+            self.assertEqual(rec.status_code, 200)
+            self.assertIn("paper_vs_backtest", rec.json())
+
+            lk = client.get("/api/lakehouse")
+            self.assertEqual(lk.status_code, 200)
+            self.assertTrue(lk.json()["ok"])
+
+            # CSRF protection on POST routes
+            self.assertEqual(client.post("/api/watchdog/resume", json={}).status_code, 403)
+
+            # Pydantic schema validation rejects unknown actions with 422
+            bad_schema = client.post(
+                "/api/scalp/action",
+                headers={"X-Token": tok},
+                json={"action": "non_existent_action"},
+            )
+            self.assertEqual(bad_schema.status_code, 422)
+
+            # Authenticated watchdog resume clears halted state
+            b._BOT_WATCH_STATE["halted"] = True
+            ok_res = client.post("/api/watchdog/resume", headers={"X-Token": tok}, json={})
+            self.assertEqual(ok_res.status_code, 200)
+            self.assertFalse(ok_res.json()["halted"])
+
+            # Root route serves compiled React SPA (or HTML fallback)
+            root_res = client.get("/")
+            self.assertEqual(root_res.status_code, 200)
+            self.assertIn("NIFTY 50", root_res.text)
+
+    def test_deployment_and_frontend_bundle_artifacts_exist(self) -> None:
+        for rel in (
+            "pyproject.toml",
+            "Dockerfile",
+            "docker-compose.yml",
+            "deploy/systemd/niftybot-api.service",
+            "deploy/systemd/niftybot-worker.service",
+            "frontend/package.json",
+            "frontend/src/App.tsx",
+            "frontend/src/components/PriceChart.tsx",
+        ):
+            self.assertTrue((ROOT / rel).exists(), f"Missing {rel}")
+        if (FRONTEND_DIST_DIR / "index.html").exists():
+            dist_html = (FRONTEND_DIST_DIR / "index.html").read_text()
+            self.assertIn("/assets/", dist_html)
+
+
+if __name__ == "__main__":
+    unittest.main()

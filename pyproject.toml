@@ -1,0 +1,61 @@
+[project]
+name = "nifty50-pro-terminal"
+version = "3.1.0"
+description = "NIFTY 50 Algorithmic Swing, Options & 1-Minute Institutional Scalping Terminal"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.26.0",
+    "pandas>=2.2.0",
+    "requests>=2.31.0",
+    "yfinance>=0.2.50",
+    "beautifulsoup4>=4.12.0",
+    "pyotp>=2.9.0",
+    "pycryptodome>=3.20.0",
+    "logzero>=1.7.0",
+    "smartapi-python>=1.4.0",
+    "websocket-client>=1.7.0",
+    "websockets>=12.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "pydantic>=2.9.0",
+    "apscheduler>=3.10.4",
+    "duckdb>=1.1.0",
+    "pyarrow>=17.0.0",
+    "httpx>=0.27.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff>=0.7.0",
+    "mypy>=1.11.0",
+]
+
+[project.scripts]
+niftybot = "niftybot.cli:main"
+niftybot-api = "niftybot.api_server:main"
+niftybot-worker = "niftybot.worker_service:main"
+
+[tool.ruff]
+target-version = "py39"
+line-length = 120
+src = ["niftybot", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B"]
+ignore = ["E501", "F403", "F405", "E402"]
+
+[tool.mypy]
+python_version = "3.9"
+ignore_missing_imports = true
+follow_imports = "silent"
+check_untyped_defs = true
+warn_unused_ignores = true
+files = [
+    "niftybot/schemas.py",
+    "niftybot/lakehouse.py",
+    "niftybot/scheduler.py",
+    "niftybot/api_server.py",
+    "niftybot/worker_service.py",
+    "tests/test_modern_stack.py",
+]

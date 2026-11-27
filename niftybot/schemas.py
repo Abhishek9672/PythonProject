@@ -1,0 +1,156 @@
+"""Explicit-import Pydantic v2 request/response schemas for the FastAPI trading & scalping API."""
+from __future__ import annotations
+
+from typing import Any, Dict, List, Literal, Optional, Union
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class ScalpActionRequest(BaseModel):
+    """Validated payload for POST /api/scalp/action."""
+    model_config = ConfigDict(extra="allow")
+
+    action: Literal[
+        "arm_manual",
+        "open",
+        "cancel_arm",
+        "close",
+        "toggle_trail",
+        "practice_mode",
+        "clear_manual",
+        "resume_watchdog",
+    ]
+    side: Optional[str] = None
+    confirm_token: Optional[str] = None
+    book: Optional[str] = None
+    mode: Optional[str] = None
+
+
+class PositionActionRequest(BaseModel):
+    """Validated payload for POST /api/position (30-minute option advisor paper position)."""
+    model_config = ConfigDict(extra="allow")
+
+    action: Literal["open", "close"]
+    side: Optional[str] = None
+    reason: Optional[str] = None
+
+
+class TelemetryRequest(BaseModel):
+    """Browser-measured SSE wire delivery & frame render latencies (ms)."""
+    model_config = ConfigDict(extra="ignore")
+
+    sse_delivery: Optional[Union[List[float], float]] = None
+    browser_render: Optional[Union[List[float], float]] = None
+
+
+class WatchdogResumeResponse(BaseModel):
+    ok: bool = True
+    halted: bool = False
+    pid: Optional[int] = None
+
+
+class BookExposureSchema(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    execution: bool
+    research_only: bool = False
+    open_count: int = 0
+    open_risk_rs: float = 0.0
+    used_rs: float = 0.0
+    option_prem_rs: float = 0.0
+    realised_today_rs: float = 0.0
+    unrealised_rs: float = 0.0
+    trades_today: int = 0
+    stale_open_pos: bool = False
+
+
+class PortfolioExposureSchema(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    capital: float
+    lot_size: int
+    ledger_ok: bool = True
+    ledger_errors: List[str] = Field(default_factory=list)
+    stale_open_scalp: bool = False
+    reservations_count: int = 0
+    reserved_risk_rs: float = 0.0
+    reserved_value_rs: float = 0.0
+    all_time_realised_rs: float = 0.0
+    portfolio_equity_rs: float
+    realised_today_rs: float = 0.0
+    unrealised_rs: float = 0.0
+    net_today_rs: float = 0.0
+    open_risk_rs: float = 0.0
+    used_rs: float = 0.0
+    option_prem_rs: float = 0.0
+    net_beta_rs: float = 0.0
+    net_beta_pct: float = 0.0
+    sector_counts: Dict[str, int] = Field(default_factory=dict)
+    sector_used_rs: Dict[str, float] = Field(default_factory=dict)
+    call_exposure_count: int = 0
+    put_exposure_count: int = 0
+    books: Dict[str, BookExposureSchema] = Field(default_factory=dict)
+
+
+class HealthResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    status: str
+    degraded: bool
+    market_open: bool
+    degraded_reasons: List[str] = Field(default_factory=list)
+    config_id: str
+    mode: str
+    stack: str = "fastapi+pydantic+apscheduler+duckdb+parquet"
+    connections: Dict[str, Any] = Field(default_factory=dict)
+    feeds: Dict[str, Any] = Field(default_factory=dict)
+    feed_errors: Dict[str, Any] = Field(default_factory=dict)
+    workers: Dict[str, Any] = Field(default_factory=dict)
+    latency_ms: Dict[str, Any] = Field(default_factory=dict)
+    drift: Dict[str, Any] = Field(default_factory=dict)
+    portfolio: PortfolioExposureSchema
+    uptime_s: float
+    ts: str
+
+
+class BarPointSchema(BaseModel):
+    """Lightweight Charts compatible OHLC + VWAP/EMA bar."""
+    time: int
+    label: str
+    open: float
+    high: float
+    low: float
+    close: float
+    vwap: Optional[float] = None
+    ema20: Optional[float] = None
+
+
+class LakehouseTableStat(BaseModel):
+    name: str
+    parquet_file: str
+    rows: int
+    size_kb: float
+    updated_at: Optional[str] = None
+
+
+class LakehouseSummaryResponse(BaseModel):
+    ok: bool = True
+    engine: str = "duckdb+pyarrow"
+    parquet_dir: str
+    tables: List[LakehouseTableStat] = Field(default_factory=list)
+    regime_attribution: List[Dict[str, Any]] = Field(default_factory=list)
+    book_rollup: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+__all__ = [
+    "BarPointSchema",
+    "BookExposureSchema",
+    "HealthResponse",
+    "LakehouseSummaryResponse",
+    "LakehouseTableStat",
+    "PortfolioExposureSchema",
+    "PositionActionRequest",
+    "ScalpActionRequest",
+    "TelemetryRequest",
+    "WatchdogResumeResponse",
+]
