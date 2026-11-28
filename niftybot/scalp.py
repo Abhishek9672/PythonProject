@@ -1475,9 +1475,10 @@ class ScalpEngine:
     """Keeps 1-minute candles (saved history + Yahoo today + live ticks), the trained model,
     low-latency tick readings, live tape, 1m chart series, and paper/manual/practice scalps."""
 
-    def __init__(self, feed, publish=None, chain=None, enforce_prod: bool = True):
+    def __init__(self, feed, publish=None, chain=None, enforce_prod: bool = True, clock_fn=None):
         self.feed, self.publish, self.chain = feed, publish or (lambda d: None), chain
         self.enforce_prod = enforce_prod
+        self.clock_fn = clock_fn or (lambda: datetime.now(IST))
         self.bars = TickBars()
         self.M: dict | None = None
         self.status = "starting"
@@ -1664,9 +1665,9 @@ class ScalpEngine:
         except Exception as e:
             log.info("Closed-session scalp seed skipped: %s", e)
 
-    def _today_cached(self) -> dict:
+    def _today_cached(self, day: date | None = None) -> dict:
         if time.time() - self._today_cache[0] > 2.0 or self._today_cache[1] is None:
-            self._today_cache = (time.time(), ScalpPaper.today())
+            self._today_cache = (time.time(), ScalpPaper.today(day=day))
         return self._today_cache[1]
 
     def invalidate_today(self):
@@ -1981,7 +1982,7 @@ class ScalpEngine:
     def action(self, req: dict, now: datetime | None = None) -> tuple[int, dict]:
         """Interactive scalper desk actions with strict 2-step manual confirmation & full risk enforcement.
         Never nests `cross_process_risk_lock` inside `self.lock` so tick exits can never stall."""
-        now = now or datetime.now(IST)
+        now = now or self.clock_fn()
         act = str(req.get("action") or "")
         if act == "open":
             side = str(req.get("side") or "").upper()
@@ -2125,7 +2126,7 @@ class ScalpEngine:
 
     # ---- one update
     def step(self, now: datetime | None = None) -> dict:
-        now = now or datetime.now(IST)
+        now = now or self.clock_fn()
         self.heartbeat_t = time.time()
         M = self.M
         is_open = is_nse_trading_session(now)
@@ -2216,7 +2217,7 @@ class ScalpEngine:
         return chk
 
     def state(self, now: datetime | None = None) -> dict:
-        now = now or datetime.now(IST)
+        now = now or self.clock_fn()
         oc = self.chain.public() if self.chain is not None else None
         fl = self.flow.public() if self.flow is not None else None
         need_chain = bool(self.chain is not None or self.enforce_prod)
@@ -2233,7 +2234,7 @@ class ScalpEngine:
                 "ticket_gates": ticket_gates,
                 "config_id": s1_config_fingerprint(self.M),
                 "sent_ms": round(time.time() * 1000.0, 2),
-                "today": self._today_cached(), "skipped": self.paper.last_skip, "chain": oc,
+                "today": self._today_cached(day=now.date()), "skipped": self.paper.last_skip, "chain": oc,
                 "history_days": s1_days(), "bars_1m": self.bars_1m, "bars_1m_date": self.bars_1m_date,
                 "tape": list(self.tape),
                 "flow": fl,
