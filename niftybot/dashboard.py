@@ -1,38 +1,87 @@
 """Local web dashboard server - ultra-low-latency SSE push (`TCP_NODELAY`), RAM/gzip wire caching,
-live telemetry, and 1-click scalper & position desk APIs.
-
-Part of the niftybot package - every module sees every name, exactly as when this
-was one file (see niftybot/__init__.py)."""
+live telemetry, and 1-click scalper & position desk APIs."""
 from __future__ import annotations
 
 import gzip
+import json
+import math
+import os
 import socket
+import threading
+import time
+import uuid
+from datetime import datetime
+from datetime import time as dtime
+from typing import TYPE_CHECKING
 
-from .config import *  # noqa: F401,F403
-from .logs import *  # noqa: F401,F403
-from .indicators import *  # noqa: F401,F403
-from .data import *  # noqa: F401,F403
-from .signals import *  # noqa: F401,F403
-from .options import *  # noqa: F401,F403
-from .sizing import *  # noqa: F401,F403
-from .execdb import *  # noqa: F401,F403
-from .brokers import *  # noqa: F401,F403
-from .state import *  # noqa: F401,F403
-from .engine import *  # noqa: F401,F403
-from .backtest import *  # noqa: F401,F403
-from .intraday_model import *  # noqa: F401,F403
-from .history5m import *  # noqa: F401,F403
-from .intraday_view import *  # noqa: F401,F403
-from .news import *  # noqa: F401,F403
-from .advisor import *  # noqa: F401,F403
-from .overnight import *  # noqa: F401,F403
-from .livefeed import *  # noqa: F401,F403
-from .optionchain import *  # noqa: F401,F403
-from .scalp import *  # noqa: F401,F403
-from .volume import *  # noqa: F401,F403
-from .flow import *  # noqa: F401,F403
-from .governance import *  # noqa: F401,F403
-from .docgen import *  # noqa: F401,F403
+import pandas as pd
+
+from .advisor import (
+    M5_OPTION_COST_PTS,
+    M5_OPTION_RULES,
+    M5_POS_RULES,
+    m5_live_record,
+    m5_log,
+    m5_log_row,
+    m5_pos_close,
+    m5_pos_load,
+    m5_pos_open,
+    m5_pos_status,
+)
+from .config import (
+    BASE_DIR,
+    CFG,
+    DECISIONS_FILE,
+    IS_LIVE,
+    IST,
+    KILL_FILE,
+    RISK_LOCK_FILE,
+    SCALP_ENTRY_END,
+    SCALP_ENTRY_START,
+    TRADE_LOG,
+    WEB_DIR,
+    YF,
+    rebind,
+    today_ist,
+)
+from .data import DataFeed
+from .execdb import STOP_REQUESTED
+from .governance import (
+    LATENCY,
+    PROD_SCALP_CONFIG,
+    RiskLockTimeoutError,
+    cross_process_risk_lock,
+    is_nse_trading_session,
+    s1_config_fingerprint,
+    s1_feed_gate,
+)
+from .history5m import AngelData, m5_load
+from .intraday_model import m5_completed
+from .intraday_view import m5_report, m5_struct
+from .logs import log
+from .overnight import overnight_analysis
+from .portfolio_risk import portfolio_exposure, portfolio_risk_check, s1_log_blocked
+from .signals import KNOWN_HOLIDAYS
+from .sizing import nifty_lot_size
+from .state import State
+from .watchdog import (  # noqa: F401
+    _BOT_WATCH_STATE,
+    BOT_MAX_RESTARTS,
+    BOT_RESTART_WINDOW_S,
+    BOT_STARTUP_GRACE_S,
+    _bot_lock_held,
+    handle_bot_watchdog_tick,
+    read_bot_heartbeat,
+    reset_bot_watchdog_state,
+    resume_bot_watchdog,
+    spawn_bot_process,
+)
+
+if TYPE_CHECKING:
+    from .flow import FlowWatch
+    from .livefeed import LiveFeed
+    from .optionchain import OptionChainWatch
+    from .scalp_engine import ScalpEngine
 
 
 # ---------------------------------------------------------------------------
@@ -483,7 +532,7 @@ def bot_summary(feed=None) -> dict:
         out["positions"].append({"symbol": sym, "qty": p.qty, "entry": round(p.entry, 2), "price": px,
                                  "stop": round(p.stop_loss, 2), "target": round(p.target, 2),
                                  "since": p.entry_date, "unrealised": None if u is None else round(u, 0)})
-    for name, o in st.options.items():
+    for _name, o in st.options.items():
         out["options"].append({"name": o.name, "qty": o.qty, "entry": round(o.entry, 2),
                                "stop": round(o.stop_loss, 2), "target": round(o.target, 2), "since": o.entry_date})
     out["unrealised"] = round(unreal, 0)
@@ -589,8 +638,8 @@ def dashboard_step(feed, st: dict, now: datetime | None = None):
           and time.time() - st.get("on_t", 0) >= 900):
         st["on_t"] = time.time()
         try:
-            O = overnight_analysis(feed, now, KNOWN_HOLIDAYS, st.setdefault("on_cache", {}))
-            _dash_set(overnight=O, overnight_error=None)
+            ov = overnight_analysis(feed, now, KNOWN_HOLIDAYS, st.setdefault("on_cache", {}))
+            _dash_set(overnight=ov, overnight_error=None)
         except Exception as e:
             log.warning("Overnight analysis failed: %s", e)
             _dash_set(overnight_error=str(e)[:200])
@@ -603,20 +652,6 @@ def dashboard_step(feed, st: dict, now: datetime | None = None):
                 _dash_set(struct=S, status=status)
         except Exception as e:
             log.warning("Fast 5-min refresh failed: %s", e)
-
-
-from .watchdog import (
-    BOT_MAX_RESTARTS,
-    BOT_RESTART_WINDOW_S,
-    BOT_STARTUP_GRACE_S,
-    _BOT_WATCH_STATE,
-    _bot_lock_held,
-    handle_bot_watchdog_tick,
-    read_bot_heartbeat,
-    reset_bot_watchdog_state,
-    resume_bot_watchdog,
-    spawn_bot_process,
-)
 
 
 def run_dashboard(port: int = 8050, open_browser: bool = True, host: str = "127.0.0.1"):

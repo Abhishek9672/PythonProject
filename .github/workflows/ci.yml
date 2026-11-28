@@ -37,6 +37,7 @@ jobs:
             niftybot/config.py \
             niftybot/logs.py \
             niftybot/indicators.py \
+            niftybot/data.py \
             niftybot/signals.py \
             niftybot/sizing.py \
             niftybot/options.py \
@@ -45,12 +46,16 @@ jobs:
             niftybot/state.py \
             niftybot/engine_ops.py \
             niftybot/engine.py \
+            niftybot/optionchain.py \
+            niftybot/scalp.py \
+            niftybot/flow.py \
             niftybot/scalp_engine.py \
             niftybot/context_filter.py \
             niftybot/governance.py \
             niftybot/portfolio_risk.py \
             niftybot/docgen.py \
             niftybot/watchdog.py \
+            niftybot/dashboard.py \
             niftybot/schemas.py \
             niftybot/lakehouse.py \
             niftybot/scheduler.py \

@@ -6,34 +6,39 @@ How a scalp is defined (identical in testing and live):
     at the close of a 1-minute candle, buy an at-the-money CALL (or PUT);
     exit when Nifty moves `target` points for you, `stop` points against you, or after `hold` minutes.
     target/stop are multiples of the 1-minute ATR, so they widen when the market is jumpy.
-    Option profit = delta x Nifty points - cost (spread + charges, live from the option chain when known).
-
-Part of the niftybot package - every module sees every name, exactly as when this
-was one file (see niftybot/__init__.py)."""
+    Option profit = delta x Nifty points - cost (spread + charges, live from the option chain when known)."""
 from __future__ import annotations
 
-from collections import deque
+import hashlib
+import json
+import os
+import threading
+import time
+import uuid
+from datetime import date, datetime, timedelta
+from pathlib import Path
 
-from .config import *  # noqa: F401,F403
-from .logs import *  # noqa: F401,F403
-from .indicators import *  # noqa: F401,F403
-from .data import *  # noqa: F401,F403
-from .signals import *  # noqa: F401,F403
-from .options import *  # noqa: F401,F403
-from .sizing import *  # noqa: F401,F403
-from .execdb import *  # noqa: F401,F403
-from .brokers import *  # noqa: F401,F403
-from .state import *  # noqa: F401,F403
-from .engine import *  # noqa: F401,F403
-from .backtest import *  # noqa: F401,F403
-from .intraday_model import *  # noqa: F401,F403
-from .history5m import *  # noqa: F401,F403
-from .intraday_view import *  # noqa: F401,F403
-from .news import *  # noqa: F401,F403
-from .advisor import *  # noqa: F401,F403
-from .overnight import *  # noqa: F401,F403
-from .livefeed import *  # noqa: F401,F403
+import numpy as np
+import pandas as pd
 
+from .advisor import M5_OPTION_COST_PTS
+from .config import BASE_DIR, IST
+from .governance import (
+    LATENCY,
+    RESEARCH_SCALP_CONFIG,
+    nse_holiday_dates,
+    s1_config_fingerprint,
+    s1_drift_reference,
+    s1_last_retrain_spec_hash,
+    s1_overfit_metrics,
+    s1_record_retrain_run,
+    s1_retrain_extra_trials,
+    shift_expiry_for_holidays,
+)
+from .history5m import HIST1_DIR, hist5_load
+from .indicators import adx, ema
+from .intraday_model import LogitModel, m5_apply_cal, m5_calibrator, m5_folds
+from .sizing import nifty_lot_size
 
 S1_VERSION = "s1-v3"
 # (hold minutes, target x ATR, stop x ATR) - asymmetric reward:risk setups tested side by side;
@@ -263,7 +268,7 @@ def s1_features(d: pd.DataFrame, bank: pd.DataFrame | None = None,
     """Inputs for every 1-minute candle, using only that candle and earlier ones.
     Returns (features, extra) - extra has atr points, regime, vwap/avg, orh/orl and minute-of-day."""
     idx = d.index
-    o, h, l, c = (d[k].to_numpy(float) for k in ("Open", "High", "Low", "Close"))
+    o, h, l, c = (d[k].to_numpy(float) for k in ("Open", "High", "Low", "Close"))  # noqa: E741
     n = len(c)
     if not n:
         return pd.DataFrame(columns=list(S1_FEATURES), index=idx), pd.DataFrame(
@@ -442,7 +447,7 @@ def s1_outcomes(d: pd.DataFrame, atr_pts: np.ndarray, hold: int, tx: float, ts: 
     `hold` minutes) and how many minutes it lasted. When target and stop are both touched inside the
     same candle we count the stop (we can't know which came first - assume the worse).
     NaN when the day ends before the trade could finish."""
-    h, l, c = (d[k].to_numpy(float) for k in ("High", "Low", "Close"))
+    h, l, c = (d[k].to_numpy(float) for k in ("High", "Low", "Close"))  # noqa: E741
     day = _daycode(d.index)
     T, S = tx * atr_pts, ts * atr_pts
     out = np.full(len(c), np.nan)
