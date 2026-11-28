@@ -50,8 +50,7 @@ jobs:
             niftybot/scheduler.py \
             niftybot/api_server.py \
             niftybot/worker_service.py \
-            tests/test_modern_stack.py \
-            tests/e2e_server.py
+            tests/
 
       - name: Run Mypy static typecheck
         run: mypy
