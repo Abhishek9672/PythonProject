@@ -94,6 +94,16 @@ python nifty50_bot.py backtest --period 3y   # how the stock rules did historica
 python nifty50_bot.py scan                   # today's score, safety checklist, signals
 ./bot start                                  # launch local laptop terminal & paper bot
 ```
+
+### Using Claude Code with Your Claude Pro Subscription (Recommended — No API Key Billing)
+To run the live pre-trade **Claude Context Analyst** on your **Claude Pro / Max subscription** instead of pay-per-token API billing:
+1. Install Claude Code (`npm install -g @anthropic-ai/claude-code` or Homebrew) and sign in once with your Claude account credentials:
+   ```bash
+   claude
+   # run /login inside Claude Code and sign in with your Pro subscription, then /exit
+   ```
+2. **Do not set `ANTHROPIC_API_KEY`** in `.env` or your shell environment (setting `ANTHROPIC_API_KEY` tells Claude to bill an API account instead of your Pro subscription).
+3. Start the terminal normally (`./bot start`). `AsyncContextFilter` (`niftybot/context_filter.py`) auto-detects the `claude` CLI (`claude -p --output-format json`), strips `ANTHROPIC_API_KEY` from the subprocess environment as an extra safeguard, refreshes every `180s` (`NIFTYBOT_CLAUDE_REFRESH_S`) to stay comfortably within Pro 5-hour usage limits, and shows **`Claude Code (Pro)`** on the ticket card. (Set `NIFTYBOT_LLM_BACKEND=api` only if you intentionally want direct API-key billing, or `NIFTYBOT_LLM_BACKEND=off` for offline deterministic mode.)
 > **Deployment note (Mac vs Linux VPS)**: On a macOS laptop, always use `./bot start` / `./bot stop` (do **not** use Docker Desktop on macOS, because bind-mounted folders on macOS Docker Desktop do not propagate POSIX `flock` and SQLite WAL locks reliably across containers). Use `docker-compose.yml` or `deploy/systemd/niftybot-api.service` + `niftybot-worker.timer` only on a **Linux VPS**.
 
 ## Commands

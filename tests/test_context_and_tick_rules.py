@@ -222,7 +222,7 @@ class TestTickRulesAndClaudeContextFilter(Base):
             )
 
         json_lib = json
-        flt = AsyncContextFilter(http_post=fake_post)
+        flt = AsyncContextFilter(http_post=fake_post, claude_bin_fn=lambda _e: None)
         old_key = os.environ.get("ANTHROPIC_API_KEY")
         try:
             os.environ["ANTHROPIC_API_KEY"] = "sk-ant-test-key"
@@ -230,6 +230,24 @@ class TestTickRulesAndClaudeContextFilter(Base):
             self.assertEqual(snap["source"], "anthropic_claude")
             self.assertEqual(snap["decision"], "BUY_CE")
             self.assertEqual(snap["confidence"], 78)
+
+            # Claude Code CLI (`claude -p`) Pro-subscription backend takes priority & strips ANTHROPIC_API_KEY!
+            cli_calls = []
+
+            def fake_claude_runner(cmd, capture_output=True, text=True, timeout=12.0, env=None, check=False):
+                cli_calls.append((cmd, dict(env or {})))
+                envelope = {"type": "result", "is_error": False, "result": json_lib.dumps(claude_json)}
+                return types.SimpleNamespace(returncode=0, stdout=json_lib.dumps(envelope), stderr="")
+
+            flt_pro = AsyncContextFilter(claude_runner=fake_claude_runner, claude_code_refresh_s=180.0)
+            pro_snap = flt_pro.evaluate_sync(inputs, now_ts=1200.0)
+            self.assertEqual(pro_snap["source"], "claude_code")
+            self.assertEqual(pro_snap["decision"], "BUY_CE")
+            self.assertGreaterEqual(pro_snap["expires_ts"], 1410.0)  # scaled TTL for 180s Pro quota safety
+            self.assertEqual(len(cli_calls), 1)
+            self.assertIn("-p", cli_calls[0][0])
+            self.assertIn("--output-format", cli_calls[0][0])
+            self.assertNotIn("ANTHROPIC_API_KEY", cli_calls[0][1])  # stripped so Pro login is used, never API billing!
 
             # After 65s (> 60s TTL), current() fails closed to NO_TRADE!
             expired_snap = flt.current(now_ts=1065.0)

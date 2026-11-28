@@ -8,6 +8,8 @@ import hashlib
 import json
 import logging
 import os
+import shutil
+import subprocess
 import threading
 import time
 from datetime import datetime, timedelta
@@ -483,6 +485,129 @@ def deterministic_context_analyst(
     return enforce_context_hard_rules(raw_verdict, inputs, max_spread_pts=max_spread_pts)
 
 
+CLAUDE_CLI_SEARCH_PATHS: Tuple[str, ...] = (
+    "~/.local/bin/claude",
+    "~/.claude/local/claude",
+    "/opt/homebrew/bin/claude",
+    "/usr/local/bin/claude",
+)
+
+
+def resolve_claude_cli_bin(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """Locate the local `claude` (Claude Code) CLI binary for Pro/Max account authentication."""
+    e = env if env is not None else os.environ
+    explicit = (e.get("NIFTYBOT_CLAUDE_BIN") or "").strip()
+    if explicit:
+        exp_path = Path(explicit).expanduser()
+        return str(exp_path) if exp_path.exists() else explicit
+    found = shutil.which("claude", path=e.get("PATH"))
+    if found:
+        return found
+    for raw in CLAUDE_CLI_SEARCH_PATHS:
+        cand = Path(raw).expanduser()
+        if cand.is_file() and os.access(str(cand), os.X_OK):
+            return str(cand)
+    return None
+
+
+def resolve_llm_backend(
+    env: Optional[Mapping[str, str]] = None,
+    claude_bin_fn: Optional[Callable[[Optional[Mapping[str, str]]], Optional[str]]] = None,
+    has_claude_runner: bool = False,
+    has_http_post: bool = False,
+) -> Tuple[Literal["claude_code", "anthropic_api", "deterministic"], str]:
+    """Resolve pre-trade LLM backend:
+    - `NIFTYBOT_LLM_BACKEND=claude_code` (or default `auto` when `claude` CLI is installed): uses local
+      Claude Code CLI authenticated with your Claude Pro/Max subscription (never requires `ANTHROPIC_API_KEY`).
+    - `NIFTYBOT_LLM_BACKEND=api`: uses direct Anthropic Messages API (`ANTHROPIC_API_KEY` billed to API account).
+    - `NIFTYBOT_LLM_BACKEND=off`: uses deterministic local fallback only."""
+    e = env if env is not None else os.environ
+    mode = (e.get("NIFTYBOT_LLM_BACKEND") or "auto").strip().lower()
+    if mode in ("off", "none", "deterministic", "0", "false"):
+        return "deterministic", ""
+
+    finder = claude_bin_fn or resolve_claude_cli_bin
+    api_key = (e.get("ANTHROPIC_API_KEY") or "").strip()
+
+    if mode in ("claude_code", "cli", "pro", "subscription"):
+        c_bin = "claude" if has_claude_runner else (finder(e) or "")
+        return ("claude_code", c_bin) if c_bin else ("deterministic", "")
+
+    if mode == "api":
+        return ("anthropic_api", api_key) if api_key else ("deterministic", "")
+
+    # `auto` mode: prefer Claude Code Pro subscription CLI first (unless an explicit API test transport was injected)
+    if has_claude_runner:
+        return "claude_code", "claude"
+    if not has_http_post:
+        found_bin = finder(e)
+        if found_bin:
+            return "claude_code", found_bin
+    if api_key:
+        return "anthropic_api", api_key
+    return "deterministic", ""
+
+
+def call_claude_code_analyst(
+    inputs: Dict[str, Any],
+    claude_bin: str = "claude",
+    model: Optional[str] = None,
+    timeout_s: float = 12.0,
+    runner: Optional[Callable[..., Any]] = None,
+) -> ContextVerdictModel:
+    """Invoke local Claude Code CLI (`claude -p`) using logged-in Claude Pro/Max account credentials.
+    Explicitly strips `ANTHROPIC_API_KEY` from the subprocess environment so usage is never billed to an API key."""
+    prompt = "Evaluate this live NSE Nifty options snapshot and output JSON only:\n" + json.dumps(inputs, default=str)
+    cmd: List[str] = [
+        claude_bin,
+        "-p",
+        prompt,
+        "--system-prompt",
+        ANALYST_SYSTEM_PROMPT,
+        "--output-format",
+        "json",
+        "--max-turns",
+        "1",
+        "--tools",
+        "",
+    ]
+    use_model = (model or os.environ.get("CLAUDE_CODE_MODEL") or "").strip()
+    if use_model:
+        cmd.extend(["--model", use_model])
+
+    clean_env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+    exec_fn = runner or subprocess.run
+    proc = exec_fn(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        env=clean_env,
+        check=False,
+    )
+    if int(getattr(proc, "returncode", 1)) != 0:
+        stderr_txt = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()
+        raise RuntimeError(f"claude CLI exited {proc.returncode}: {stderr_txt[:140]}")
+    raw_out = (getattr(proc, "stdout", "") or "").strip()
+    if not raw_out:
+        raise ValueError("Empty stdout from claude CLI")
+    # `claude -p --output-format json` wraps the assistant reply in `{"type":"result","is_error":false,"result":"..."}`
+    try:
+        outer = json.loads(raw_out)
+    except json.JSONDecodeError:
+        outer = None
+    if isinstance(outer, dict) and "result" in outer:
+        if outer.get("is_error"):
+            raise RuntimeError(f"claude CLI error: {str(outer.get('result'))[:140]}")
+        res_field = outer["result"]
+        parsed = res_field if isinstance(res_field, dict) else _extract_json_object(str(res_field))
+    elif isinstance(outer, dict) and "decision" in outer:
+        parsed = outer
+    else:
+        parsed = _extract_json_object(raw_out)
+    return ContextVerdictModel.model_validate(parsed)
+
+
 def call_anthropic_analyst(
     inputs: Dict[str, Any],
     api_key: str,
@@ -490,7 +615,7 @@ def call_anthropic_analyst(
     timeout_s: float = 4.5,
     http_post: Optional[Callable[..., Any]] = None,
 ) -> ContextVerdictModel:
-    """Call Anthropic Claude Messages API for structured pre-trade context analysis."""
+    """Call Anthropic Claude Messages API (only when explicitly opting into API-key billing)."""
     use_model = model or os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-20250514")
     payload = {
         "model": use_model,
@@ -523,50 +648,77 @@ def call_anthropic_analyst(
 
 
 class AsyncContextFilter:
-    """Non-blocking 60-second pre-trade context filter using Anthropic Claude when ANTHROPIC_API_KEY
-    is configured and falling back seamlessly to deterministic_context_analyst()."""
+    """Non-blocking pre-trade context filter supporting Claude Code Pro/Max CLI (`claude -p`, no API key),
+    optional Anthropic Messages API (`NIFTYBOT_LLM_BACKEND=api`), and deterministic fallback."""
 
     def __init__(
         self,
         refresh_interval_s: float = 60.0,
+        claude_code_refresh_s: float = 180.0,
         max_spread_pts: float = 2.5,
         http_post: Optional[Callable[..., Any]] = None,
+        claude_runner: Optional[Callable[..., Any]] = None,
+        claude_bin_fn: Optional[Callable[[Optional[Mapping[str, str]]], Optional[str]]] = None,
     ) -> None:
         self.refresh_interval_s = refresh_interval_s
+        self.claude_code_refresh_s = float(os.environ.get("NIFTYBOT_CLAUDE_REFRESH_S") or claude_code_refresh_s)
         self.max_spread_pts = max_spread_pts
         self.http_post = http_post
+        self.claude_runner = claude_runner
+        self.claude_bin_fn = claude_bin_fn
         self._lock = threading.Lock()
         self._latest: Optional[Dict[str, Any]] = None
         self._inflight = False
         self._last_eval_ts = 0.0
 
+    def _active_backend(self) -> Tuple[Literal["claude_code", "anthropic_api", "deterministic"], str]:
+        return resolve_llm_backend(
+            claude_bin_fn=self.claude_bin_fn,
+            has_claude_runner=self.claude_runner is not None,
+            has_http_post=self.http_post is not None,
+        )
+
     def evaluate_sync(self, inputs: Dict[str, Any], now_ts: Optional[float] = None) -> Dict[str, Any]:
         """Evaluate inputs synchronously (safe inside worker threads and unit tests)."""
         ts = now_ts if now_ts is not None else time.time()
         inp_hash = hashlib.sha256(json.dumps(inputs, sort_keys=True, default=str).encode()).hexdigest()[:12]
-        api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+        backend, target = self._active_backend()
         source = "deterministic_fallback"
         err_note = ""
 
-        if api_key:
+        if backend == "claude_code":
             try:
-                raw_v = call_anthropic_analyst(inputs, api_key=api_key, http_post=self.http_post)
+                raw_v = call_claude_code_analyst(inputs, claude_bin=target, runner=self.claude_runner)
+                verdict, overrides = enforce_context_hard_rules(raw_v, inputs, max_spread_pts=self.max_spread_pts)
+                source = "claude_code"
+            except Exception as exc:
+                err_note = str(exc)[:120]
+                log.warning("Claude Code CLI context filter fallback (%s)", err_note)
+                verdict, overrides = deterministic_context_analyst(inputs, max_spread_pts=self.max_spread_pts)
+        elif backend == "anthropic_api":
+            try:
+                raw_v = call_anthropic_analyst(inputs, api_key=target, http_post=self.http_post)
                 verdict, overrides = enforce_context_hard_rules(raw_v, inputs, max_spread_pts=self.max_spread_pts)
                 source = "anthropic_claude"
             except Exception as exc:
                 err_note = str(exc)[:120]
-                log.warning("Anthropic context filter fallback (%s)", err_note)
+                log.warning("Anthropic API context filter fallback (%s)", err_note)
                 verdict, overrides = deterministic_context_analyst(inputs, max_spread_pts=self.max_spread_pts)
         else:
             verdict, overrides = deterministic_context_analyst(inputs, max_spread_pts=self.max_spread_pts)
 
+        ttl_s = (
+            max(float(verdict.valid_for_seconds), self.claude_code_refresh_s + 30.0)
+            if source == "claude_code"
+            else float(verdict.valid_for_seconds)
+        )
         snap = verdict.model_dump()
         snap.update(
             {
                 "source": source,
                 "inputs_hash": inp_hash,
                 "evaluated_ts": round(ts, 2),
-                "expires_ts": round(ts + float(verdict.valid_for_seconds), 2),
+                "expires_ts": round(ts + ttl_s, 2),
                 "hard_rule_overrides": overrides,
                 "error": err_note,
             }
@@ -577,22 +729,20 @@ class AsyncContextFilter:
         return snap
 
     def maybe_refresh_async(self, inputs_fn: Callable[[], Dict[str, Any]], now_ts: Optional[float] = None) -> None:
-        """Trigger a background refresh if TTL expired or >= refresh_interval_s elapsed; never blocks caller."""
+        """Trigger a background refresh if TTL expired or interval elapsed; never blocks caller."""
         ts = now_ts if now_ts is not None else time.time()
-        api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+        backend, _ = self._active_backend()
+        interval = self.claude_code_refresh_s if backend == "claude_code" else self.refresh_interval_s
         with self._lock:
             if self._inflight:
                 return
-            due = self._latest is None or (ts - self._last_eval_ts) >= self.refresh_interval_s or ts >= self._latest.get("expires_ts", 0)
+            due = self._latest is None or (ts - self._last_eval_ts) >= interval or ts >= self._latest.get("expires_ts", 0)
             if not due:
                 return
-            if not api_key:
-                # Offline deterministic path takes <0.1ms — safe to compute inline with zero thread churn
-                pass
-            else:
+            if backend != "deterministic":
                 self._inflight = True
 
-        if not api_key:
+        if backend == "deterministic":
             try:
                 self.evaluate_sync(inputs_fn(), now_ts=ts)
             except Exception as exc:

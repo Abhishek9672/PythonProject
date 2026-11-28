@@ -267,7 +267,7 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
         contradicting_signals: [],
         reversal_risk: "LOW",
         news_impact: "supportive",
-        source: "anthropic_claude",
+        source: "claude_code",
         mode: "shadow",
       },
       tape: [{ t: "10:05:12", p: 25120, d: 4.5, src: "nse" }],
@@ -298,7 +298,7 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
         scalpAct={async () => {}}
       />,
     );
-    expect(wsHtml).toContain("Claude Analyst");
+    expect(wsHtml).toContain("Claude Code (Pro)");
     expect(wsHtml).toContain("Shadow A/B");
     expect(wsHtml).toContain("Stop −₹2,000");
     expect(wsHtml).toContain("Trail arms +₹2,150");

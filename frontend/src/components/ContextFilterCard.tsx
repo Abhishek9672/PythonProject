@@ -19,11 +19,18 @@ export function ContextFilterCard({ context }: ContextFilterCardProps) {
         ? "down"
         : "mut";
 
+  const sourceLabel =
+    context.source === "claude_code"
+      ? "Claude Code (Pro)"
+      : context.source === "anthropic_claude"
+        ? "Claude API"
+        : "Context Analyst";
+
   return (
     <div className="why-note tabular" data-testid="context-filter-card">
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 3 }}>
         <strong style={{ color: "var(--ink)" }}>
-          {context.source === "anthropic_claude" ? "Claude Analyst" : "Context Analyst"}:{" "}
+          {sourceLabel}:{" "}
           <span className={decCls}>{context.decision}</span>
         </strong>
         <span>
