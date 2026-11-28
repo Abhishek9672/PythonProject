@@ -178,6 +178,7 @@ class TestModernStackUpgrade(unittest.TestCase):
 
     def test_deployment_and_frontend_bundle_artifacts_exist(self) -> None:
         for rel in (
+            ".github/workflows/ci.yml",
             "pyproject.toml",
             "Dockerfile",
             "docker-compose.yml",
@@ -185,6 +186,7 @@ class TestModernStackUpgrade(unittest.TestCase):
             "deploy/systemd/niftybot-worker.service",
             "deploy/systemd/niftybot-worker.timer",
             "frontend/package.json",
+            "frontend/playwright.config.ts",
             "frontend/src/App.tsx",
             "frontend/src/gates.ts",
             "frontend/src/gates.test.ts",
@@ -195,6 +197,18 @@ class TestModernStackUpgrade(unittest.TestCase):
             "frontend/src/workspaces/QuantWorkspace.tsx",
         ):
             self.assertTrue((ROOT / rel).exists(), f"Missing {rel}")
+        ci_src = (ROOT / ".github/workflows/ci.yml").read_text()
+        for required_step in (
+            "ruff check",
+            "mypy",
+            "python -m unittest discover -s tests",
+            "npm --prefix frontend test",
+            "npm --prefix frontend run build",
+            "npm --prefix frontend run test:e2e",
+        ):
+            self.assertIn(required_step, ci_src)
+        pw_src = (ROOT / "frontend/playwright.config.ts").read_text()
+        self.assertIn("process.env.CI", pw_src)
         app_src = (ROOT / "frontend/src/App.tsx").read_text()
         chart_src = (ROOT / "frontend/src/components/PriceChart.tsx").read_text()
         self.assertLess(len(app_src.splitlines()), 400)

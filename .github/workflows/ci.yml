@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Python Lint, Typecheck & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - name: Install package and dev tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run Ruff linter on explicit-import modules & tests
+        run: |
+          ruff check \
+            niftybot/__init__.py \
+            niftybot/config.py \
+            niftybot/logs.py \
+            niftybot/indicators.py \
+            niftybot/docgen.py \
+            niftybot/watchdog.py \
+            niftybot/schemas.py \
+            niftybot/lakehouse.py \
+            niftybot/scheduler.py \
+            niftybot/api_server.py \
+            niftybot/worker_service.py \
+            tests/test_modern_stack.py \
+            tests/e2e_server.py
+
+      - name: Run Mypy static typecheck
+        run: mypy
+
+      - name: Run full Python unittest suite (0 skipped with FastAPI/DuckDB stack installed)
+        run: python -m unittest discover -s tests -v
+
+  frontend-and-e2e:
+    name: Frontend Vitest, Build & Playwright E2E
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Set up Python 3.11 for E2E API harness
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - name: Install Python backend & frontend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+          npm --prefix frontend ci
+
+      - name: TypeScript typecheck, Vitest unit tests & production Vite build
+        run: |
+          npm --prefix frontend run typecheck
+          npm --prefix frontend test
+          npm --prefix frontend run build
+
+      - name: Install Playwright Chromium browser
+        run: npx --prefix frontend playwright install --with-deps chromium
+
+      - name: Run Playwright E2E ticket safety flow
+        env:
+          CI: "true"
+        run: npm --prefix frontend run test:e2e
