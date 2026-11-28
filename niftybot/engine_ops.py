@@ -639,6 +639,3 @@ def try_acquire_lock(live: bool = False) -> bool:
         return True
     except SystemExit:
         return False
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

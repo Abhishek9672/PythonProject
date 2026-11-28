@@ -877,7 +877,9 @@ def persist_closed_scalp(
             old_df = pd.read_csv(trades_file)
             if "valid" not in old_df.columns and "entry_time" in old_df.columns:
                 old_df["valid"] = old_df["entry_time"].map(is_regular_session_timestamp).astype(int)
-            old_df.reindex(columns=cols).to_csv(trades_file, index=False)
+            tmp_tf = trades_file.with_name(f".{trades_file.name}.{os.getpid()}.tmp")
+            old_df.reindex(columns=cols).to_csv(tmp_tf, index=False)
+            os.replace(tmp_tf, trades_file)
     pd.DataFrame([row]).reindex(columns=cols).to_csv(
         trades_file, mode="a", header=not trades_file.exists(), index=False
     )
@@ -1120,6 +1122,3 @@ def s1_text(M: Dict[str, Any], R: Optional[Dict[str, Any]] = None) -> str:
             f"next 1 min up {R['next1']['p_up'] * 100:.0f}%, regime {R['regime']}, {R.get('latency_ms', 0)} ms)"
         )
     return "\n".join(lines)
-
-
-__all__ = [k for k in list(globals()) if not k.startswith("__")]

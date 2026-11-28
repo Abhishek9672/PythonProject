@@ -29,6 +29,7 @@ from .config import (
     today_ist,
     trade_costs,
 )
+from .indicators import norm_cdf
 from .logs import log
 from .signals import KNOWN_HOLIDAYS
 from .sizing import nifty_lot_size
@@ -654,10 +655,6 @@ LATENCY = LatencyTracker()
 # ---------------------------------------------------------------------------
 # 3. SELECTION-BIAS AUDIT: DEFLATED SHARPE, PBO & BLOCK BOOTSTRAP 95% CI
 # ---------------------------------------------------------------------------
-def _norm_cdf(x: float) -> float:
-    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
-
-
 def _norm_ppf(p: float) -> float:
     """Acklam rational approximation to standard normal inverse CDF."""
     p = min(max(float(p), 1e-9), 1.0 - 1e-9)
@@ -764,7 +761,7 @@ def s1_overfit_metrics(hold_tr: np.ndarray, dates: np.ndarray, grid: list[dict],
         denom = math.sqrt(max(1e-6, 1.0 - skew * sr_hat + ((kurt - 1.0) / 4.0) * (sr_hat ** 2)))
         dsr_z = (sr_hat - sr0) * math.sqrt(max(1, n_tr - 1)) / denom
         out["sr_per_trade"] = round(sr_hat, 4)
-        out["dsr_prob"] = round(_norm_cdf(dsr_z), 3)
+        out["dsr_prob"] = round(norm_cdf(dsr_z), 3)
 
     # 3) Day-Clustered Block Bootstrap 95% CI on net option pts/trade
     tr_days = np.array([dates[int(i)] for i in hold_tr[:, 0]])
@@ -1269,6 +1266,3 @@ def s1_sim_option_pnl(P: dict, spot_px: float, now: datetime, exit_reason: str |
         "option_pts": net_opt_pts,
         "exit_premium": round(prem_out, 2),
     }
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

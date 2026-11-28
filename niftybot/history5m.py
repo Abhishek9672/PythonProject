@@ -188,7 +188,14 @@ UPSTOX_INDEX_KEYS = {"^NSEI": "NSE_INDEX|Nifty 50", "^NSEBANK": "NSE_INDEX|Nifty
                      "^INDIAVIX": "NSE_INDEX|India VIX"}
 
 
-def upstox_candles_5m(key: str, start: date, end: date, getter=None, minutes: int = 5) -> pd.DataFrame:
+def upstox_candles_5m(
+    key: str,
+    start: date,
+    end: date,
+    getter=None,
+    minutes: int = 5,
+    include_volume: bool = False,
+) -> pd.DataFrame:
     """One request (<= 1 month for 1- or 5-min) to Upstox's public historical-candle API (data from Jan 2022).
     Set UPSTOX_ACCESS_TOKEN if Upstox ever starts asking for a login."""
     from urllib.parse import quote
@@ -207,11 +214,13 @@ def upstox_candles_5m(key: str, start: date, end: date, getter=None, minutes: in
         r.raise_for_status()
         js = r.json()
     rows = ((js or {}).get("data") or {}).get("candles") or []
+    cols = ["Open", "High", "Low", "Close", "Volume"] if include_volume else ["Open", "High", "Low", "Close"]
     if not rows:
-        return pd.DataFrame(columns=["Open", "High", "Low", "Close"])
-    d = pd.DataFrame([x[:5] for x in rows], columns=["t", "Open", "High", "Low", "Close"])
+        return pd.DataFrame(columns=cols)
+    n_take = 6 if include_volume else 5
+    d = pd.DataFrame([x[:n_take] for x in rows], columns=["t"] + cols)
     d.index = pd.to_datetime(d["t"], utc=True).dt.tz_convert(IST)
-    return d[["Open", "High", "Low", "Close"]].astype(float).sort_index()
+    return d[cols].astype(float).sort_index()
 
 
 def upstox_backfill_5m(years: float = 2.0, getter=None, pause: float = 0.35, minutes: int = 5) -> dict:
@@ -304,6 +313,3 @@ def m5_load(feed: DataFeed):
     for k in ("vix", "banknifty"):
         extra[k] = m5_clean_session(extra[k])
     return df, extra
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

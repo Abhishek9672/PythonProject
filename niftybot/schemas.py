@@ -18,7 +18,6 @@ class ScalpActionRequest(BaseModel):
         "toggle_trail",
         "practice_mode",
         "clear_manual",
-        "resume_watchdog",
     ]
     side: Optional[str] = None
     confirm_token: Optional[str] = None

@@ -15,6 +15,7 @@ import pandas as pd
 from .advisor import M5_OPTION_COST_EST
 from .config import BASE_DIR, CFG, IST, today_ist, trade_costs
 from .execdb import STOP_REQUESTED
+from .indicators import norm_cdf
 from .logs import log
 from .sizing import nifty_lot_size
 
@@ -59,20 +60,19 @@ def _parse_exp(s: str) -> date | None:
 
 def _bs_greeks(spot: float, strike: float, t_yr: float, r: float, iv_pct: float | None, kind: str) -> dict:
     """Exact Black-Scholes Greeks for live scalping risk & gamma/theta awareness."""
-    from math import erf, exp, log, pi, sqrt
+    from math import exp, log, pi, sqrt
     sigma = max((iv_pct or 13.0) / 100.0, 0.03)
     T = max(t_yr, 1.0 / (365.0 * 24.0 * 12.0))   # floor at 5 min on expiry afternoon
     sqT = sqrt(T)
     d1 = (log(max(spot, 1.0) / max(strike, 1.0)) + (r + 0.5 * sigma * sigma) * T) / (sigma * sqT)
     d2 = d1 - sigma * sqT
     nd1 = exp(-0.5 * d1 * d1) / sqrt(2.0 * pi)
-    N = lambda z: 0.5 * (1.0 + erf(z / sqrt(2.0)))  # noqa: E731
-    delta = N(d1) if kind == "CE" else N(d1) - 1.0
+    delta = norm_cdf(d1) if kind == "CE" else norm_cdf(d1) - 1.0
     gamma = nd1 / (spot * sigma * sqT)
     if kind == "CE":
-        theta_ann = -(spot * nd1 * sigma) / (2.0 * sqT) - r * strike * exp(-r * T) * N(d2)
+        theta_ann = -(spot * nd1 * sigma) / (2.0 * sqT) - r * strike * exp(-r * T) * norm_cdf(d2)
     else:
-        theta_ann = -(spot * nd1 * sigma) / (2.0 * sqT) + r * strike * exp(-r * T) * N(-d2)
+        theta_ann = -(spot * nd1 * sigma) / (2.0 * sqT) + r * strike * exp(-r * T) * norm_cdf(-d2)
     vega = spot * nd1 * sqT / 100.0
     # Trading hours theta decay rate (~6.25 market hrs / trading day, ~252 trading days)
     theta_hr = theta_ann / (252.0 * 6.25)
@@ -369,6 +369,3 @@ class OptionChainWatch:
     def start(self):
         threading.Thread(target=self.run, daemon=True, name="option-chain").start()
         return self
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

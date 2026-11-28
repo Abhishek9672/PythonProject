@@ -171,10 +171,13 @@ def run_worker_service(
         replace_existing=True,
     )
     sched.start()
+    bot = None
     try:
         bot = nb.Bot(live=live, broker=broker)
         bot.run(auto=auto)
     finally:
+        if bot is not None and getattr(bot, "db", None) is not None:
+            bot.db.close()
         sched.shutdown()
 
 

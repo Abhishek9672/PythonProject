@@ -25,7 +25,7 @@ from .config import (
     trade_costs,
 )
 from .data import DataFeed
-from .engine_ops import _BotOpsMixin, acquire_lock, try_acquire_lock  # noqa: F401
+from .engine_ops import _BotOpsMixin
 from .execdb import (
     Alerter,
     ExecDB,
@@ -467,9 +467,6 @@ class Bot(_BotOpsMixin):
                     if filled < pos.qty:
                         pos.qty -= filled
                         self.state.save()
-
-    def recover_orders(self):
-        self.resolve_orders()
 
     # ---- entries ------------------------------------------------------------
     def confirm(self, view: dict) -> dict:
@@ -926,6 +923,3 @@ class Bot(_BotOpsMixin):
                     self.alert(f"{op.name}: exit due ({reason}) but no price at all - will retry", "CRITICAL")
                     continue
                 self.close_option(op, px, reason + (" (priced by estimate - NSE quote missing)" if estimated else ""))
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

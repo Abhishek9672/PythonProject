@@ -285,6 +285,3 @@ def position_option_exit_fill(feed: DataFeed, op: "OptionPosition", exp: date,
     max_val = abs(float(short_k) - float(op.strike))
     net_exit = round(min(max_val, max(0.05, l_bid - s_ask)), 2)
     return net_exit, round(l_bid, 2), round(s_ask, 2)
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

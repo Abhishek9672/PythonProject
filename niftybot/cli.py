@@ -561,6 +561,3 @@ def main():
             sys.exit("Aborted.")
         tok_path = write_live_confirm_token(BASE_DIR, today=d_now)
         print(f"Created 1-day live confirmation token: {tok_path} (expires automatically tomorrow)")
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

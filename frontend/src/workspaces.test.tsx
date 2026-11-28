@@ -291,7 +291,7 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
         edgeProven={true}
         gates={gates}
         armed={null}
-        setArmed={() => {}}
+        cancelArm={() => {}}
         nowMs={1000}
         armManual={async () => {}}
         confirmManual={async () => {}}
@@ -316,7 +316,7 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
         edgeProven={true}
         gates={gates}
         armed={null}
-        setArmed={() => {}}
+        cancelArm={() => {}}
         nowMs={1000}
         armManual={async () => {}}
         confirmManual={async () => {}}

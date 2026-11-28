@@ -10,6 +10,7 @@ from .advisor import M5_VOTE_RULES, m5_history_analog, m5_option_call, m5_vote_r
 from .config import CFG, DECISIONS_FILE, IST
 from .data import DataFeed
 from .history5m import m5_load
+from .indicators import norm_cdf
 from .intraday_model import (
     M5_CORE,
     M5_EXTERNAL,
@@ -32,11 +33,6 @@ from .intraday_model import (
 )
 from .logs import log
 from .news import fetch_news, global_lines, global_snapshot, news_lines, news_summary
-
-
-def _phi(x: float) -> float:
-    from math import erf, sqrt
-    return 0.5 * (1 + erf(x / sqrt(2)))
 
 
 def m5_report(feed: DataFeed, now: datetime | None = None, ev_cache: dict | None = None,
@@ -283,7 +279,7 @@ def m5_struct(C: dict) -> dict:
             if left < 0.97:
                 sd_left = size[0] * 1.2533 * np.sqrt(left)
                 drift = (1 - 2 * p1) * size[0] * left
-                p1 = 1 - _phi((so_far + drift) / sd_left) if sd_left > 0 else float(so_far < 0)
+                p1 = 1 - norm_cdf((so_far + drift) / sd_left) if sd_left > 0 else float(so_far < 0)
                 start_pct, frac = so_far + drift, max(left, 1e-6)
             extra = {"price": round(fm[2], 2), "so_far_pct": round(so_far, 3), "left_s": int(left * 300)}
         S["horizons"].append({"key": "NOW", "window": f"{nx:%H:%M}-{nx + T(minutes=5):%H:%M}",
@@ -414,6 +410,3 @@ def m5_compact(C: dict) -> tuple[str, dict]:
     if S["news"].get("n"):
         row["news_tilt"] = S["news"]["tilt"]
     return m5_text(S), row
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

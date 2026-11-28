@@ -677,6 +677,3 @@ def s1_reconcile_text(R: dict) -> str:
         + (" -> " + ", ".join(f"{k}: {v}" for k, v in B["by_reason"].items()) if B["by_reason"] else ""),
     ]
     return "\n".join(lines)
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

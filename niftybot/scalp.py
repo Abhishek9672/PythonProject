@@ -1098,6 +1098,3 @@ def s1_practice_check(R: dict, view30: str | None = None, flow_label: str | None
             {"name": "spacing", "ok": gap is None or gap >= P["gap_min"],
              "detail": "first today" if gap is None else f"{gap:.0f} min since last"}]
     return {"ok": all(c["ok"] for c in checks), "side": side, "time": R["bar"], "mode": mode, "checks": checks}
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

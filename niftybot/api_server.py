@@ -344,8 +344,6 @@ def create_app(
         if not _verify_same_origin(request, hosts) or not _verify_csrf_token(x_token):
             return JSONResponse(status_code=403, content={"error": "forbidden"})
         nb = _nb()
-        if req.action == "resume_watchdog":
-            return JSONResponse(status_code=200, content=nb.resume_bot_watchdog())
         code, out = nb.dash_scalp_action(req.model_dump(exclude_none=True))
         return JSONResponse(status_code=code, content=json.loads(json.dumps(out, default=str)))
 
@@ -425,12 +423,6 @@ def create_app(
         dist_index = FRONTEND_DIST_DIR / "index.html"
         if dist_index.exists():
             return FileResponse(str(dist_index), media_type="text/html")
-        nb = _nb()
-        raw, _ = nb._html_bytes(accept_gzip=False)
-        return HTMLResponse(content=raw.decode("utf-8"))
-
-    @app.get("/legacy", response_model=None)
-    def serve_legacy_html() -> HTMLResponse:
         nb = _nb()
         raw, _ = nb._html_bytes(accept_gzip=False)
         return HTMLResponse(content=raw.decode("utf-8"))

@@ -78,7 +78,8 @@ def add_indicators(
     return df
 
 
-def _norm_cdf_bs(x: float) -> float:
+def norm_cdf(x: float) -> float:
+    """Standard normal cumulative distribution function Φ(x)."""
     return 0.5 * (1.0 + erf(x / sqrt(2.0)))
 
 
@@ -89,8 +90,8 @@ def bs_price(S: float, K: float, T: float, r: float, sigma: float, kind: str) ->
     d1 = (log(S / K) + (r + 0.5 * sigma ** 2) * T) / (sigma * sqrt(T))
     d2 = d1 - sigma * sqrt(T)
     if kind == "CE":
-        return S * _norm_cdf_bs(d1) - K * exp(-r * T) * _norm_cdf_bs(d2)
-    return K * exp(-r * T) * _norm_cdf_bs(-d2) - S * _norm_cdf_bs(-d1)
+        return S * norm_cdf(d1) - K * exp(-r * T) * norm_cdf(d2)
+    return K * exp(-r * T) * norm_cdf(-d2) - S * norm_cdf(-d1)
 
 
 def implied_vol(price: float, S: float, K: float, T: float, r: float, kind: str) -> Optional[float]:
@@ -120,5 +121,6 @@ __all__ = [
     "ema",
     "implied_vol",
     "macd",
+    "norm_cdf",
     "rsi",
 ]

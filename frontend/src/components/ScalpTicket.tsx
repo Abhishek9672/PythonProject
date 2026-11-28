@@ -2,7 +2,7 @@ import { fmtRs, fmtSgn, pnlCls, type GateCheckResult } from "../gates";
 import type { ArmedOrder, ScalpPosition, ScalpReading, ScalpState } from "../types";
 import { ContextFilterCard } from "./ContextFilterCard";
 
-export interface ScalpTicketProps {
+interface ScalpTicketProps {
   D: ScalpState | null | undefined;
   R: ScalpReading | null;
   C: ScalpReading | null;
@@ -11,7 +11,7 @@ export interface ScalpTicketProps {
   edgeProven: boolean;
   gates: GateCheckResult;
   armed: ArmedOrder | null;
-  setArmed: (a: ArmedOrder | null) => void;
+  cancelArm: () => void;
   nowMs: number;
   armManual: (side: "CALL" | "PUT") => Promise<void>;
   confirmManual: () => Promise<void>;
@@ -27,7 +27,7 @@ export function ScalpTicket({
   edgeProven,
   gates,
   armed,
-  setArmed,
+  cancelArm,
   nowMs,
   armManual,
   confirmManual,
@@ -147,7 +147,7 @@ export function ScalpTicket({
               <button className="btn call-btn" onClick={() => void confirmManual()}>
                 ✓ CONFIRM [Enter]
               </button>
-              <button className="btn" onClick={() => setArmed(null)}>
+              <button className="btn" onClick={cancelArm}>
                 ✕ Cancel [Esc]
               </button>
             </div>

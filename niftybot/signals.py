@@ -797,6 +797,3 @@ def scan_stocks(feed: DataFeed, data: dict[str, pd.DataFrame] | None = None) -> 
 
 def frac_needed(now: datetime) -> bool:
     return now.weekday() < 5 and CFG.market_open <= now.time() <= CFG.market_close
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

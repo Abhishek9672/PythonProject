@@ -116,6 +116,3 @@ def nifty_lot_size() -> int:
         log.warning("NIFTY lot size is %d per exchange data (config says %d) - using %d",
                     lot, CFG.options.lot_size, lot)
     return int(lot or CFG.options.lot_size)
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

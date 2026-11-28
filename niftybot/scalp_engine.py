@@ -27,7 +27,6 @@ from .config import (
 from .context_filter import (
     AsyncContextFilter,
     context_ab_summary,
-    detect_tick_reversal,  # noqa: F401
     evaluate_microstructure_gates,
     evaluate_ticket_gates,
     extract_engine_context_inputs,
@@ -35,7 +34,6 @@ from .context_filter import (
     persist_closed_scalp,
     resolve_context_filter_mode,
     rotate_csv_if_oversized,
-    s1_text,  # noqa: F401
 )
 from .execdb import ExecDB
 from .governance import (
@@ -1239,6 +1237,3 @@ class ScalpEngine:
                              "position": self.practice.status(self.last_px, (self.M or {}).get("delta", 0.5)),
                              "skipped": self.practice.last_skip},
                 "open": is_nse_trading_session(now)}
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

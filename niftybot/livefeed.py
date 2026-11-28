@@ -166,6 +166,3 @@ class LiveFeed:
         threading.Thread(target=self._stream, daemon=True, name="angel-stream").start()
         threading.Thread(target=self._poll, daemon=True, name="price-poll").start()
         return self
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

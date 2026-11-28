@@ -340,6 +340,3 @@ def m5_live_record(df5: pd.DataFrame) -> str | None:
         hit = ((m[col] >= 0.5) == (down == 1)).mean() * 100
         out.append(f"{lab}: {len(m)} live calls, right {hit:.0f}%")
     return ("LIVE record: " + " | ".join(out)) if out else None
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

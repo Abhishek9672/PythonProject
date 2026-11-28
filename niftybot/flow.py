@@ -624,6 +624,3 @@ def flow_test(cost: float | None = None, min_days: int = FLOW_TEST_DAYS) -> dict
                                      holdout_days=max(3, days // 3), folds=days, min_train=max(5, days // 3), fast=True)
     out["verdict"] = vol_verdict(out).replace("VOLUME", "MONEY FLOW")
     return out
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

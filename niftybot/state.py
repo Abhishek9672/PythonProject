@@ -329,6 +329,3 @@ class RiskManager:
         except _gov.RiskLockTimeoutError as exc:
             aid_err = uuid.uuid4().hex[:10]
             return Approval(aid_err, asset, symbol, qty, False, [str(exc)], time.time() + 5, stop_price=float(stop))
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

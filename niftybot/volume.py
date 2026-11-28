@@ -23,7 +23,7 @@ import numpy as np
 import pandas as pd
 
 from .config import BASE_DIR, IST, YF, today_ist
-from .history5m import HIST5_MAX_DAYS, hist5_load, m5_clean_session
+from .history5m import HIST5_MAX_DAYS, hist5_load, m5_clean_session, upstox_candles_5m
 from .intraday_model import M5_CORE, LogitModel, _logit, m5_calibrator, m5_features, m5_fit, m5_folds, m5_targets
 from .logs import log
 from .optionchain import measured_option_cost
@@ -87,32 +87,6 @@ def upstox_equity_keys(symbols=None, getter=None) -> dict:
     except Exception as e:
         log.info("Upstox instrument list unavailable (%s) - using built-in ISINs", e)
     return out
-
-
-def upstox_candles_v(key: str, start: date, end: date, getter=None, minutes: int = 5) -> pd.DataFrame:
-    """Like upstox_candles_5m but keeps volume."""
-    from urllib.parse import quote
-    url = (f"https://api.upstox.com/v3/historical-candle/{quote(key, safe='')}/minutes/{int(minutes)}/"
-           f"{end:%Y-%m-%d}/{start:%Y-%m-%d}")
-    if getter is not None:
-        js = getter(url)
-    else:
-        import requests
-        headers = {"Accept": "application/json"}
-        if os.getenv("UPSTOX_ACCESS_TOKEN"):
-            headers["Authorization"] = "Bearer " + os.getenv("UPSTOX_ACCESS_TOKEN")
-        r = requests.get(url, headers=headers, timeout=20)
-        if r.status_code in (401, 403):
-            raise PermissionError(f"Upstox wants a login (HTTP {r.status_code}) - set UPSTOX_ACCESS_TOKEN")
-        r.raise_for_status()
-        js = r.json()
-    rows = ((js or {}).get("data") or {}).get("candles") or []
-    cols = ["Open", "High", "Low", "Close", "Volume"]
-    if not rows:
-        return pd.DataFrame(columns=cols)
-    d = pd.DataFrame([x[:6] for x in rows], columns=["t"] + cols)
-    d.index = pd.to_datetime(d["t"], utc=True).dt.tz_convert(IST)
-    return d[cols].astype(float).sort_index()
 
 
 def vol_path(sym: str, minutes: int = 5) -> Path:
@@ -201,7 +175,7 @@ def vol_backfill(years: float = 5.0, minutes: int = 5, getter=None, pause: float
             saved = sum(x in have_days for x in wk) >= 0.8 * len(wk) if wk else True
             if not saved or t1 >= end - timedelta(days=3):          # months already saved are skipped
                 try:
-                    parts.append(upstox_candles_v(key, t0, t1, getter, minutes))
+                    parts.append(upstox_candles_5m(key, t0, t1, getter, minutes, include_volume=True))
                 except PermissionError:
                     raise
                 except Exception as e:
@@ -509,6 +483,3 @@ def vol_text(R: dict) -> str:
                 L.append(f"  {k:<15} {per:<10} {s['days']:>4} days  right {s['acc']:.1f}%  skill {s['skill_pct']:+.2f}%{money}")
     L.append("\nVERDICT  " + R["verdict"])
     return "\n".join(L)
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

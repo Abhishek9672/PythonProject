@@ -189,6 +189,3 @@ def global_lines(snap: list[dict]) -> list[str]:
     parts = [f"{g['name']} {g['m30']:+.2f}% (30m)" + (f", {g['m24']:+.2f}% (24h)" if g["m24"] is not None else "")
              for g in snap]
     return ["  GLOBAL NOW: " + "; ".join(parts)]
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

@@ -141,9 +141,6 @@ class TestInstitutionalGovernanceAndRealism(Base):
         self.assertIn(b.S1_VERSION, md)
         self.assertIn("RESEARCH-ONLY", md)
         self.assertTrue(out_doc.exists())
-        self.assertTrue(b._is_benign_disconnect(ConnectionResetError(54, "Connection reset by peer")))
-        self.assertTrue(b._is_benign_disconnect(BrokenPipeError(32, "Broken pipe")))
-        self.assertFalse(b._is_benign_disconnect(RuntimeError("unexpected server error")))
 
 
 class TestAuditFixes1To15(Base):

@@ -620,17 +620,6 @@ def compare_report(df: pd.DataFrame, bh_cagr: float | None = None) -> str:
     return "\n".join(lines)
 
 
-# kept for compatibility with older scripts
-def backtest(data, nifty_close=None, **kw):
-    trades, _ = portfolio_backtest(data, nifty_close if nifty_close is not None else
-                                   next(iter(data.values()))["Close"], **kw)
-    return trades
-
-
-def summarise(bt: pd.DataFrame, rc: RiskConfig = CFG.risk) -> str:
-    return fmt_metrics(bt_metrics(bt, pd.Series(dtype=float)))
-
-
 def score_check(decisions: Path, nifty_close: pd.Series) -> str:
     """Do live market scores actually predict the next day? (validates bull_score etc.)"""
     if not decisions.exists():
@@ -652,6 +641,3 @@ def score_check(decisions: Path, nifty_close: pd.Series) -> str:
         out.append(f"  {reg:<16} {len(g):>5}  {g.next_day_pct.mean():+8.2f}%   {(g.next_day_pct > 0).mean() * 100:5.0f}%")
     out.append("If BULLISH days are not clearly better than BEARISH ones, the thresholds are not working.")
     return "\n".join(out)
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

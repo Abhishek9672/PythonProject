@@ -1093,6 +1093,3 @@ class LiveScalpProtectionAdapter:
             self._audit("LIVE_SCALP_SL_CANCELLED", {"order_id": str(oid)})
         except Exception as exc:
             log.warning("Could not cancel resting NFO SL-L %s on close: %s", oid, exc)
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

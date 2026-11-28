@@ -188,7 +188,7 @@ def migrate_layout(root: Path | None = None) -> list[str]:
     return moved
 
 
-_MOVED = migrate_layout()
+migrate_layout()
 WEB_DIR.mkdir(exist_ok=True)
 STATE_FILE = BASE_DIR / "bot_state.json"
 TRADE_LOG = BASE_DIR / "trade_log.csv"
@@ -553,6 +553,3 @@ YF = {
     "dxy": "DX-Y.NYB",      # US dollar index
     "us10y": "^TNX",        # US 10-year yield
 }
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

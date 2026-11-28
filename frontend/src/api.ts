@@ -54,7 +54,7 @@ export async function postJson<T = Record<string, any>>(
   return { status: res.status, data };
 }
 
-export interface LiveTickInfo {
+interface LiveTickInfo {
   price: number | null;
   source: string;
   ts: number;

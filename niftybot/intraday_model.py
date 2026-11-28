@@ -652,6 +652,3 @@ def m5_verdict(ev: dict) -> str:
     if s < 2:
         return "SLIGHT skill on unseen days - small edge, often wrong"
     return "SOME skill on unseen days - still wrong often; never trade on it alone"
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

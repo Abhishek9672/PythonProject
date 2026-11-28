@@ -444,6 +444,3 @@ class DataFeed:
             return near(ds)
         log.info("%s: no results calendar available - skipping to be safe", name)
         return CFG.stock.results_unknown_skip
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

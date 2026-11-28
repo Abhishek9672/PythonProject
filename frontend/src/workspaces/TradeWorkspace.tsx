@@ -28,7 +28,7 @@ interface TradeWorkspaceProps {
   edgeProven: boolean;
   gates: GateCheckResult;
   armed: ArmedOrder | null;
-  setArmed: (a: ArmedOrder | null) => void;
+  cancelArm: () => void;
   nowMs: number;
   armManual: (side: "CALL" | "PUT") => Promise<void>;
   confirmManual: () => Promise<void>;
@@ -52,7 +52,7 @@ export function TradeWorkspace({
   edgeProven,
   gates,
   armed,
-  setArmed,
+  cancelArm,
   nowMs,
   armManual,
   confirmManual,
@@ -242,7 +242,7 @@ export function TradeWorkspace({
           edgeProven={edgeProven}
           gates={gates}
           armed={armed}
-          setArmed={setArmed}
+          cancelArm={cancelArm}
           nowMs={nowMs}
           armManual={armManual}
           confirmManual={confirmManual}

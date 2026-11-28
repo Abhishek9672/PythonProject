@@ -205,6 +205,3 @@ def overnight_text(ov: dict) -> str:
         lines.append(f"RISK     {r}")
     lines.append("Info only. Not investment advice. Overnight positions carry gap risk you can't stop out of.")
     return "\n".join(lines)
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

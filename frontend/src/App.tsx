@@ -118,6 +118,11 @@ export function App() {
     [showToast, token],
   );
 
+  const cancelArm = useCallback(() => {
+    setArmed(null);
+    if (token) void postJson("/api/scalp/action", { action: "cancel_arm" }, token);
+  }, [token]);
+
   const confirmManual = useCallback(async () => {
     if (!armed || !token || confirmingRef.current) return;
     confirmingRef.current = true;
@@ -195,11 +200,11 @@ export function App() {
         ev.preventDefault();
         void confirmManual();
       }
-      if (ev.key === "Escape" && armed) setArmed(null);
+      if (ev.key === "Escape" && armed) cancelArm();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [P, armManual, armed, confirmManual, gates.canArmCall, gates.canArmPut, scalpAct, tab]);
+  }, [P, armManual, armed, cancelArm, confirmManual, gates.canArmCall, gates.canArmPut, scalpAct, tab]);
 
   useEffect(() => {
     if (armed && nowMs > armed.expiresAtMs) setArmed(null);
@@ -343,7 +348,7 @@ export function App() {
               edgeProven={edgeProven}
               gates={gates}
               armed={armed}
-              setArmed={setArmed}
+              cancelArm={cancelArm}
               nowMs={nowMs}
               armManual={armManual}
               confirmManual={confirmManual}

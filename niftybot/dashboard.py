@@ -6,7 +6,6 @@ import gzip
 import json
 import math
 import os
-import socket
 import threading
 import time
 import uuid
@@ -64,18 +63,7 @@ from .portfolio_risk import portfolio_exposure, portfolio_risk_check, s1_log_blo
 from .signals import KNOWN_HOLIDAYS
 from .sizing import nifty_lot_size
 from .state import State
-from .watchdog import (  # noqa: F401
-    _BOT_WATCH_STATE,
-    BOT_MAX_RESTARTS,
-    BOT_RESTART_WINDOW_S,
-    BOT_STARTUP_GRACE_S,
-    _bot_lock_held,
-    handle_bot_watchdog_tick,
-    read_bot_heartbeat,
-    reset_bot_watchdog_state,
-    resume_bot_watchdog,
-    spawn_bot_process,
-)
+from .watchdog import _BOT_WATCH_STATE, read_bot_heartbeat
 
 if TYPE_CHECKING:
     from .flow import FlowWatch
@@ -93,7 +81,6 @@ _DASH = {"version": 0, "struct": None, "error": None, "status": "starting", "liv
          "overnight": None, "overnight_error": None, "bot": None, "history": None, "stale": False,
          "token": uuid.uuid4().hex}
 _DASH_LOCK = threading.Lock()
-_DASH_COND = threading.Condition()          # wakes the live (push) connections on every change
 _SCALP_WAKE = threading.Event()             # dedicated zero-contention wakeup for the 1-min scalper thread
 _TICK = {"price": None, "source": None, "t": 0.0, "seq": 0, "chg_tick": 0.0}
 _TICK_SSE = ""
@@ -106,18 +93,8 @@ _ACTIVE_LIVEFEED: "LiveFeed | None" = None
 _ACTIVE_CHAIN: "OptionChainWatch | None" = None
 _ACTIVE_FLOW: "FlowWatch | None" = None
 _WORKERS: dict[str, float] = {"dashboard": 0.0, "scalp": 0.0}
-_INCIDENT_STATE: dict[str, bool] = {"degraded": False, "drift_shadow": False}
+_INCIDENT_STATE: dict[str, bool] = {"degraded": False}
 _METRICS = {"sse_clients": 0, "scalp_ms": 0.0, "ticks": 0, "pushes": 0, "client_resets": 0}
-_BENIGN_NET_ERRS = (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, TimeoutError, socket.timeout, EOFError)
-
-
-def _is_benign_disconnect(exc: BaseException | None) -> bool:
-    """True when a browser drops an idle HTTP/1.1 keep-alive or SSE socket (TCP RST / EPIPE)."""
-    if exc is None:
-        return False
-    if isinstance(exc, _BENIGN_NET_ERRS):
-        return True
-    return isinstance(exc, OSError) and getattr(exc, "errno", None) in (32, 54, 57, 104)
 
 
 def _html_bytes(accept_gzip: bool = False) -> tuple[bytes, bool]:
@@ -144,8 +121,6 @@ def _dash_set(**kw):
         _DASH_JSON_GZ = gzip.compress(_DASH_JSON, compresslevel=5) if len(_DASH_JSON) > 1024 else b""
         _DASH_SSE = "event: state\ndata: " + _DASH_JSON.decode() + "\n\n"
         _METRICS["pushes"] += 1
-    with _DASH_COND:
-        _DASH_COND.notify_all()
 
 
 def _tick_set(price: float, source: str, ts: float | None = None):
@@ -161,8 +136,6 @@ def _tick_set(price: float, source: str, ts: float | None = None):
         _TICK_SSE = "event: tick\ndata: " + json.dumps(_TICK, separators=(",", ":")) + "\n\n"
         _METRICS["ticks"] += 1
     _SCALP_WAKE.set()
-    with _DASH_COND:
-        _DASH_COND.notify_all()
 
 
 _SCALP = {"seq": 0, "data": None}
@@ -183,8 +156,6 @@ def _scalp_set(data: dict):
         _SCALP_JSON_GZ = gzip.compress(_SCALP_JSON, compresslevel=5) if len(_SCALP_JSON) > 1024 else b""
         _SCALP_SSE = "event: scalp\ndata: " + _SCALP_JSON.decode() + "\n\n"
         _METRICS["pushes"] += 1
-    with _DASH_COND:
-        _DASH_COND.notify_all()
 
 
 def sse_scalp(last_s: int) -> tuple[list[str], int]:
@@ -687,6 +658,3 @@ def m5_watch(feed: DataFeed, detail: bool = False):
                 print(f"  5-min reading failed: {e}")
                 last_done = slot
         time.sleep(1)
-
-
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]
