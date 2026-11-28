@@ -1,11 +1,14 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { ContextFilterCard } from "./components/ContextFilterCard";
 import { RiskStrip } from "./components/RiskStrip";
+import { ScalpTicket } from "./components/ScalpTicket";
 import { evaluateTicketGates } from "./gates";
-import type { DashState, HealthData, LakehouseData, PortfolioExposure, ScalpState } from "./types";
+import type { DashState, HealthData, LakehouseData, PortfolioExposure, ScalpPosition, ScalpState } from "./types";
 import { OptionsWorkspace } from "./workspaces/OptionsWorkspace";
 import { QuantWorkspace } from "./workspaces/QuantWorkspace";
 import { SwingWorkspace } from "./workspaces/SwingWorkspace";
+import { TradeWorkspace } from "./workspaces/TradeWorkspace";
 
 const samplePortfolio: PortfolioExposure = {
   capital: 100000,
@@ -225,5 +228,106 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
     expect(html).toContain("+₹2,150");
     expect(html).toContain("scalp_trades.parquet");
     expect(html).toContain("+₹18,450");
+  });
+
+  it("renders TradeWorkspace, ContextFilterCard shadow/enforce badge, and live ₹2,000 trail gauge", () => {
+    const posUnarmed: ScalpPosition = {
+      kind: "signal",
+      side: "CALL",
+      entry_time: "2026-11-26 10:05:00",
+      entry: 25100,
+      target: 25140,
+      stop: 25080,
+      exit_by: "2026-11-26 10:20:00",
+      lots: 1,
+      premium: 145,
+      used: 9425,
+      risk_rs: 1400,
+      peak_net_rs: 1200,
+      rupee_trailed: false,
+      nifty_pts: 20,
+      option_pts: 9.2,
+      rs: 600,
+    };
+    const scalp: ScalpState = {
+      status: "ready",
+      open: true,
+      trail: true,
+      manual_cooldown_s: 0,
+      config_id: "s1-test",
+      history_days: 1200,
+      signal: null,
+      live: null,
+      position: posUnarmed,
+      context: {
+        decision: "BUY_CE",
+        confidence: 81,
+        regime: "TRENDING_UP",
+        confirming_signals: ["Above VWAP +26p"],
+        contradicting_signals: [],
+        reversal_risk: "LOW",
+        news_impact: "supportive",
+        source: "anthropic_claude",
+        mode: "shadow",
+      },
+      tape: [{ t: "10:05:12", p: 25120, d: 4.5, src: "nse" }],
+    };
+    const gates = evaluateTicketGates(scalp);
+    const wsHtml = renderToStaticMarkup(
+      <TradeWorkspace
+        D={scalp}
+        S={{ horizons: [] }}
+        R={null}
+        C={null}
+        P={posUnarmed}
+        M={{ ok: true }}
+        bars={[]}
+        chartTf="1m"
+        setChartTf={() => {}}
+        theme="dark"
+        livePrice={25120}
+        sseConnected={true}
+        sharedEq={101850}
+        edgeProven={true}
+        gates={gates}
+        armed={null}
+        setArmed={() => {}}
+        nowMs={1000}
+        armManual={async () => {}}
+        confirmManual={async () => {}}
+        scalpAct={async () => {}}
+      />,
+    );
+    expect(wsHtml).toContain("Claude Analyst");
+    expect(wsHtml).toContain("Shadow A/B");
+    expect(wsHtml).toContain("Stop −₹2,000");
+    expect(wsHtml).toContain("Trail arms +₹2,150");
+    expect(wsHtml).toContain("25120.00");
+
+    // Once peak_net_rs crosses +₹2,150 (e.g. +₹2,640), gauge locks >= +₹640 floor!
+    const posArmed: ScalpPosition = { ...posUnarmed, peak_net_rs: 2640, rupee_trailed: true, rs: 2400 };
+    const ticketArmedHtml = renderToStaticMarkup(
+      <ScalpTicket
+        D={scalp}
+        R={null}
+        C={null}
+        P={posArmed}
+        M={{ ok: true }}
+        edgeProven={true}
+        gates={gates}
+        armed={null}
+        setArmed={() => {}}
+        nowMs={1000}
+        armManual={async () => {}}
+        confirmManual={async () => {}}
+        scalpAct={async () => {}}
+      />,
+    );
+    expect(ticketArmedHtml).toContain("Locked ≥ +₹640");
+
+    const enforceCard = renderToStaticMarkup(
+      <ContextFilterCard context={{ ...scalp.context!, mode: "enforce" }} />,
+    );
+    expect(enforceCard).toContain("Enforcing");
   });
 });

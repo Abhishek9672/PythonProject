@@ -182,6 +182,7 @@ export interface ContextVerdict {
   invalidation?: string;
   valid_for_seconds?: number;
   source?: string;
+  mode?: string;
   expired?: boolean;
 }
 
