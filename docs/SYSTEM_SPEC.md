@@ -10,9 +10,9 @@
 | **Backend Tech Stack** | `FastAPI` + `Pydantic v2` + `APScheduler` + `DuckDB / ZSTD Parquet` (`uv` / `ruff` / `mypy`) |
 | **Frontend Tech Stack** | `React 18` + `TypeScript` + `Vite` + `Lightweight Charts` + `TanStack Query` (4 Workspaces) |
 | **Deployment Targets** | Multi-stage `Dockerfile` + `docker-compose.yml` + `systemd` (`niftybot-api` & `niftybot-worker` + `timer`) |
-| **Git Commit SHA** | `8582482d70` |
+| **Git Commit SHA** | `0a9b6ad4e5` |
 | **Scalper Model Version** | `s1-v3` |
-| **Production Config Fingerprint** | `s1-v3:production:8582482:aa204ae880` |
+| **Production Config Fingerprint** | `s1-v3:production:0a9b6ad:6c567e5409` |
 | **1-Minute Feature Count** | `68` strictly causal features |
 | **Discovered Automated Tests** | `282` unit & integration tests |
 | **Paper Capital & Lot Size** | `₹100,000` · Lot `65` |
