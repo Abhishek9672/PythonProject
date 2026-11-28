@@ -261,21 +261,40 @@ export function TradeWorkspace({
 
           <div className="gate-grid mono" id="ticketGates">
             {gates.list.map((g) => (
-              <span key={g.label} className={`gate-pill ${g.ok ? "ok" : "bad"}`}>
-                {g.ok ? "✓ " : "✗ "}
+              <span
+                key={g.id}
+                title={g.reason}
+                className={`gate-pill ${g.ok ? "ok" : g.blocks_manual === false ? "warn" : "bad"}`}
+              >
+                {g.ok ? "✓ " : g.blocks_manual === false ? "⚡ " : "✗ "}
                 {g.label}
               </span>
             ))}
           </div>
+          {!gates.canArm && gates.blockReason && (
+            <div className="mono mut" style={{ fontSize: 11, marginTop: 6 }} data-testid="ticket-block-reason">
+              Gate: {gates.blockReason}
+            </div>
+          )}
 
           <div className="order-row">
-            <button className="order-btn call" disabled={!gates.canArm} onClick={() => void armManual("CALL")}>
+            <button
+              className="order-btn call"
+              disabled={!gates.canArmCall}
+              title={gates.callReason || "Arm CALL order"}
+              onClick={() => void armManual("CALL")}
+            >
               <span>{!gates.sessionOk ? "MARKET CLOSED" : gates.cd > 0 ? `WAIT ${gates.cd}s` : "▲ ARM CALL"}</span>
               <span className="mono" style={{ fontSize: 10.5 }}>
                 {R ? `Win ${Math.round(R.sides.CALL.p_win * 100)}% · [C]` : "[C]"}
               </span>
             </button>
-            <button className="order-btn put" disabled={!gates.canArm} onClick={() => void armManual("PUT")}>
+            <button
+              className="order-btn put"
+              disabled={!gates.canArmPut}
+              title={gates.putReason || "Arm PUT order"}
+              onClick={() => void armManual("PUT")}
+            >
               <span>{!gates.sessionOk ? "MARKET CLOSED" : gates.cd > 0 ? `WAIT ${gates.cd}s` : "▼ ARM PUT"}</span>
               <span className="mono" style={{ fontSize: 10.5 }}>
                 {R ? `Win ${Math.round(R.sides.PUT.p_win * 100)}% · [P]` : "[P]"}

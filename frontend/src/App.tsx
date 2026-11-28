@@ -74,7 +74,7 @@ export function App() {
   const port = D?.portfolio || H?.portfolio;
 
   const spotPrice = liveTick.price ?? R?.price ?? S?.close ?? null;
-  const gates = useMemo(() => evaluateTicketGates(D, R, P, port), [D, R, P, port]);
+  const gates = useMemo(() => evaluateTicketGates(D), [D]);
 
   const armManual = useCallback(
     async (side: "CALL" | "PUT") => {
@@ -158,8 +158,8 @@ export function App() {
       if (k === "3") setTab("swing");
       if (k === "4") setTab("quant");
       if (tab !== "trade") return;
-      if (k === "c" && gates.canArm) void armManual("CALL");
-      if (k === "p" && gates.canArm) void armManual("PUT");
+      if (k === "c" && gates.canArmCall) void armManual("CALL");
+      if (k === "p" && gates.canArmPut) void armManual("PUT");
       if (k === "x" && P) void scalpAct({ action: "close" }, "Position flattened");
       if (ev.key === "Enter" && armed) void confirmManual();
       if (ev.key === "Escape" && armed) setArmed(null);
@@ -172,8 +172,9 @@ export function App() {
     if (armed && nowMs > armed.expiresAtMs) setArmed(null);
   }, [armed, nowMs]);
 
-  const cap = port?.capital || 100000;
-  const sharedEq = port?.portfolio_equity_rs ?? cap + (port?.net_today_rs || 0);
+  const cap = port?.capital ?? 0;
+  const sharedEq = port?.portfolio_equity_rs ?? (cap ? cap + (port?.net_today_rs || 0) : 0);
+  const lims = port?.limits;
   const edgeProven = Boolean(M?.ok && M?.gate?.ok);
   const degradedReasons = [
     ...(D?.feed_gate?.degraded ? D.feed_gate.reasons || [] : []),
@@ -255,19 +256,22 @@ export function App() {
         <div className="risk-cell">
           <span className="rk">Day Net / Cap</span>
           <span className={`rv ${pnlCls(port?.net_today_rs)}`}>
-            {fmtRs(port?.net_today_rs || 0)} / −₹{Math.round(cap * 0.02).toLocaleString("en-IN")}
+            {fmtRs(port?.net_today_rs || 0)} /{" "}
+            {lims ? `−₹${Math.round(lims.daily_loss_cap_rs).toLocaleString("en-IN")}` : "—"}
           </span>
         </div>
         <div className="risk-cell">
           <span className="rk">Open Risk (incl. Resv)</span>
           <span className="rv">
-            ₹{Math.round(port?.open_risk_rs || 0).toLocaleString("en-IN")} / ₹{Math.round(cap * 0.05).toLocaleString("en-IN")}
+            ₹{Math.round(port?.open_risk_rs || 0).toLocaleString("en-IN")} /{" "}
+            {lims ? `₹${Math.round(lims.max_open_risk_rs).toLocaleString("en-IN")}` : "—"}
           </span>
         </div>
         <div className="risk-cell">
           <span className="rk">Option Outlay</span>
           <span className="rv">
-            ₹{Math.round(port?.option_prem_rs || 0).toLocaleString("en-IN")} / ₹{Math.round(cap * 0.35).toLocaleString("en-IN")}
+            ₹{Math.round(port?.option_prem_rs || 0).toLocaleString("en-IN")} /{" "}
+            {lims ? `₹${Math.round(lims.max_option_prem_rs).toLocaleString("en-IN")}` : "—"}
           </span>
         </div>
         <div className="risk-cell">
@@ -339,7 +343,9 @@ export function App() {
       )}
 
       <footer className="app-footer mono">
-        <span>NIFTY 50 Pro Terminal · Paper Capital ₹1,00,000 · FastAPI + DuckDB/Parquet + React</span>
+        <span>
+          NIFTY 50 Pro Terminal · Capital {cap ? `₹${Math.round(cap).toLocaleString("en-IN")}` : "—"} · FastAPI + DuckDB/Parquet + React
+        </span>
         <span>
           Charts powered by{" "}
           <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">

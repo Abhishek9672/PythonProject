@@ -4116,6 +4116,49 @@ class TestPostUpgradeRound2(Base):
         finally:
             db.con.close()
 
+    def test_server_ticket_gates_include_all_8_checks_and_track_dynamic_cfg_limits(self):
+        now = dt.datetime(2026, 11, 26, 10, 30, 0, tzinfo=b.IST)
+        eng = b.ScalpEngine(b.DataFeed(), enforce_prod=False)
+        eng.on_tick(25000.0, "nse", now.timestamp())
+
+        st1 = eng.state(now)
+        tg1 = st1["ticket_gates"]
+        self.assertEqual(
+            [g["id"] for g in tg1["gates"]],
+            ["session", "feeds", "quote", "risk_budget", "kill_rules", "cooldown", "edge_quality", "drift"],
+        )
+        self.assertTrue(tg1["can_arm_call"])
+        self.assertTrue(tg1["can_arm_put"])
+
+        # Seed a Rs -1,200 loss today: allowed under default 2.0% of Rs 1,00,000 (-2,000),
+        # then tighten CFG.risk.daily_loss_limit_pct to 1.0% (-1,000) -> server ticket_gates immediately blocks!
+        base_row = {c: None for c in b.ScalpPaper.COLS}
+        pd.DataFrame([
+            base_row | {
+                "kind": "signal", "side": "CALL", "entry_time": "2026-11-26 09:50:00",
+                "exit_time": "2026-11-26 09:56:00", "regime": "UP", "option_pts": -12.0,
+                "lots": 1, "rs": -1200.0, "valid": 1,
+            },
+        ]).to_csv(b.S1_TRADES_FILE, index=False)
+
+        self.assertTrue(eng.state(now)["ticket_gates"]["can_arm_call"])
+        keep_dl = b.CFG.risk.daily_loss_limit_pct
+        try:
+            b.CFG.risk.daily_loss_limit_pct = 1.0
+            st2 = eng.state(now)
+            tg2 = st2["ticket_gates"]
+            self.assertEqual(st2["portfolio"]["limits"]["daily_loss_cap_rs"], 1000.0)
+            self.assertFalse(tg2["can_arm_call"])
+            self.assertFalse(tg2["can_arm_put"])
+            self.assertIn("1.0%", tg2["block_reason"])
+            # Exact parity with _manual_precheck
+            ok_pre, err_pre, _ = eng._manual_precheck("CALL", now)
+            self.assertEqual(tg2["can_arm_call"], ok_pre)
+            self.assertEqual(tg2["call_reason"], err_pre)
+        finally:
+            b.CFG.risk.daily_loss_limit_pct = keep_dl
+
+
 
 
 

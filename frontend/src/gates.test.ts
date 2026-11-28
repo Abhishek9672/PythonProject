@@ -1,32 +1,33 @@
 import { describe, expect, it } from "vitest";
 import { evaluateTicketGates, fmtRs, fmtSgn, isNoEdgeProbability } from "./gates";
-import type { PortfolioExposure, ScalpPosition, ScalpReading, ScalpState } from "./types";
+import type { ScalpState, ServerTicketGates } from "./types";
 
-function baseReading(): ScalpReading {
+function serverGates(overrides: Partial<ServerTicketGates> = {}): ServerTicketGates {
   return {
-    bar: "10:25",
-    price: 25000,
-    atr_pts: 12,
-    regime: "UP",
-    signal: "BUY CALL",
-    best: "CALL",
-    ev_best: 1.4,
-    ev_rs_lot: 91,
-    cost_pts: 2.0,
-    cost_src: "live option chain",
-    delta: 0.5,
-    conviction: 68,
-    next1: { p_up: 0.61, move_pts: 8 },
-    sides: {
-      CALL: { p_win: 0.58, ev: 1.4, exp_nifty_pts: 6.8 },
-      PUT: { p_win: 0.42, ev: -2.1, exp_nifty_pts: -0.2 },
-    },
-    setup: { hold: 10, target_pts: 36, stop_pts: 20 },
-    quote: { ok: true, bid: 180, ask: 181, spread_pts: 1.0 },
+    gates: [
+      { id: "session", label: "Session 09:20–15:10", ok: true, blocks_manual: true, reason: "09:20–15:10 IST active" },
+      { id: "feeds", label: "Feeds Fresh", ok: true, blocks_manual: true, reason: "Spot, chain & flow fresh" },
+      { id: "quote", label: "Quote & Spread", ok: true, blocks_manual: true, reason: "Spread 1.0p ok" },
+      { id: "risk_budget", label: "Shared Risk Budget", ok: true, blocks_manual: true, reason: "Within daily & open risk caps" },
+      { id: "kill_rules", label: "Kill Rules & Locks", ok: true, blocks_manual: true, reason: "No kill rule triggered" },
+      { id: "cooldown", label: "No Cooldown", ok: true, blocks_manual: true, reason: "No cooldown & flat book" },
+      { id: "edge_quality", label: "Edge & Quality", ok: true, blocks_manual: false, reason: "Live EV +1.40p vs +0.50p" },
+      { id: "drift", label: "Drift Monitor", ok: true, blocks_manual: false, reason: "Within bounds" },
+    ],
+    can_arm: true,
+    can_arm_call: true,
+    can_arm_put: true,
+    call_reason: "",
+    put_reason: "",
+    block_reason: "",
+    session_ok: true,
+    feed_ok: true,
+    cooldown_s: 0,
+    ...overrides,
   };
 }
 
-function baseState(): ScalpState {
+function baseState(tg?: ServerTicketGates): ScalpState {
   return {
     status: "ready",
     open: true,
@@ -34,70 +35,57 @@ function baseState(): ScalpState {
     manual_cooldown_s: 0,
     config_id: "s1-v3",
     history_days: 1200,
-    signal: baseReading(),
-    live: baseReading(),
+    signal: null,
+    live: null,
     position: null,
-    feed_gate: { ok: true },
-    model: { ok: true, gate: { ok: false, why: "shadow" } },
+    ticket_gates: tg,
   };
 }
 
-function basePortfolio(): PortfolioExposure {
-  return {
-    capital: 100000,
-    lot_size: 65,
-    ledger_ok: true,
-    net_today_rs: -400,
-    open_risk_rs: 0,
-    option_prem_rs: 0,
-    call_exposure_count: 0,
-    put_exposure_count: 0,
-    books: {},
-  };
-}
+describe("Server-Authoritative Ticket Gate Projection & Edge Honesty", () => {
+  it("defaults fail-closed before server ticket_gates snapshot arrives", () => {
+    const res = evaluateTicketGates(baseState(undefined));
+    expect(res.canArm).toBe(false);
+    expect(res.canArmCall).toBe(false);
+    expect(res.canArmPut).toBe(false);
+    expect(res.list).toHaveLength(0);
+    expect(res.blockReason).toContain("Waiting");
+  });
 
-describe("Ticket Gate Checklist & Edge Honesty", () => {
-  it("enables manual arming only when all 5 pre-trade gates and model readiness pass", () => {
-    const D = baseState();
-    const R = baseReading();
-    const port = basePortfolio();
-    const res = evaluateTicketGates(D, R, null, port);
+  it("projects all 8 server-evaluated gates and per-side arming flags without client math", () => {
+    const res = evaluateTicketGates(baseState(serverGates()));
     expect(res.canArm).toBe(true);
-    expect(res.list.every((g) => g.ok)).toBe(true);
+    expect(res.canArmCall).toBe(true);
+    expect(res.canArmPut).toBe(true);
+    expect(res.list).toHaveLength(8);
+    expect(res.list.map((g) => g.id)).toEqual([
+      "session",
+      "feeds",
+      "quote",
+      "risk_budget",
+      "kill_rules",
+      "cooldown",
+      "edge_quality",
+      "drift",
+    ]);
   });
 
-  it("locks arming outside session hours, on stale feeds, wide spreads, cooldown, or open position", () => {
-    const R = baseReading();
-    const port = basePortfolio();
-
-    // Closed session
-    expect(evaluateTicketGates({ ...baseState(), open: false }, R, null, port).canArm).toBe(false);
-
-    // Stale feed
-    expect(
-      evaluateTicketGates({ ...baseState(), feed_gate: { ok: false, reasons: ["NSE stale"] } }, R, null, port).canArm,
-    ).toBe(false);
-
-    // Rejected option spread
-    expect(
-      evaluateTicketGates(baseState(), { ...R, quote: { ok: false, reason: "wide spread" } }, null, port).canArm,
-    ).toBe(false);
-
-    // Cooldown active
-    const cdRes = evaluateTicketGates({ ...baseState(), manual_cooldown_s: 42 }, R, null, port);
-    expect(cdRes.canArm).toBe(false);
-    expect(cdRes.list[4].label).toContain("42s");
-
-    // Position already open
-    const openPos = { side: "CALL", kind: "manual", entry: 25000 } as ScalpPosition;
-    expect(evaluateTicketGates(baseState(), R, openPos, port).canArm).toBe(false);
-  });
-
-  it("locks arming fail-closed when cross-book ledger is unreadable or 2% daily loss cap is hit", () => {
-    const D = baseState();
-    const R = baseReading();
-    expect(evaluateTicketGates(D, R, null, { ...basePortfolio(), ledger_ok: false }).canArm).toBe(false);
-    expect(evaluateTicketGates(D, R, null, { ...basePortfolio(), net_today_rs: -2000 }).canArm).toBe(false);
+  it("reflects per-side directional or spread blocks directly from server reasons", () => {
+    const res = evaluateTicketGates(
+      baseState(
+        serverGates({
+          can_arm: true,
+          can_arm_call: false,
+          can_arm_put: true,
+          call_reason: "directional concentration: already holding 2 CALL position(s) across books",
+          put_reason: "",
+        }),
+      ),
+    );
+    expect(res.canArm).toBe(true);
+    expect(res.canArmCall).toBe(false);
+    expect(res.canArmPut).toBe(true);
+    expect(res.callReason).toContain("directional concentration");
   });
 
   it("labels ~50/50 probabilities as No edge and formats Indian rupee P&L cleanly", () => {

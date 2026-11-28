@@ -1494,9 +1494,21 @@ class SharedRiskBudget:
             used_exec = sum(v.get("used_rs", v.get("option_prem_rs", 0.0)) for v in exec_books) + res_val
             dirs = [d for v in exec_books for d in v.get("directions", ())] + res_dirs
 
+            daily_pct_lim = min(float(PROD_SCALP_CONFIG["portfolio_daily_loss_pct"]), float(CFG.risk.daily_loss_limit_pct))
+            open_pct_lim = min(float(PROD_SCALP_CONFIG["portfolio_max_open_risk_pct"]), float(CFG.risk.max_open_risk_pct))
+            opt_pct_lim = float(PROD_SCALP_CONFIG["portfolio_max_option_prem_pct"])
+
             return {
                 "capital": cap,
                 "lot_size": lot,
+                "limits": {
+                    "daily_loss_pct": daily_pct_lim,
+                    "daily_loss_cap_rs": round(cap * daily_pct_lim / 100.0, 0),
+                    "max_open_risk_pct": open_pct_lim,
+                    "max_open_risk_rs": round(cap * open_pct_lim / 100.0, 0),
+                    "max_option_prem_pct": opt_pct_lim,
+                    "max_option_prem_rs": round(cap * opt_pct_lim / 100.0, 0),
+                },
                 "ledger_ok": len(ledger_errors) == 0,
                 "ledger_errors": ledger_errors,
                 "stale_open_scalp": stale_open_scalp,
@@ -1522,9 +1534,9 @@ class SharedRiskBudget:
 
     def check_entry(self, side: str, add_risk_rs: float, add_prem_rs: float,
                     scalp_engine=None, cfg=None, day: date | None = None,
-                    book: str = "scalp") -> dict:
+                    book: str = "scalp", acquire_lock: bool = True) -> dict:
         try:
-            lock_ctx = cross_process_risk_lock()
+            lock_ctx = cross_process_risk_lock() if acquire_lock else contextlib.nullcontext()
         except RiskLockTimeoutError as e:
             return {"ok": False, "reasons": [str(e)], "exposure": {}}
         try:
@@ -1564,7 +1576,8 @@ class SharedRiskBudget:
                     reasons.append(f"directional concentration: already holding {dir_cnt} {side} position(s) across books")
 
                 ok = len(reasons) == 0
-                self.record_decision(book, side, ok, add_risk_rs, add_prem_rs)
+                if acquire_lock:
+                    self.record_decision(book, side, ok, add_risk_rs, add_prem_rs)
                 return {"ok": ok, "reasons": reasons, "exposure": exp}
         except RiskLockTimeoutError as e:
             return {"ok": False, "reasons": [str(e)], "exposure": {}}
@@ -1581,10 +1594,10 @@ def portfolio_exposure(scalp_engine=None, day: date | None = None) -> dict:
 
 def portfolio_risk_check(side: str, add_risk_rs: float, add_prem_rs: float,
                          scalp_engine=None, cfg=None, day: date | None = None,
-                         book: str = "scalp") -> dict:
+                         book: str = "scalp", acquire_lock: bool = True) -> dict:
     """Enforce portfolio-level loss, open-risk, option-premium, and directional concentration limits."""
     return RISK_BUDGET.check_entry(side, add_risk_rs, add_prem_rs, scalp_engine=scalp_engine,
-                                   cfg=cfg, day=day, book=book)
+                                   cfg=cfg, day=day, book=book, acquire_lock=acquire_lock)
 
 
 # ---------------------------------------------------------------------------

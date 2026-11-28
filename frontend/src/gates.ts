@@ -1,4 +1,4 @@
-import type { PortfolioExposure, ScalpPosition, ScalpReading, ScalpState } from "./types";
+import type { ScalpState, ServerTicketGateItem } from "./types";
 
 export function fmtRs(n: number | null | undefined): string {
   if (n === null || n === undefined || Number.isNaN(Number(n))) return "—";
@@ -23,38 +23,49 @@ export function isNoEdgeProbability(probPct: number, bandPct = 2): boolean {
 }
 
 export interface GateCheckResult {
-  list: Array<{ label: string; ok: boolean }>;
+  list: ServerTicketGateItem[];
   canArm: boolean;
+  canArmCall: boolean;
+  canArmPut: boolean;
   sessionOk: boolean;
   feedOk: boolean;
-  quoteOk: boolean;
-  riskOk: boolean;
   cd: number;
+  blockReason: string;
+  callReason: string;
+  putReason: string;
 }
 
-export function evaluateTicketGates(
-  D: ScalpState | null | undefined,
-  R: ScalpReading | null | undefined,
-  P: ScalpPosition | null | undefined,
-  port: PortfolioExposure | null | undefined,
-): GateCheckResult {
-  const sessionOk = Boolean(D?.open);
-  const feedOk = sessionOk && !(D?.feed_gate && !D.feed_gate.ok);
-  const quoteOk = sessionOk && Boolean(R && (!R.quote || R.quote.ok));
-  const cap = port?.capital || 100000;
-  const riskOk =
-    port?.ledger_ok !== false &&
-    (port?.net_today_rs === undefined || port.net_today_rs > -cap * 0.02);
-  const cd = D?.manual_cooldown_s || 0;
-  const cdOk = cd <= 0;
-  const list: Array<{ label: string; ok: boolean }> = [
-    { label: "Session 09:20–15:10", ok: sessionOk },
-    { label: "Feeds Fresh", ok: feedOk },
-    { label: "Quote & Spread", ok: quoteOk },
-    { label: "Shared Risk", ok: riskOk },
-    { label: cd > 0 ? `Cooldown ${cd}s` : "No Cooldown", ok: cdOk },
-  ];
-  const modelOk = Boolean(D?.model?.ok);
-  const canArm = !P && modelOk && list.every((g) => g.ok);
-  return { list, canArm, sessionOk, feedOk, quoteOk, riskOk, cd };
+/**
+ * Pure presentation projection of the backend-authoritative `D.ticket_gates` payload.
+ * Never recomputes risk thresholds or hardcodes capital/percentages in the browser;
+ * defaults fail-closed while the initial server snapshot is loading.
+ */
+export function evaluateTicketGates(D: ScalpState | null | undefined): GateCheckResult {
+  const tg = D?.ticket_gates;
+  if (!tg) {
+    return {
+      list: [],
+      canArm: false,
+      canArmCall: false,
+      canArmPut: false,
+      sessionOk: false,
+      feedOk: false,
+      cd: D?.manual_cooldown_s || 0,
+      blockReason: "Waiting for server gate snapshot…",
+      callReason: "Waiting for server gate snapshot…",
+      putReason: "Waiting for server gate snapshot…",
+    };
+  }
+  return {
+    list: tg.gates || [],
+    canArm: Boolean(tg.can_arm),
+    canArmCall: Boolean(tg.can_arm_call),
+    canArmPut: Boolean(tg.can_arm_put),
+    sessionOk: Boolean(tg.session_ok),
+    feedOk: Boolean(tg.feed_ok),
+    cd: Number(tg.cooldown_s || 0),
+    blockReason: tg.block_reason || "",
+    callReason: tg.call_reason || "",
+    putReason: tg.put_reason || "",
+  };
 }

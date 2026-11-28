@@ -24,9 +24,19 @@ export interface BookExposure {
   stale_open_pos?: boolean;
 }
 
+export interface PortfolioLimits {
+  daily_loss_pct: number;
+  daily_loss_cap_rs: number;
+  max_open_risk_pct: number;
+  max_open_risk_rs: number;
+  max_option_prem_pct: number;
+  max_option_prem_rs: number;
+}
+
 export interface PortfolioExposure {
   capital: number;
   lot_size: number;
+  limits?: PortfolioLimits;
   ledger_ok?: boolean;
   ledger_errors?: string[];
   stale_open_scalp?: boolean;
@@ -138,6 +148,27 @@ export interface ArmedOrder {
   expiresAtMs: number;
 }
 
+export interface ServerTicketGateItem {
+  id: string;
+  label: string;
+  ok: boolean;
+  blocks_manual: boolean;
+  reason: string;
+}
+
+export interface ServerTicketGates {
+  gates: ServerTicketGateItem[];
+  can_arm: boolean;
+  can_arm_call: boolean;
+  can_arm_put: boolean;
+  call_reason: string;
+  put_reason: string;
+  block_reason: string;
+  session_ok: boolean;
+  feed_ok: boolean;
+  cooldown_s: number;
+}
+
 export interface ScalpState {
   status: string;
   open: boolean;
@@ -150,6 +181,7 @@ export interface ScalpState {
   live: ScalpReading | null;
   position: ScalpPosition | null;
   portfolio?: PortfolioExposure;
+  ticket_gates?: ServerTicketGates;
   feed_gate?: {
     ok: boolean;
     degraded?: boolean;

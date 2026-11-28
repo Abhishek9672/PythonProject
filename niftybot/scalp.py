@@ -1769,17 +1769,17 @@ class ScalpEngine:
             })
         return R
 
-    def _manual_precheck(self, side: str, now: datetime) -> tuple[bool, str, dict]:
+    def _manual_precheck(self, side: str, now: datetime, acquire_lock: bool = True) -> tuple[bool, str, dict]:
         """Enforce every safety gate on manual paper ticket: fresh data, valid ATM quote & max spread,
         cooldown spacing, account sizing, entry circuit-breaker, and cross-book portfolio limits."""
         if side not in ("CALL", "PUT"):
             return False, "side must be CALL or PUT", {}
         if self.paper.pos is not None:
-            return False, "a scalp position is already open - flatten it first", {}
+            return False, "a scalp position is already open - flatten it first", {"reason_code": "open_position"}
         R = self.live_R or self.conf_R
         px = self.last_px or (R and R.get("price"))
         if not px:
-            return False, "waiting for live Nifty price", {}
+            return False, "waiting for live Nifty price", {"reason_code": "no_price"}
 
         need_chain = bool(self.chain is not None or self.enforce_prod)
         oc_pub = self.chain.public() if self.chain is not None else None
@@ -1787,7 +1787,7 @@ class ScalpEngine:
         now_ep = now.timestamp()
 
         if not is_nse_trading_session(now, SCALP_ENTRY_START, SCALP_ENTRY_END):
-            return False, "market closed, holiday, or outside 09:20-15:10 IST unified trading window", {}
+            return False, "market closed, holiday, or outside 09:20-15:10 IST unified trading window", {"reason_code": "session_closed"}
 
         feed_g = s1_feed_gate(now, self.last_tick_ts or None, self.last_tick_src, oc_pub, fl_pub,
                               enforce_chain=need_chain)
@@ -1826,11 +1826,157 @@ class ScalpEngine:
         if not sz["lots"]:
             return False, sz["skip"] or "position size 0 lots under risk cap", {"reason_code": "sizing"}
 
-        port_g = portfolio_risk_check(side, sz["risk_rs"], sz["used"], self, day=now.date())
+        port_g = portfolio_risk_check(side, sz["risk_rs"], sz["used"], self, day=now.date(),
+                                      acquire_lock=acquire_lock)
         if not port_g["ok"]:
             return False, "; ".join(port_g["reasons"]), {"reason_code": "portfolio_risk"}
 
         return True, "", {"base_R": base_R, "prem": prem, "sz": sz, "quote": quote_g, "oc_pub": oc_pub}
+
+    def build_ticket_gates(self, now: datetime, feed_g: dict | None = None,
+                           port_exp: dict | None = None, oc_pub: dict | None = None) -> dict:
+        """Authoritative server-evaluated gate checklist for the UI order ticket.
+        Eliminates client-side gate formulas and hardcoded risk/capital constants."""
+        need_chain = bool(self.chain is not None or self.enforce_prod)
+        oc = oc_pub if oc_pub is not None else (self.chain.public() if self.chain is not None else None)
+        fl = self.flow.public() if self.flow is not None else None
+        fg = feed_g if feed_g is not None else s1_feed_gate(
+            now, self.last_tick_ts or None, self.last_tick_src, oc, fl, enforce_chain=need_chain
+        )
+        exp = port_exp if port_exp is not None else portfolio_exposure(self, day=now.date())
+        R = self.live_R or self.conf_R
+        px = self.last_px or (R and R.get("price"))
+        now_ep = now.timestamp()
+
+        session_ok = bool(is_nse_trading_session(now, SCALP_ENTRY_START, SCALP_ENTRY_END))
+        session_reason = (
+            "09:20–15:10 IST unified trading session active"
+            if session_ok
+            else "Outside 09:20–15:10 IST, weekend, or NSE holiday"
+        )
+
+        spot_stale = bool(
+            need_chain and self.last_tick_ts and (now_ep - self.last_tick_ts) > PROD_SCALP_CONFIG["max_spot_age_s"]
+        )
+        feed_ok = bool(px) and bool(fg.get("ok")) and not spot_stale
+        if not px:
+            feed_reason = "Waiting for live Nifty spot tick"
+        elif not fg.get("ok"):
+            feed_reason = "; ".join(fg.get("reasons") or ["Feed stale"])
+        elif spot_stale:
+            feed_reason = f"Spot tick stale ({now_ep - self.last_tick_ts:.1f}s > {PROD_SCALP_CONFIG['max_spot_age_s']}s)"
+        else:
+            feed_reason = "Spot, option chain & money flow fresh"
+
+        model_cost = float((self.M or {}).get("cost_pts") or (R or {}).get("cost_pts") or s1_cost_pts())
+        pref_side = str((R or {}).get("best") or "CALL")
+        q_pref = s1_quote_gate(oc, pref_side, model_cost, now) if need_chain else {"ok": True, "reason": "Quote check ok"}
+        quote_ok = bool(q_pref.get("ok"))
+        quote_reason = (
+            f"ATM {q_pref.get('strike', '')} {q_pref.get('leg', pref_side)} spread {q_pref.get('spread_pts', 0)}p ok".strip()
+            if quote_ok
+            else str(q_pref.get("reason") or "Option quote unavailable or spread too wide")
+        )
+
+        kill_chk = evaluate_book_kill_rules("scalp", M=self.M)
+        kill_reasons: list[str] = []
+        if KILL_FILE.exists():
+            kill_reasons.append("Global KILL SWITCH active")
+        if RISK_LOCK_FILE.exists():
+            kill_reasons.append("Global RISK LOCK active")
+        if kill_chk.get("killed"):
+            kill_reasons.extend(kill_chk.get("reasons") or [])
+        kill_ok = len(kill_reasons) == 0
+        kill_reason = "No kill switch, risk lock, or book kill rule triggered" if kill_ok else "; ".join(kill_reasons)
+
+        guard_err = self.paper.entry_guard(now)
+        stop_pts = float(((R or {}).get("setup") or {}).get("stop_pts", 18.0))
+        live_cost = float((q_pref or {}).get("live_cost_pts") or (R or {}).get("live_cost_pts") or model_cost)
+        prem_est = (q_pref or {}).get("ask") or ((oc or {}).get("ce" if pref_side == "CALL" else "pe") if oc and not oc.get("cached") else None)
+        sz_est = s1_size(stop_pts, live_cost, prem_est, delta=self._live_delta(pref_side))
+        port_chk = portfolio_risk_check(
+            pref_side, sz_est["risk_rs"], sz_est["used"], self, day=now.date(), acquire_lock=False
+        )
+        risk_reasons: list[str] = []
+        if guard_err:
+            risk_reasons.append(guard_err)
+        if not sz_est["lots"]:
+            risk_reasons.append(sz_est["skip"] or "0 lots under risk cap")
+        for pr in port_chk.get("reasons") or []:
+            if pr not in kill_reasons and "kill switch" not in pr.lower() and "risk lock" not in pr.lower():
+                risk_reasons.append(pr)
+        risk_ok = len(risk_reasons) == 0 and bool(exp.get("ledger_ok", True))
+        lims = exp.get("limits") or {}
+        risk_reason = (
+            f"Day net ₹{exp.get('net_today_rs', 0):,.0f} vs −₹{lims.get('daily_loss_cap_rs', 0):,.0f} ({lims.get('daily_loss_pct', 2.0)}%) cap"
+            if risk_ok
+            else "; ".join(risk_reasons or exp.get("ledger_errors") or ["Risk cap breached"])
+        )
+
+        cd_left = (
+            max(0, int(math.ceil(PROD_SCALP_CONFIG["manual_cooldown_s"] - (now_ep - self.last_manual_ts))))
+            if self.last_manual_ts > 0
+            else 0
+        )
+        pos_open = self.paper.pos is not None
+        cd_ok = cd_left <= 0 and not pos_open
+        if pos_open:
+            cd_reason = "Scalp position already open — flatten first"
+        elif cd_left > 0:
+            cd_reason = f"Manual cooldown active ({cd_left}s left)"
+        else:
+            cd_reason = "No manual cooldown & flat book"
+
+        thr = float((self.M or {}).get("thr", 0.0))
+        ev_live = float((R or {}).get("ev_live", (R or {}).get("ev_best", -99.0))) if R else None
+        qual = (R or {}).get("quality") or {}
+        qual_ok = bool(qual.get("ok", True)) if R else False
+        edge_ok = bool(R is not None and ev_live is not None and ev_live >= thr and qual_ok)
+        if R is None:
+            edge_reason = "Waiting for model bar reading"
+        else:
+            q_txt = f", Quality {qual.get('score', '—')}/{qual.get('min_score', PROD_SCALP_CONFIG['min_quality_score'])}" if qual else ""
+            edge_reason = f"Live EV {ev_live:+.2f}p vs {thr:+.2f}p hurdle{q_txt}"
+
+        drift_eval = self.drift.last_eval or (R or {}).get("drift") or {}
+        drift_ok = not bool(drift_eval.get("shadow_active"))
+        drift_reason = (
+            "Feature, cost & EV distributions within bounds"
+            if drift_ok
+            else "; ".join(drift_eval.get("reasons") or ["Drift shadow active"])
+        )
+
+        can_call, call_err, _ = self._manual_precheck("CALL", now, acquire_lock=False)
+        can_put, put_err, _ = self._manual_precheck("PUT", now, acquire_lock=False)
+
+        gates = [
+            {"id": "session", "label": "Session 09:20–15:10", "ok": session_ok, "blocks_manual": True, "reason": session_reason},
+            {"id": "feeds", "label": "Feeds Fresh", "ok": feed_ok, "blocks_manual": True, "reason": feed_reason},
+            {"id": "quote", "label": "Quote & Spread", "ok": quote_ok, "blocks_manual": True, "reason": quote_reason},
+            {"id": "risk_budget", "label": "Shared Risk Budget", "ok": risk_ok, "blocks_manual": True, "reason": risk_reason},
+            {"id": "kill_rules", "label": "Kill Rules & Locks", "ok": kill_ok, "blocks_manual": True, "reason": kill_reason},
+            {
+                "id": "cooldown",
+                "label": f"Cooldown {cd_left}s" if cd_left > 0 else ("Position Open" if pos_open else "No Cooldown"),
+                "ok": cd_ok,
+                "blocks_manual": True,
+                "reason": cd_reason,
+            },
+            {"id": "edge_quality", "label": "Edge & Quality", "ok": edge_ok, "blocks_manual": False, "reason": edge_reason},
+            {"id": "drift", "label": "Drift Monitor", "ok": drift_ok, "blocks_manual": False, "reason": drift_reason},
+        ]
+        return {
+            "gates": gates,
+            "can_arm": bool(can_call or can_put),
+            "can_arm_call": bool(can_call),
+            "can_arm_put": bool(can_put),
+            "call_reason": call_err,
+            "put_reason": put_err,
+            "block_reason": "" if (can_call or can_put) else (call_err or put_err),
+            "session_ok": session_ok,
+            "feed_ok": feed_ok,
+            "cooldown_s": cd_left,
+        }
 
     def action(self, req: dict, now: datetime | None = None) -> tuple[int, dict]:
         """Interactive scalper desk actions with strict 2-step manual confirmation & full risk enforcement.
@@ -2077,11 +2223,14 @@ class ScalpEngine:
         feed_g = s1_feed_gate(now, self.last_tick_ts or None, self.last_tick_src, oc, fl, enforce_chain=need_chain)
         cooldown_left = max(0, int(math.ceil(PROD_SCALP_CONFIG["manual_cooldown_s"] - (now.timestamp() - self.last_manual_ts)))) \
             if self.last_manual_ts > 0 else 0
+        port_exp = portfolio_exposure(self, day=now.date())
+        ticket_gates = self.build_ticket_gates(now, feed_g=feed_g, port_exp=port_exp, oc_pub=oc)
         return {"status": self.status, "model": s1_public(self.M), "signal": self.conf_R, "live": self.live_R,
                 "position": self.paper.status(self.last_px, (self.M or {}).get("delta", 0.5), now, oc),
                 "trail": self.paper.trail, "manual_cooldown_s": cooldown_left,
                 "feed_gate": feed_g, "drift": self.drift.last_eval,
-                "portfolio": portfolio_exposure(self, day=now.date()),
+                "portfolio": port_exp,
+                "ticket_gates": ticket_gates,
                 "config_id": s1_config_fingerprint(self.M),
                 "sent_ms": round(time.time() * 1000.0, 2),
                 "today": self._today_cached(), "skipped": self.paper.last_skip, "chain": oc,
