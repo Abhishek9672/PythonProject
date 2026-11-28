@@ -12,6 +12,7 @@ import logging
 import subprocess
 import threading
 import time
+import urllib.parse
 import webbrowser
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -53,6 +54,25 @@ def _verify_csrf_token(x_token: Optional[str]) -> bool:
     nb = _nb()
     expected = str((nb._DASH or {}).get("token") or "")
     return bool(x_token and expected and x_token == expected)
+
+
+def _verify_same_origin(request: Request, allowed_hosts: Sequence[str]) -> bool:
+    """Reject cross-origin browser POSTs when an Origin header is present."""
+    origin = request.headers.get("origin")
+    if not origin:
+        return True
+    if origin.strip().lower() == "null":
+        return False
+    parsed = urllib.parse.urlparse(origin)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    if "*" not in allowed_hosts and parsed.hostname not in allowed_hosts:
+        return False
+    req_host = (request.headers.get("host") or "").strip()
+    if req_host and ":" in req_host and parsed.port is not None:
+        if parsed.netloc.lower() != req_host.lower():
+            return False
+    return True
 
 
 def _start_live_runtime(spawn_worker: bool = True) -> TradingScheduler:
@@ -292,7 +312,15 @@ def create_app(
     @app.get("/api/reconcile")
     def get_reconcile(day: Optional[str] = Query(default=None)) -> JSONResponse:
         nb = _nb()
-        d_obj = datetime.strptime(day, "%Y-%m-%d").date() if day else None
+        d_obj = None
+        if day:
+            try:
+                d_obj = datetime.strptime(day, "%Y-%m-%d").date()
+            except ValueError:
+                return JSONResponse(
+                    status_code=422,
+                    content={"error": "invalid day format; expected YYYY-MM-DD"},
+                )
         rep = nb.s1_reconcile(day=d_obj)
         return JSONResponse(content=json.loads(json.dumps(rep, default=str)))
 
@@ -309,10 +337,11 @@ def create_app(
 
     @app.post("/api/scalp/action")
     def post_scalp_action(
+        request: Request,
         req: ScalpActionRequest,
         x_token: Optional[str] = Header(default=None, alias="X-Token"),
     ) -> JSONResponse:
-        if not _verify_csrf_token(x_token):
+        if not _verify_same_origin(request, hosts) or not _verify_csrf_token(x_token):
             return JSONResponse(status_code=403, content={"error": "forbidden"})
         nb = _nb()
         if req.action == "resume_watchdog":
@@ -322,10 +351,11 @@ def create_app(
 
     @app.post("/api/position")
     def post_position(
+        request: Request,
         req: PositionActionRequest,
         x_token: Optional[str] = Header(default=None, alias="X-Token"),
     ) -> JSONResponse:
-        if not _verify_csrf_token(x_token):
+        if not _verify_same_origin(request, hosts) or not _verify_csrf_token(x_token):
             return JSONResponse(status_code=403, content={"error": "forbidden"})
         nb = _nb()
         code, out = nb.dash_position(req.model_dump(exclude_none=True), enforce_session=True)
@@ -333,10 +363,11 @@ def create_app(
 
     @app.post("/api/telemetry")
     def post_telemetry(
+        request: Request,
         req: TelemetryRequest,
         x_token: Optional[str] = Header(default=None, alias="X-Token"),
     ) -> JSONResponse:
-        if not _verify_csrf_token(x_token):
+        if not _verify_same_origin(request, hosts) or not _verify_csrf_token(x_token):
             return JSONResponse(status_code=403, content={"error": "forbidden"})
         nb = _nb()
         code, out = nb.dash_telemetry(req.model_dump(exclude_none=True))
@@ -344,9 +375,10 @@ def create_app(
 
     @app.post("/api/watchdog/resume", response_model=WatchdogResumeResponse)
     def post_watchdog_resume(
+        request: Request,
         x_token: Optional[str] = Header(default=None, alias="X-Token"),
     ) -> Any:
-        if not _verify_csrf_token(x_token):
+        if not _verify_same_origin(request, hosts) or not _verify_csrf_token(x_token):
             return JSONResponse(status_code=403, content={"error": "forbidden"})
         nb = _nb()
         return nb.resume_bot_watchdog()

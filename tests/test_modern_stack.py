@@ -150,12 +150,32 @@ class TestModernStackUpgrade(unittest.TestCase):
             self.assertEqual(rec.status_code, 200)
             self.assertIn("paper_vs_backtest", rec.json())
 
+            # Malformed ?day= query returns 422 instead of unhandled 500 ValueError
+            bad_day = client.get("/api/reconcile?day=not-a-date")
+            self.assertEqual(bad_day.status_code, 422)
+
             lk = client.get("/api/lakehouse")
             self.assertEqual(lk.status_code, 200)
             self.assertTrue(lk.json()["ok"])
 
-            # CSRF protection on POST routes
+            # CSRF & Same-Origin protection on POST routes
             self.assertEqual(client.post("/api/watchdog/resume", json={}).status_code, 403)
+            self.assertEqual(
+                client.post(
+                    "/api/watchdog/resume",
+                    headers={"X-Token": tok, "Origin": "http://evil.example.com"},
+                    json={},
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                client.post(
+                    "/api/watchdog/resume",
+                    headers={"X-Token": tok, "Origin": "http://127.0.0.1:3000"},
+                    json={},
+                ).status_code,
+                403,
+            )
 
             # Pydantic schema validation rejects unknown actions with 422
             bad_schema = client.post(

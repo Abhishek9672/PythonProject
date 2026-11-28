@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import threading
 import time
 import uuid
@@ -34,6 +33,7 @@ from .context_filter import (
     extract_engine_context_inputs,
     manage_scalp_tick,
     persist_closed_scalp,
+    resolve_context_filter_mode,
     s1_text,  # noqa: F401
 )
 from .execdb import ExecDB
@@ -120,12 +120,13 @@ class ScalpPaper:
             "reason", "nifty_pts", "option_pts", "rs_lot", "regime", "ev", "lots", "premium", "used", "rs",
             "config_id", "quality_score", "fill_ratio", "slippage_pts", "spread_pts", "valid"]
 
-    def __init__(self, trail: bool = False, realistic: bool = False, persist_open: bool = False):
+    def __init__(self, trail: bool = False, realistic: bool = False, persist_open: bool = False, live_adapter=None):
         self.pos: dict | None = None
         self.last_skip: dict | None = None
         self.trail = trail
         self.realistic = realistic
         self.persist_open = persist_open
+        self.live_adapter = live_adapter
         self._io_lock = threading.Lock()
         self._last_disk_sync_t: float = 0.0
         self._last_disk_sig: tuple | None = None
@@ -212,10 +213,10 @@ class ScalpPaper:
                               "risk_1lot": round((delta * st["stop_pts"] + R["cost_pts"]) * s1_account()["lot"], 0)}
             return None
 
-        lots = z["lots"]
+        lots = self.live_adapter.cap_lots(z["lots"]) if (self.live_adapter and kind in ("signal", "manual")) else z["lots"]
         prem_used = z["premium"]
-        used_rs = z["used"]
-        risk_rs = z["risk_rs"]
+        used_rs = round(prem_used * s1_account()["lot"] * lots, 0)
+        risk_rs = round((delta * abs(st["stop_pts"]) + R["cost_pts"]) * s1_account()["lot"] * lots, 0)
         fill_meta = {"gamma": 0.0, "theta_hr": 0.0, "entry_half_cost_pts": 0.5 * R["cost_pts"],
                      "entry_slip_pts": 0.0, "spread_pts": round(R["cost_pts"] * 0.5, 2),
                      "fill_ratio": 1.0, "fill_status": "FILLED"}
@@ -266,6 +267,8 @@ class ScalpPaper:
                     "valid": is_valid,
                     "mfe_pts": 0.0, "mae_pts": 0.0, "peak_net_rs": -round(R["cost_pts"] * s1_account()["lot"] * lots, 0),
                     "trailed": False, "rupee_trailed": False, **fill_meta}
+        if self.live_adapter and kind in ("signal", "manual"):
+            self.live_adapter.on_open(self.pos)
         self._sync_open_disk(0.0)
         return self.pos
 
@@ -330,6 +333,8 @@ class ScalpPaper:
         return row, P
 
     def _flush_close_transition(self, row: dict, closed_pos: dict) -> dict:
+        if self.live_adapter and closed_pos.get("sl_order_id"):
+            self.live_adapter.on_close(closed_pos)
         with self._io_lock:
             persist_closed_scalp(row, closed_pos, self.COLS, trades_file=S1_TRADES_FILE)
             if self.persist_open and self.pos is None:
@@ -364,6 +369,8 @@ class ScalpPaper:
         )
         if close_tr is not None:
             return self._flush_close_transition(*close_tr)
+        if self.live_adapter and self.pos is not None:
+            self.live_adapter.on_tick_ratchet(self.pos)
         if open_sync is not None:
             with self._io_lock:
                 s1_write_open_pos(open_sync[0], unrealised_rs=open_sync[1])
@@ -812,8 +819,9 @@ class ScalpEngine:
             block_reasons.append(("microstructure", msg))
             R["signal"] = "WAIT"
         ab_check = context_ab_summary()
-        enforce_ctx = bool(PROD_SCALP_CONFIG["require_llm_context"] or os.environ.get("ANTHROPIC_API_KEY", "").strip())
-        if enforce_ctx and not ab_check.get("auto_demote"):
+        enforce_ctx, ctx_mode = resolve_context_filter_mode(ab_check)
+        ctx_verdict["mode"] = ctx_mode
+        if enforce_ctx:
             want_dec = "BUY_CE" if R["best"] == "CALL" else "BUY_PE"
             if ctx_verdict.get("decision") != want_dec:
                 msg = f"CONTEXT FILTER ({ctx_verdict.get('source')}): {ctx_verdict.get('decision')} (conf {ctx_verdict.get('confidence')}%)"

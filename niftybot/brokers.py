@@ -5,7 +5,7 @@ import os
 import sys
 import time
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
@@ -917,6 +917,95 @@ class ZerodhaBroker(LiveOrders):
             order_id, tradingsymbol, spec["trigger_price"], spec["limit_price"],
         )
         return {**spec, "order_id": str(order_id), "tradingsymbol": tradingsymbol, "product": product}
+
+
+class LiveScalpProtectionAdapter:
+    """Wires exchange-resting NFO `STOPLOSS_LIMIT` (`SL-L`) placement, monotone `+₹2,150` profit-ratchet,
+    and 1-lot pilot sizing onto live option scalps, gated by `verify_live_worker_authorization`."""
+
+    def __init__(
+        self,
+        broker: Any,
+        contract_resolver: Any,
+        pilot_max_lots: int = 1,
+        auth_check_fn: Any = None,
+        db_factory: Any = None,
+    ) -> None:
+        if not getattr(broker, "live", False):
+            raise PermissionError("LiveScalpProtectionAdapter requires a live broker instance")
+        if auth_check_fn is not None:
+            auth_check_fn()
+        else:
+            from .worker_service import verify_live_worker_authorization
+
+            verify_live_worker_authorization(live=True, auto=False)
+        self.broker = broker
+        self.contract_resolver = contract_resolver
+        self.pilot_max_lots = max(1, int(pilot_max_lots))
+        self.db_factory = db_factory or ExecDB
+
+    def cap_lots(self, requested_lots: int) -> int:
+        return min(int(requested_lots), self.pilot_max_lots)
+
+    def _audit(self, event_name: str, detail: dict) -> None:
+        import json as _json
+
+        db = self.db_factory()
+        try:
+            db.event("-", event_name, _json.dumps(detail, default=str))
+        finally:
+            db.con.close()
+
+    def on_open(self, pos: dict) -> dict | None:
+        contract = self.contract_resolver(pos)
+        if not contract:
+            raise RuntimeError("Live scalp contract resolver returned no NFO tradingsymbol/token")
+        tsym = str(contract["tradingsymbol"])
+        tok = str(contract.get("token") or "")
+        qty = int(pos["lots"]) * int(contract.get("lot_size") or 65)
+        res = self.broker.place_option_sl_limit(
+            tradingsymbol=tsym,
+            token=tok,
+            qty=qty,
+            entry_premium=float(pos["premium"]),
+            max_loss_rs=2000.0,
+            peak_net_rs=float(pos.get("peak_net_rs") or 0.0),
+        )
+        if res:
+            pos["sl_order_id"] = res["order_id"]
+            pos["sl_tradingsymbol"] = tsym
+            pos["sl_token"] = tok
+            pos["sl_qty"] = qty
+            pos["sl_trigger"] = res["trigger_price"]
+            self._audit("LIVE_SCALP_SL_PLACED", res)
+        return res
+
+    def on_tick_ratchet(self, pos: dict) -> dict | None:
+        oid = pos.get("sl_order_id")
+        if not oid or float(pos.get("peak_net_rs") or 0.0) < 2150.0:
+            return None
+        res = self.broker.modify_option_sl_limit(
+            order_id=str(oid),
+            tradingsymbol=str(pos.get("sl_tradingsymbol") or ""),
+            token=str(pos.get("sl_token") or ""),
+            qty=int(pos.get("sl_qty") or 0),
+            entry_premium=float(pos["premium"]),
+            peak_net_rs=float(pos["peak_net_rs"]),
+            current_trigger=pos.get("sl_trigger"),
+        )
+        if res:
+            pos["sl_trigger"] = res["trigger_price"]
+            self._audit("LIVE_SCALP_SL_RATCHETED", res)
+        return res
+
+    def on_close(self, pos: dict) -> None:
+        oid = pos.get("sl_order_id")
+        if oid and hasattr(self.broker, "_cancel"):
+            try:
+                self.broker._cancel(str(oid))
+                self._audit("LIVE_SCALP_SL_CANCELLED", {"order_id": str(oid)})
+            except Exception as exc:
+                log.warning("Could not cancel resting NFO SL-L %s on close: %s", oid, exc)
 
 
 __all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

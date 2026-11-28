@@ -13,7 +13,7 @@ import time
 from datetime import datetime, timedelta
 from datetime import time as dtime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Tuple
 
 import httpx
 import pandas as pd
@@ -700,6 +700,28 @@ def context_ab_summary(path: Optional[Path] = None, min_eval_trades: int = 50) -
         "net_lift_rs": lift_rs,
         "auto_demote": auto_demote,
     }
+
+
+def resolve_context_filter_mode(
+    ab_summary: Dict[str, Any],
+    env: Optional[Mapping[str, str]] = None,
+    min_shadow_trades: int = 30,
+) -> Tuple[bool, str]:
+    """Resolve whether the Context Filter runs in non-blocking `shadow` mode (default while collecting
+    A/B counterfactual lift) or active `enforce` mode (`NIFTYBOT_CONTEXT_MODE=shadow|auto|enforce`)."""
+    env_map = env if env is not None else os.environ
+    raw = str(env_map.get("NIFTYBOT_CONTEXT_MODE") or "").strip().lower()
+    if ab_summary.get("auto_demote"):
+        return False, "shadow_auto_demoted"
+    if PROD_SCALP_CONFIG.get("require_llm_context") or raw == "enforce":
+        return True, "enforce"
+    if raw == "auto":
+        trades_n = int(ab_summary.get("trades") or 0)
+        lift_rs = float(ab_summary.get("net_lift_rs") or 0.0)
+        if trades_n >= min_shadow_trades and lift_rs > 0.0:
+            return True, "enforce_auto_promoted"
+        return False, "shadow_collecting_lift"
+    return False, "shadow"
 
 
 def detect_tick_reversal(

@@ -17,6 +17,7 @@ from niftybot.context_filter import (
     evaluate_microstructure_gates,
     manage_scalp_tick,
     record_context_audit,
+    resolve_context_filter_mode,
 )
 from tests.helpers import IST, Base, b
 
@@ -434,3 +435,68 @@ class TestTickRulesAndClaudeContextFilter(Base):
         self.assertIsNotNone(z_mod)
         self.assertEqual(len(kite_modified), 1)
         self.assertGreater(kite_modified[0]["trigger_price"], 150.0)
+
+    def test_context_filter_shadow_auto_enforce_modes_and_live_scalp_adapter(self):
+        # 1) Default mode is non-blocking 'shadow' even when ANTHROPIC_API_KEY is set
+        self.assertEqual(
+            resolve_context_filter_mode({"trades": 5, "net_lift_rs": 400.0, "auto_demote": False}, env={"ANTHROPIC_API_KEY": "sk-test"}),
+            (False, "shadow"),
+        )
+        # 'auto' waits for min_shadow_trades, then promotes once net_lift_rs > 0
+        self.assertEqual(
+            resolve_context_filter_mode({"trades": 12, "net_lift_rs": 800.0, "auto_demote": False}, env={"NIFTYBOT_CONTEXT_MODE": "auto"}),
+            (False, "shadow_collecting_lift"),
+        )
+        self.assertEqual(
+            resolve_context_filter_mode({"trades": 35, "net_lift_rs": 1250.0, "auto_demote": False}, env={"NIFTYBOT_CONTEXT_MODE": "auto"}),
+            (True, "enforce_auto_promoted"),
+        )
+        # 'enforce' honors auto_demote safety valve if approved trades underperform
+        self.assertEqual(
+            resolve_context_filter_mode({"trades": 55, "net_lift_rs": -900.0, "auto_demote": True}, env={"NIFTYBOT_CONTEXT_MODE": "enforce"}),
+            (False, "shadow_auto_demoted"),
+        )
+
+        # 2) LiveScalpProtectionAdapter wires open -> place_option_sl_limit, tick -> ratchet, close -> cancel
+        events = []
+
+        class MockLiveBroker:
+            live = True
+
+            def place_option_sl_limit(self, **kw):
+                events.append(("place", kw))
+                return {"order_id": "SL-101", "trigger_price": 120.3, "limit_price": 116.7}
+
+            def modify_option_sl_limit(self, **kw):
+                events.append(("modify", kw))
+                return {"order_id": "SL-101", "trigger_price": 165.0, "limit_price": 160.05}
+
+            def _cancel(self, oid):
+                events.append(("cancel", oid))
+
+        adapter = b.LiveScalpProtectionAdapter(
+            MockLiveBroker(),
+            contract_resolver=lambda pos: {"tradingsymbol": "NIFTY03DEC2625000CE", "token": "45678", "lot_size": 65},
+            pilot_max_lots=1,
+            auth_check_fn=lambda: None,
+        )
+        P = b.ScalpPaper(trail=True, realistic=False, live_adapter=adapter)
+        t0 = dt.datetime(2026, 11, 26, 10, 0, tzinfo=IST)
+        R = {
+            "signal": "BUY CALL", "best": "CALL", "price": 25000.0, "cost_pts": 1.0,
+            "regime": "UP", "ev_best": 2.0, "delta": 0.5,
+            "setup": {"hold": 15, "target_pts": 200.0, "stop_pts": 15.0},
+        }
+        pos = P.open(R, t0, premium=100.0)
+        self.assertEqual(pos["lots"], 1)  # capped to 1-lot pilot!
+        self.assertEqual(pos["sl_order_id"], "SL-101")
+        self.assertEqual(events[0][0], "place")
+
+        # Rally past +Rs 2,150 (+70 pts Nifty * 0.5 * 65 = +Rs 2,210 net) -> ratchets SL-L!
+        P.on_tick(25070.0, t0 + dt.timedelta(seconds=30))
+        self.assertEqual(events[1][0], "modify")
+        self.assertEqual(pos["sl_trigger"], 165.0)
+
+        # Manual close cancels resting SL-L so no orphan NFO order remains
+        P.close_now(25072.0, t0 + dt.timedelta(seconds=45), "manual flatten")
+        self.assertEqual(events[2], ("cancel", "SL-101"))
