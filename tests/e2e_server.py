@@ -25,6 +25,10 @@ from niftybot.api_server import create_app  # noqa: E402
 nb: Any = _nb_mod
 
 
+class ScenarioRequest(BaseModel):
+    scenario: str = ""
+
+
 def main() -> None:
     tmp = Path(tempfile.mkdtemp(prefix="niftybot_e2e_"))
     for name in [
@@ -96,9 +100,6 @@ def main() -> None:
     @app.get("/api/_e2e/ready")
     def get_e2e_ready() -> Dict[str, Any]:
         return {"ok": True}
-
-    class ScenarioRequest(BaseModel):
-        scenario: str = ""
 
     @app.post("/api/_e2e/scenario")
     def set_e2e_scenario(payload: ScenarioRequest) -> Dict[str, Any]:
