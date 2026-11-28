@@ -59,6 +59,7 @@ files = [
     "niftybot/indicators.py",
     "niftybot/docgen.py",
     "niftybot/watchdog.py",
+    "niftybot/context_filter.py",
     "niftybot/schemas.py",
     "niftybot/lakehouse.py",
     "niftybot/scheduler.py",

@@ -271,6 +271,33 @@ export function TradeWorkspace({
               </div>
             )}
 
+            {D?.context && D.context.source !== "uninitialized" && (
+              <div className="why-note tabular">
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 3 }}>
+                  <strong style={{ color: "var(--ink)" }}>
+                    {D.context.source === "anthropic_claude" ? "Claude Analyst" : "Context Analyst"}:{" "}
+                    <span
+                      className={
+                        D.context.decision === "BUY_CE"
+                          ? "up"
+                          : D.context.decision === "BUY_PE"
+                            ? "down"
+                            : "mut"
+                      }
+                    >
+                      {D.context.decision}
+                    </span>
+                  </strong>
+                  <span>
+                    Conf {D.context.confidence}% · Rev {D.context.reversal_risk}
+                  </span>
+                </div>
+                <div>
+                  {(D.context.confirming_signals?.[0] || D.context.contradicting_signals?.[0]) ?? "60s pre-trade bias active"}
+                </div>
+              </div>
+            )}
+
             <div className="gate-grid" id="ticketGates">
               {gates.list.map((g) => (
                 <span
@@ -360,6 +387,11 @@ export function TradeWorkspace({
                 </div>
                 <div className="mut" style={{ fontSize: 11.5, marginTop: 4 }}>
                   In {P.entry} → Target {P.target} / Stop {P.stop} {P.trailed ? "🔒" : ""} · til {P.exit_by.slice(11, 16)}
+                  {P.peak_net_rs !== undefined && (
+                    <span>
+                      {" "}· Peak {fmtRs(P.peak_net_rs)} {P.rupee_trailed ? "(₹2k Trail Active)" : "(Stop −₹2,000)"}
+                    </span>
+                  )}
                 </div>
               </div>
             )}

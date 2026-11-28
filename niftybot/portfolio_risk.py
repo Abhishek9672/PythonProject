@@ -527,10 +527,12 @@ def s1_reconcile(day: date | None = None) -> dict:
     3) Modelled option cost vs Actual recorded NSE option-chain spreads
     4) Blocked-trade reason breakdown."""
     from . import scalp as _sc
+    from .context_filter import context_ab_summary
     from .scalp_engine import ScalpPaper
     day = day or today_ist()
     day_str = str(day)
     out: dict = {"date": day_str, "generated_at": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")}
+    out["context_filter_ab"] = context_ab_summary()
 
     # 1) Expected vs Realized Paper P&L (Execution books: signal + manual)
     t_all = ScalpPaper.trades()

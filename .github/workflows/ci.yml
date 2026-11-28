@@ -41,6 +41,7 @@ jobs:
             niftybot/engine_ops.py \
             niftybot/engine.py \
             niftybot/scalp_engine.py \
+            niftybot/context_filter.py \
             niftybot/governance.py \
             niftybot/portfolio_risk.py \
             niftybot/docgen.py \

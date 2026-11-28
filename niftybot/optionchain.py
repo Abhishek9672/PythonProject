@@ -91,7 +91,12 @@ def oc_summary(js: dict, spot: float | None = None, now: datetime | None = None)
         (_num((r.get("CE") or r.get("PE") or {}).get("underlyingValue")) for r in rows if r.get("CE") or r.get("PE")), None)
     exps = sorted({e for e in (_expiry(r) for r in rows) if e and _parse_exp(e) and _parse_exp(e) >= now.date()},
                   key=_parse_exp)
-    exp = exps[0] if exps else _expiry(rows[0])
+    rolled_0dte = False
+    if len(exps) >= 2 and _parse_exp(exps[0]) == now.date() and now.time() >= dtime(13, 30):
+        exp = exps[1]
+        rolled_0dte = True
+    else:
+        exp = exps[0] if exps else _expiry(rows[0])
     near = [r for r in rows if _expiry(r) in (exp, None)]
     strikes = sorted({_num(r.get("strikePrice")) for r in near if _num(r.get("strikePrice")) is not None})
     if not strikes or not spot:
@@ -127,6 +132,7 @@ def oc_summary(js: dict, spot: float | None = None, now: datetime | None = None)
     ce_sp = round(ce["ask"] - ce["bid"], 2) if (ce["ask"] and ce["bid"] and ce["ask"] >= ce["bid"]) else None
     pe_sp = round(pe["ask"] - pe["bid"], 2) if (pe["ask"] and pe["bid"] and pe["ask"] >= pe["bid"]) else None
     out = {"expiry": exp, "expiry_today": exp_d == now.date() if exp_d else False,
+           "expiry_rolled_0dte": rolled_0dte,
            "spot": round(spot, 2), "atm": atm, "ce": ce["ltp"], "pe": pe["ltp"],
            "ce_bid": ce["bid"], "ce_ask": ce["ask"], "ce_spread": ce_sp, "ce_oi": int(ce["oi"]), "ce_vol": int(ce["vol"]),
            "pe_bid": pe["bid"], "pe_ask": pe["ask"], "pe_spread": pe_sp, "pe_oi": int(pe["oi"]), "pe_vol": int(pe["vol"]),
@@ -156,7 +162,13 @@ def oc_fetch(feed) -> dict:
         exps = sorted((e for e in (info or {}).get("expiryDates") or [] if _parse_exp(e) and _parse_exp(e) >= today_ist()),
                       key=_parse_exp)
         if exps:
-            js = feed.nse_json(f"/api/option-chain-v3?type=Indices&symbol=NIFTY&expiry={exps[0]}")
+            now_ist = datetime.now(IST)
+            pick_exp = (
+                exps[1]
+                if len(exps) >= 2 and _parse_exp(exps[0]) == now_ist.date() and now_ist.time() >= dtime(13, 30)
+                else exps[0]
+            )
+            js = feed.nse_json(f"/api/option-chain-v3?type=Indices&symbol=NIFTY&expiry={pick_exp}")
             if ((js or {}).get("records") or {}).get("data"):
                 return js
         errors.append("v3: empty")

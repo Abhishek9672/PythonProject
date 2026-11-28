@@ -57,6 +57,19 @@ export function QuantWorkspace({
             </table>
           )}
 
+          {D?.context_audit && D.context_audit.trades > 0 && (
+            <div style={{ marginTop: 14 }}>
+              <div className="sec-title" style={{ marginBottom: 6 }}>Context Filter A/B Lift</div>
+              <table>
+                <tbody>
+                  <tr><td>Approved Trades ({D.context_audit.approved_trades})</td><td className={`r ${pnlCls(D.context_audit.approved_net_rs)}`}>{fmtRs(D.context_audit.approved_net_rs)}</td></tr>
+                  <tr><td>Blocked Trades ({D.context_audit.blocked_trades})</td><td className={`r ${pnlCls(D.context_audit.blocked_net_rs)}`}>{fmtRs(D.context_audit.blocked_net_rs)}</td></tr>
+                  <tr><td>Net Filter Lift</td><td className={`r ${pnlCls(D.context_audit.net_lift_rs)}`} style={{ fontWeight: 700 }}>{fmtRs(D.context_audit.net_lift_rs)}</td></tr>
+                </tbody>
+              </table>
+            </div>
+          )}
+
           <div style={{ marginTop: 16 }}>
             <div className="sec-title" style={{ marginBottom: 6 }}>Practice Stream (Research Only)</div>
             <div className="seg" style={{ marginBottom: 8 }}>

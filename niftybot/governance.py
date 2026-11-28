@@ -94,6 +94,13 @@ class ProdScalpConfig(_FrozenConfigMapping):
     portfolio_max_open_risk_pct: float = 5.0
     portfolio_max_option_prem_pct: float = 35.0
     max_directional_positions: int = 2
+    # Deterministic tick-level rupee stop, profit-only trail & dead-money scratch
+    max_position_loss_rs: float = 2000.0      # hard net rupee stop per scalp position
+    trail_arm_net_rs: float = 2150.0          # arm ₹2,000 trail ONLY once net profit >= +₹2,150 (locks >= +₹150 net)
+    trail_step_rs: float = 2000.0             # exit when net P&L pulls back ₹2,000 from peak_net_rs
+    dead_money_sec: int = 180                 # scratch stalling scalps after 180s if impulse failed
+    dead_money_min_atr_frac: float = 0.35     # minimum MFE fraction of 1m ATR within dead_money_sec
+    require_llm_context: bool = False         # when True (or ANTHROPIC_API_KEY set + enforced), gates auto-signals on context filter
     # Drift thresholds that automatically demote model to SHADOW mode
     drift_max_abs_z: float = 1.35
     drift_max_outlier_frac: float = 0.22

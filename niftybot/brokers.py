@@ -521,6 +521,43 @@ class AngelOneBroker(LiveOrders):
         return failed
 
 
+def build_option_sl_limit_order(
+    entry_premium: float,
+    qty: int,
+    max_loss_rs: float = 2000.0,
+    peak_net_rs: float = 0.0,
+    trail_arm_rs: float = 2150.0,
+    trail_step_rs: float = 2000.0,
+    collar_pct: float = 3.0,
+    tick: float = 0.05,
+) -> dict:
+    """Compute exchange-resting STOPLOSS_LIMIT (SL-L) trigger & protective limit price for live NFO options.
+    NSE disallows SL-M on index options, so a trigger + limit collar protects against Wi-Fi/process outages
+    and ratchets upward once peak_net_rs >= trail_arm_rs."""
+    if qty <= 0 or entry_premium <= 0:
+        raise ValueError("entry_premium and qty must be positive")
+    rt_cost_per_unit = trade_costs("option", entry_premium * qty, entry_premium * qty) / qty
+    base_stop_prem = entry_premium - (max_loss_rs / qty) + rt_cost_per_unit
+    if peak_net_rs >= trail_arm_rs:
+        locked_net_rs = peak_net_rs - trail_step_rs
+        trail_stop_prem = entry_premium + (locked_net_rs / qty) + rt_cost_per_unit
+        raw_trigger = max(base_stop_prem, trail_stop_prem)
+    else:
+        raw_trigger = base_stop_prem
+    trigger = max(tick * 2, round(round(raw_trigger / tick) * tick, 2))
+    raw_limit = trigger * (1.0 - collar_pct / 100.0)
+    limit = max(tick, round(round(min(trigger - tick, raw_limit) / tick) * tick, 2))
+    return {
+        "order_type": "STOPLOSS_LIMIT",
+        "exchange": "NFO",
+        "side": "SELL",
+        "qty": int(qty),
+        "trigger_price": trigger,
+        "limit_price": limit,
+        "trailed": bool(peak_net_rs >= trail_arm_rs),
+    }
+
+
 class ZerodhaBroker(LiveOrders):
     """
     Real orders via Zerodha Kite Connect (delivery / CNC).

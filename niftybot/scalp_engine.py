@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import threading
 import time
 import uuid
 from collections import deque
 from datetime import date, datetime, timedelta
-from datetime import time as dtime
 from pathlib import Path
 
 import numpy as np
@@ -25,6 +25,16 @@ from .config import (
     SCALP_ENTRY_END,
     SCALP_ENTRY_START,
     today_ist,
+)
+from .context_filter import (
+    AsyncContextFilter,
+    context_ab_summary,
+    detect_tick_reversal,  # noqa: F401
+    evaluate_microstructure_gates,
+    extract_engine_context_inputs,
+    manage_scalp_tick,
+    record_context_audit,
+    s1_text,  # noqa: F401
 )
 from .execdb import ExecDB
 from .governance import (
@@ -86,15 +96,16 @@ def s1_account() -> dict:
 
 def s1_size(stop_pts: float, cost: float, premium: float | None, delta: float = 0.5,
             capital: float | None = None, drawdown_pct: float | None = None) -> dict:
-    """How many lots a scalp may use: loss at the stop <= risk_pct of capital AND premium paid
-    <= premium_pct of capital, scaled down automatically when portfolio drawdown exceeds the cut threshold."""
+    """How many lots a scalp may use: ATR stop risk <= min(risk_pct of capital, ₹2,000 hard position cap)
+    AND premium paid <= premium_pct of capital, scaled down during portfolio drawdowns."""
     A = s1_account()
     cap = A["capital"] if capital is None else float(capital)
     dd_mult = drawdown_multiplier(drawdown_pct)
     lot = A["lot"]
     prem = float(premium) if premium and premium > 0 else float(M5_OPTION_RULES["premium"])
     risk_lot = (delta * abs(stop_pts) + cost) * lot
-    by_risk = int(cap * A["risk_pct"] / 100 * dd_mult // risk_lot) if risk_lot > 0 else 0
+    max_risk_budget = min(cap * A["risk_pct"] / 100.0, float(PROD_SCALP_CONFIG["max_position_loss_rs"])) * dd_mult
+    by_risk = int(max_risk_budget // risk_lot) if risk_lot > 0 else 0
     by_prem = int(cap * A["premium_pct"] / 100 * dd_mult // (prem * lot))
     lots = max(0, min(by_risk, by_prem))
     why = "" if lots else ("stop too wide for the risk limit" if by_risk < 1 else "premium too high for the account")
@@ -223,17 +234,27 @@ class ScalpPaper:
             R["sides"][side]["ev"] if "sides" in R and side in R["sides"] else R["ev_best"])
         entry_ts = now.strftime("%Y-%m-%d %H:%M:%S")
         is_valid = int(is_regular_session_timestamp(entry_ts))
+        entry_vwap = R.get("vwap")
+        on_vwap_side = bool(entry_vwap and sg * (float(R["price"]) - float(entry_vwap)) >= 0)
+        ctx_snap = R.get("context") or {}
         self.pos = {"kind": kind, "side": side, "sg": sg, "entry_time": entry_ts,
                     "entry": R["price"], "target": round(R["price"] + sg * st["target_pts"], 2),
                     "stop": init_stop, "init_stop": init_stop, "target_pts": st["target_pts"], "stop_pts": st["stop_pts"],
+                    "atr_pts": float(R.get("atr_pts") or 0.0),
+                    "entry_vwap": entry_vwap, "entry_on_vwap_side": on_vwap_side,
                     "exit_by": (now + timedelta(minutes=st["hold"])).strftime("%Y-%m-%d %H:%M:%S"),
                     "cost": R["cost_pts"], "regime": R["regime"], "delta": delta,
                     "ev": ev_val,
                     "lots": lots, "premium": prem_used, "used": used_rs, "risk_rs": risk_rs,
                     "config_id": config_id or R.get("config_id", ""),
                     "quality_score": quality_score if quality_score is not None else (R.get("quality") or {}).get("score"),
+                    "context_decision": ctx_snap.get("decision", "NO_TRADE"),
+                    "context_confidence": ctx_snap.get("confidence", 0),
+                    "context_source": ctx_snap.get("source", "uninitialized"),
+                    "context_hash": ctx_snap.get("inputs_hash", ""),
                     "valid": is_valid,
-                    "mfe_pts": 0.0, "mae_pts": 0.0, "trailed": False, **fill_meta}
+                    "mfe_pts": 0.0, "mae_pts": 0.0, "peak_net_rs": -round(R["cost_pts"] * s1_account()["lot"] * lots, 0),
+                    "trailed": False, "rupee_trailed": False, **fill_meta}
         self._sync_open_disk(0.0)
         return self.pos
 
@@ -254,9 +275,11 @@ class ScalpPaper:
         mae = min(float(P.get("mae_pts", 0.0)), pts)
         rs_now = round(opt * s1_account()["lot"] * P["lots"], 0)
         self._sync_open_disk(rs_now)
+        peak_rs = max(float(P.get("peak_net_rs", rs_now)), rs_now)
         return {k: P[k] for k in ("kind", "side", "entry_time", "entry", "target", "stop", "exit_by",
                                   "lots", "premium", "used", "risk_rs")} | {
             "init_stop": P.get("init_stop", P["stop"]), "trailed": bool(P.get("trailed", False)),
+            "rupee_trailed": bool(P.get("rupee_trailed", False)), "peak_net_rs": round(peak_rs, 0),
             "fill_ratio": P.get("fill_ratio", 1.0), "fill_status": P.get("fill_status", "FILLED"),
             "config_id": P.get("config_id", ""), "quality_score": P.get("quality_score"),
             "valid": int(P.get("valid", 1)),
@@ -289,46 +312,40 @@ class ScalpPaper:
                "fill_ratio": P.get("fill_ratio", 1.0), "slippage_pts": round(slip, 2),
                "spread_pts": P.get("spread_pts"), "valid": valid_flag}
         _csv_append(S1_TRADES_FILE, row, self.COLS)
+        if valid_flag == 1 and P.get("kind") in ("signal", "shadow", "manual") and P.get("context_source") != "uninitialized":
+            exp_dec = "BUY_CE" if P["side"] == "CALL" else "BUY_PE"
+            try:
+                record_context_audit({
+                    "exit_time": row["exit_time"],
+                    "kind": P["kind"],
+                    "side": P["side"],
+                    "context_source": P.get("context_source", ""),
+                    "context_decision": P.get("context_decision", "NO_TRADE"),
+                    "context_confidence": P.get("context_confidence", 0),
+                    "inputs_hash": P.get("context_hash", ""),
+                    "filter_agreed": P.get("context_decision") == exp_dec,
+                    "net_rs": row["rs"],
+                    "reason": reason,
+                })
+            except Exception as exc_aud:
+                log.debug("Context audit log skipped: %s", exc_aud)
         self.pos = None
         self._sync_open_disk(0.0)
         return row
 
-    def on_tick(self, price: float, now: datetime, delta: float = 0.5) -> dict | None:
+    def on_tick(self, price: float, now: datetime, delta: float = 0.5, chain_pub: dict | None = None,
+                flow_pub: dict | None = None, vwap: float | None = None) -> dict | None:
         P = self.pos
         if not P or not price:
             return None
-        sg = P["sg"]
-        pts = sg * (price - P["entry"])
-        P["mfe_pts"] = max(float(P.get("mfe_pts", 0.0)), pts)
-        P["mae_pts"] = min(float(P.get("mae_pts", 0.0)), pts)
-
-        # Smart trailing / breakeven profit-lock when enabled
-        if self.trail and P.get("target_pts", 0) > 0:
-            tgt_pts = float(P["target_pts"])
-            use_d = float(P.get("delta", delta))
-            be_buf = P["cost"] / max(use_d, 0.25) + 1.0
-            if P["mfe_pts"] >= 0.65 * tgt_pts:
-                # Lock breakeven + cost buffer, and trail 45% behind peak MFE once past 75% of target
-                lock_pts = max(be_buf, P["mfe_pts"] - 0.45 * tgt_pts) if P["mfe_pts"] >= 0.75 * tgt_pts else be_buf
-                new_stop = round(P["entry"] + sg * lock_pts, 2)
-                if sg * (new_stop - P["stop"]) > 0:
-                    P["stop"] = new_stop
-                    P["trailed"] = True
-
-        reason = None
-        if sg * (price - P["target"]) >= 0:
-            reason = "target"
-        elif sg * (price - P["stop"]) <= 0:
-            reason = "trail_stop" if P.get("trailed") and pts > 0 else "stop"
-        elif now.strftime("%Y-%m-%d %H:%M:%S") >= P["exit_by"]:
-            reason = "time"
-        elif now.time() >= dtime(15, 25) and str(P.get("entry_time", ""))[11:19] < "15:25:00":
-            reason = "market closing"
+        reason, net_rs, _ = manage_scalp_tick(
+            P, float(price), now, delta=delta, trail=self.trail, realistic=self.realistic,
+            chain_pub=chain_pub, flow_pub=flow_pub, vwap=vwap,
+        )
         if not reason:
-            use_d_mtm = float(P.get("delta", delta))
-            self._sync_open_disk(round((use_d_mtm * pts - P["cost"]) * s1_account()["lot"] * P["lots"], 0))
+            self._sync_open_disk(net_rs)
             return None
-        return self.close_now(price, now, reason, delta)
+        return self.close_now(float(price), now, reason, delta, chain_pub=chain_pub)
 
     @staticmethod
     def trades(strict: bool = False) -> pd.DataFrame:
@@ -478,6 +495,7 @@ class ScalpEngine:
         self._last_block_bar: str = ""
         self.heartbeat_t: float = 0.0
         self.drift = DriftMonitor()
+        self.context_filter = AsyncContextFilter(max_spread_pts=float(PROD_SCALP_CONFIG["max_spread_pts"]))
         self.last_gates: dict = {}
         self.dl_error: str | None = None
         self.flow = None
@@ -505,6 +523,21 @@ class ScalpEngine:
                 chg = 0.0 if prev is None else round(price - prev, 2)
                 self.tape.appendleft({"t": datetime.fromtimestamp(now_ts, IST).strftime("%H:%M:%S"),
                                       "p": round(float(price), 2), "d": chg, "src": source or "live"})
+            if self.paper.pos is not None:
+                with self.lock:
+                    if self.paper.pos is not None:
+                        oc_p = self.chain.public() if self.chain is not None else None
+                        fl_p = self.flow.public() if self.flow is not None else None
+                        cur_vwap = (self.live_R or self.conf_R or {}).get("vwap")
+                        if self.paper.on_tick(
+                            float(price),
+                            datetime.fromtimestamp(now_ts, IST),
+                            self._live_delta(self.paper.pos["side"]),
+                            chain_pub=oc_p,
+                            flow_pub=fl_p,
+                            vwap=cur_vwap,
+                        ):
+                            self.invalidate_today()
         for k, v in (extra or {}).items():
             if k in ("bank", "vix") and v:
                 self.bars.add(k, v, now_ts)
@@ -695,8 +728,17 @@ class ScalpEngine:
         R["feed_gate"] = feed_g
         R["drift"] = drift_g
         R["kill_rules"] = kill_g
+
+        # Async 60s Context Filter (Anthropic Claude + deterministic fallback) & microstructure gates
+        ctx_in = extract_engine_context_inputs(self, R, now, oc_pub, fl_pub)
+        self.context_filter.maybe_refresh_async(lambda: ctx_in, now_ts=now.timestamp())
+        ctx_verdict = self.context_filter.current(now_ts=now.timestamp())
+        micro_g = evaluate_microstructure_gates(R["best"], ctx_in)
+        R["context"] = ctx_verdict
+        R["micro_gate"] = micro_g
+
         self.last_gates = {"feed": feed_g, "quote": quote_g, "drift": drift_g, "quality": qual_g,
-                           "portfolio": port_g, "kill_rules": kill_g}
+                           "portfolio": port_g, "kill_rules": kill_g, "micro": micro_g, "context": ctx_verdict}
 
         raw_intent = R["signal"].startswith("BUY")
         block_reasons = []
@@ -734,6 +776,18 @@ class ScalpEngine:
             msg = "PORTFOLIO LIMIT: " + "; ".join(port_g["reasons"])
             block_reasons.append(("portfolio_risk", msg))
             R["signal"] = "WAIT"
+        if need_chain and not micro_g["ok"]:
+            msg = "MICROSTRUCTURE GATE: " + "; ".join(micro_g["reasons"])
+            block_reasons.append(("microstructure", msg))
+            R["signal"] = "WAIT"
+        ab_check = context_ab_summary()
+        enforce_ctx = bool(PROD_SCALP_CONFIG["require_llm_context"] or os.environ.get("ANTHROPIC_API_KEY", "").strip())
+        if enforce_ctx and not ab_check.get("auto_demote"):
+            want_dec = "BUY_CE" if R["best"] == "CALL" else "BUY_PE"
+            if ctx_verdict.get("decision") != want_dec:
+                msg = f"CONTEXT FILTER ({ctx_verdict.get('source')}): {ctx_verdict.get('decision')} (conf {ctx_verdict.get('confidence')}%)"
+                block_reasons.append(("context_filter", msg))
+                R["signal"] = "WAIT"
 
         for _, txt in block_reasons:
             if txt not in R["why"]:
@@ -1113,7 +1167,11 @@ class ScalpEngine:
         is_open = is_nse_trading_session(now)
         with self.lock:
             if self.paper.pos and self.last_px:
-                if self.paper.on_tick(self.last_px, now, (M or {}).get("delta", 0.5)):
+                oc_step = self.chain.public() if self.chain is not None else None
+                fl_step = self.flow.public() if self.flow is not None else None
+                vw_step = (self.live_R or self.conf_R or {}).get("vwap")
+                if self.paper.on_tick(self.last_px, now, (M or {}).get("delta", 0.5),
+                                      chain_pub=oc_step, flow_pub=fl_step, vwap=vw_step):
                     self.invalidate_today()
             if self.practice.pos and self.last_px:
                 if self.practice.on_tick(self.last_px, now, (M or {}).get("delta", 0.5)):
@@ -1211,6 +1269,8 @@ class ScalpEngine:
                 "position": self.paper.status(self.last_px, (self.M or {}).get("delta", 0.5), now, oc),
                 "trail": self.paper.trail, "manual_cooldown_s": cooldown_left,
                 "feed_gate": feed_g, "drift": self.drift.last_eval,
+                "context": self.context_filter.current(now_ts=now.timestamp()),
+                "context_audit": context_ab_summary(),
                 "portfolio": port_exp,
                 "ticket_gates": ticket_gates,
                 "config_id": s1_config_fingerprint(self.M),
@@ -1225,47 +1285,6 @@ class ScalpEngine:
                              "position": self.practice.status(self.last_px, (self.M or {}).get("delta", 0.5)),
                              "skipped": self.practice.last_skip},
                 "open": is_nse_trading_session(now)}
-
-
-def s1_text(M: dict, R: dict | None = None) -> str:
-    """Plain-text report for the command line."""
-    if not M.get("ok"):
-        return "SCALP 1-MIN: " + M.get("reason", "not ready")
-    rp, st = M["report"], M["setup"]
-    val = M.get("validation") or {}
-    bias = rp.get("bias_audit") or {}
-    L = [f"SCALP 1-MIN  ({M['days']} days of 1-min history, {M['first']} .. {M['last']}, trained {M['trained']} in {M.get('secs', '?')}s)",
-         f"setup     target {st['tx']} x ATR, stop {st['ts']} x ATR, max hold {st['hold']} min, "
-         f"trade when expected >= {M['thr']:+.2f} option pts after costs ({M['cost_pts']} pts)",
-         f"purged WF purge {val.get('purge_bars', 30)} bars, embargo {val.get('embargo_days', 0)} session(s), "
-         f"{val.get('folds', '?')} folds | config {s1_config_fingerprint(M)}"]
-    for name, k in (("selection", "selection"), ("untouched", "holdout")):
-        s = rp[k]
-        if s.get("trades"):
-            pf = f", PF {s['profit_factor']}" if "profit_factor" in s else ""
-            L.append(f"{name:<10}{s['days']} days: {s['trades']} trades ({s['per_day']}/day), win {s['win_pct']}%, "
-                     f"{s['avg_pts']:+.2f} pts/trade{pf}, Rs {s['rs_per_day']:+,.0f}/day per lot")
-        else:
-            L.append(f"{name:<10}{s.get('days', 0)} days: no trades")
-    if bias:
-        ci = bias.get("holdout_ci95_pts", [0, 0])
-        L.append(f"bias-audit {bias.get('n_trials', 48)} trials: DSR {bias.get('dsr_prob', 0):.3f}, "
-                 f"PBO {bias.get('pbo_pct', 'n/a')}%, holdout 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}] pts/tr "
-                 f"(P>0 = {bias.get('boot_prob_pos', 0):.2f})")
-    fo = rp.get("forced") or {}
-    if fo.get("trades"):
-        L.append(f"anyway    trading the better side every time on untouched days: {fo['trades']} trades, "
-                 f"win {fo['win_pct']}%, {fo['avg_pts']:+.2f} pts/trade, Rs {fo['rs_per_day']:+,.0f}/day per lot")
-    dr = rp["direction"]
-    if dr.get("acc") is not None:
-        L.append(f"next 1 min right {dr['acc']}% (always-guess {dr['acc_base']}%), skill {dr['skill_pct']:+.2f}%")
-    L.append(("by regime " if rp.get("regime_basis") != "anyway" else "anyway by regime ") + " | ".join(
-        f"{r} {v.get('trades', 0)} tr {v.get('avg_pts', 0):+.2f}" for r, v in rp["by_regime"].items()))
-    L.append("VERDICT   " + ("EDGE PROVEN - " if M["gate"]["ok"] else "NO TRADE - ") + M["gate"]["why"])
-    if R:
-        L.append(f"NOW {R['bar']}  {R['signal']}  ({R['best']} expected {R['ev_best']:+.2f} pts, conviction {R.get('conviction', 50)}%, "
-                 f"next 1 min up {R['next1']['p_up'] * 100:.0f}%, regime {R['regime']}, {R.get('latency_ms', 0)} ms)")
-    return "\n".join(L)
 
 
 __all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

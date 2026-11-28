@@ -125,6 +125,8 @@ export interface ScalpPosition {
   used: number;
   risk_rs: number;
   trailed?: boolean;
+  rupee_trailed?: boolean;
+  peak_net_rs?: number;
   fill_ratio?: number;
   mfe_pts?: number;
   mae_pts?: number;
@@ -169,6 +171,31 @@ export interface ServerTicketGates {
   cooldown_s: number;
 }
 
+export interface ContextVerdict {
+  decision: "BUY_CE" | "BUY_PE" | "NO_TRADE";
+  confidence: number;
+  regime: string;
+  confirming_signals: string[];
+  contradicting_signals: string[];
+  reversal_risk: "LOW" | "MEDIUM" | "HIGH";
+  news_impact: "none" | "supportive" | "adverse";
+  invalidation?: string;
+  valid_for_seconds?: number;
+  source?: string;
+  expired?: boolean;
+}
+
+export interface ContextAuditSummary {
+  trades: number;
+  approved_trades: number;
+  blocked_trades: number;
+  all_net_rs: number;
+  approved_net_rs: number;
+  blocked_net_rs: number;
+  net_lift_rs: number;
+  auto_demote: boolean;
+}
+
 export interface ScalpState {
   status: string;
   open: boolean;
@@ -182,6 +209,8 @@ export interface ScalpState {
   position: ScalpPosition | null;
   portfolio?: PortfolioExposure;
   ticket_gates?: ServerTicketGates;
+  context?: ContextVerdict;
+  context_audit?: ContextAuditSummary;
   feed_gate?: {
     ok: boolean;
     degraded?: boolean;
