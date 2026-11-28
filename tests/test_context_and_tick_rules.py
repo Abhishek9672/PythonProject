@@ -368,3 +368,69 @@ class TestTickRulesAndClaudeContextFilter(Base):
         df = b.ScalpPaper.trades(strict=True)
         self.assertEqual(len(df), 1)
         self.assertEqual(df.iloc[0]["reason"], "target")
+
+    def test_broker_nfo_option_sl_limit_place_and_monotone_ratchet(self):
+        # 1) PaperBroker is a safe no-op
+        pb = b.PaperBroker()
+        self.assertIsNone(pb.place_option_sl_limit("NIFTY03DEC2625000CE", "45678", 65, 150.0))
+
+        # 2) AngelOneBroker places NFO STOPLOSS_LIMIT and ratchets upward monotonically
+        placed_calls = []
+        modified_calls = []
+        angel = object.__new__(b.AngelOneBroker)
+        angel._last_call = 0.0
+        angel.api = types.SimpleNamespace(
+            placeOrder=lambda p: (placed_calls.append(p) or "ANG-SL-1"),
+            modifyOrder=lambda p: (modified_calls.append(p) or "ANG-SL-1"),
+        )
+
+        res_ang = angel.place_option_sl_limit(
+            "NIFTY03DEC2625000CE", "45678", qty=65, entry_premium=150.0, max_loss_rs=2000.0, tag="scalp-sl-1"
+        )
+        self.assertEqual(res_ang["order_id"], "ANG-SL-1")
+        self.assertEqual(placed_calls[0]["variety"], "STOPLOSS")
+        self.assertEqual(placed_calls[0]["exchange"], "NFO")
+        self.assertEqual(placed_calls[0]["ordertype"], "STOPLOSS_LIMIT")
+        self.assertEqual(placed_calls[0]["transactiontype"], "SELL")
+        self.assertLess(float(placed_calls[0]["price"]), float(placed_calls[0]["triggerprice"]))
+
+        # Sub-threshold peak (+Rs 900 < +Rs 2,150) does NOT modify existing trigger
+        no_mod = angel.modify_option_sl_limit(
+            "ANG-SL-1", "NIFTY03DEC2625000CE", "45678", qty=65, entry_premium=150.0,
+            peak_net_rs=900.0, current_trigger=res_ang["trigger_price"],
+        )
+        self.assertIsNone(no_mod)
+        self.assertEqual(len(modified_calls), 0)
+
+        # Peak +Rs 2,900 (>= +Rs 2,150) ratchets trigger above entry premium!
+        ratcheted = angel.modify_option_sl_limit(
+            "ANG-SL-1", "NIFTY03DEC2625000CE", "45678", qty=65, entry_premium=150.0,
+            peak_net_rs=2900.0, current_trigger=res_ang["trigger_price"],
+        )
+        self.assertIsNotNone(ratcheted)
+        self.assertTrue(ratcheted["trailed"])
+        self.assertGreater(ratcheted["trigger_price"], 150.0)
+        self.assertEqual(len(modified_calls), 1)
+        self.assertEqual(modified_calls[0]["orderid"], "ANG-SL-1")
+
+        # 3) ZerodhaBroker places NFO order_type="SL" and ratchets monotonically
+        kite_placed = []
+        kite_modified = []
+        z = object.__new__(b.ZerodhaBroker)
+        z._last_call = 0.0
+        z.k = types.SimpleNamespace(
+            place_order=lambda **kw: (kite_placed.append(kw) or "KITE-SL-9"),
+            modify_order=lambda **kw: (kite_modified.append(kw) or "KITE-SL-9"),
+        )
+        res_z = z.place_option_sl_limit("NIFTY26DEC25000CE", qty=65, entry_premium=150.0, tag="sltag12345")
+        self.assertEqual(res_z["order_id"], "KITE-SL-9")
+        self.assertEqual(kite_placed[0]["exchange"], "NFO")
+        self.assertEqual(kite_placed[0]["order_type"], "SL")
+        self.assertEqual(kite_placed[0]["tag"], "sltag123")
+        z_mod = z.modify_option_sl_limit(
+            "KITE-SL-9", "NIFTY26DEC25000CE", qty=65, entry_premium=150.0,
+            peak_net_rs=3000.0, current_trigger=res_z["trigger_price"],
+        )
+        self.assertIsNotNone(z_mod)
+        self.assertEqual(len(kite_modified), 1)
+        self.assertGreater(kite_modified[0]["trigger_price"], 150.0)

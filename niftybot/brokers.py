@@ -59,6 +59,33 @@ class PaperBroker:
     def gtt_states(self, pos):
         return []
 
+    def place_option_sl_limit(
+        self,
+        tradingsymbol: str,
+        token: str,
+        qty: int,
+        entry_premium: float,
+        max_loss_rs: float = 2000.0,
+        peak_net_rs: float = 0.0,
+        product: str = "INTRADAY",
+        tag: str | None = None,
+    ) -> dict | None:
+        return None
+
+    def modify_option_sl_limit(
+        self,
+        order_id: str,
+        tradingsymbol: str,
+        token: str,
+        qty: int,
+        entry_premium: float,
+        peak_net_rs: float,
+        current_trigger: float | None = None,
+        max_loss_rs: float = 2000.0,
+        product: str = "INTRADAY",
+    ) -> dict | None:
+        return None
+
     TRIGGERED = ()
     ARMED = ()
 
@@ -520,6 +547,96 @@ class AngelOneBroker(LiveOrders):
                 failed.append(rid_s)
         return failed
 
+    # ---- NFO option exchange-resting STOPLOSS_LIMIT (SL-L) ------------------
+    def place_option_sl_limit(
+        self,
+        tradingsymbol: str,
+        token: str,
+        qty: int,
+        entry_premium: float,
+        max_loss_rs: float = 2000.0,
+        peak_net_rs: float = 0.0,
+        product: str = "INTRADAY",
+        tag: str | None = None,
+    ) -> dict:
+        """Place an exchange-resting NFO STOPLOSS_LIMIT (SL-L) protective exit order via SmartAPI."""
+        spec = build_option_sl_limit_order(
+            entry_premium=entry_premium,
+            qty=qty,
+            max_loss_rs=max_loss_rs,
+            peak_net_rs=peak_net_rs,
+        )
+        params = {
+            "variety": "STOPLOSS",
+            "tradingsymbol": tradingsymbol,
+            "symboltoken": str(token),
+            "transactiontype": "SELL",
+            "exchange": "NFO",
+            "ordertype": "STOPLOSS_LIMIT",
+            "producttype": product,
+            "duration": "DAY",
+            "price": f"{spec['limit_price']:.2f}",
+            "triggerprice": f"{spec['trigger_price']:.2f}",
+            "squareoff": "0",
+            "stoploss": "0",
+            "quantity": str(spec["qty"]),
+        }
+        if tag:
+            params["ordertag"] = tag[:12]
+        self._throttle()
+        oid = self._api(self.api.placeOrder, params)
+        if not oid:
+            raise RuntimeError(f"NFO SL-L {tradingsymbol} rejected by Angel One")
+        log.info(
+            "[LIVE] Placed NFO SL-L %s for %s x%d: trigger %.2f / limit %.2f",
+            oid, tradingsymbol, spec["qty"], spec["trigger_price"], spec["limit_price"],
+        )
+        return {**spec, "order_id": str(oid), "tradingsymbol": tradingsymbol, "product": product}
+
+    def modify_option_sl_limit(
+        self,
+        order_id: str,
+        tradingsymbol: str,
+        token: str,
+        qty: int,
+        entry_premium: float,
+        peak_net_rs: float,
+        current_trigger: float | None = None,
+        max_loss_rs: float = 2000.0,
+        product: str = "INTRADAY",
+    ) -> dict | None:
+        """Ratchet an existing NFO STOPLOSS_LIMIT order upward once peak_net_rs crosses +₹2,150."""
+        spec = build_option_sl_limit_order(
+            entry_premium=entry_premium,
+            qty=qty,
+            max_loss_rs=max_loss_rs,
+            peak_net_rs=peak_net_rs,
+        )
+        if current_trigger is not None and spec["trigger_price"] <= round(float(current_trigger), 2):
+            return None
+        params = {
+            "variety": "STOPLOSS",
+            "orderid": str(order_id),
+            "ordertype": "STOPLOSS_LIMIT",
+            "producttype": product,
+            "duration": "DAY",
+            "price": f"{spec['limit_price']:.2f}",
+            "triggerprice": f"{spec['trigger_price']:.2f}",
+            "quantity": str(spec["qty"]),
+            "tradingsymbol": tradingsymbol,
+            "exchange": "NFO",
+            "symboltoken": str(token),
+        }
+        self._throttle()
+        out = self._api(self.api.modifyOrder, params)
+        if not out:
+            raise RuntimeError(f"NFO SL-L modify {order_id} for {tradingsymbol} failed")
+        log.info(
+            "[LIVE] Ratcheted NFO SL-L %s for %s: trigger %.2f / limit %.2f",
+            order_id, tradingsymbol, spec["trigger_price"], spec["limit_price"],
+        )
+        return {**spec, "order_id": str(order_id), "tradingsymbol": tradingsymbol, "product": product}
+
 
 def build_option_sl_limit_order(
     entry_premium: float,
@@ -721,6 +838,82 @@ class ZerodhaBroker(LiveOrders):
             log.error("Could not delete GTT %s for %s: %s", gid, pos.symbol, e)
             return [gid]
         return []
+
+    def place_option_sl_limit(
+        self,
+        tradingsymbol: str,
+        token: str = "",
+        qty: int = 0,
+        entry_premium: float = 0.0,
+        max_loss_rs: float = 2000.0,
+        peak_net_rs: float = 0.0,
+        product: str = "MIS",
+        tag: str | None = None,
+    ) -> dict:
+        """Place an exchange-resting NFO SL (`STOPLOSS_LIMIT`) exit order via Zerodha Kite Connect."""
+        spec = build_option_sl_limit_order(
+            entry_premium=entry_premium,
+            qty=qty,
+            max_loss_rs=max_loss_rs,
+            peak_net_rs=peak_net_rs,
+        )
+        kw = {"tag": tag[:8]} if tag else {}
+        self._throttle()
+        oid = self.k.place_order(
+            variety="regular",
+            exchange="NFO",
+            tradingsymbol=tradingsymbol,
+            transaction_type="SELL",
+            quantity=spec["qty"],
+            product=product,
+            order_type="SL",
+            price=spec["limit_price"],
+            trigger_price=spec["trigger_price"],
+            validity="DAY",
+            **kw,
+        )
+        log.info(
+            "[LIVE] Placed Kite NFO SL-L %s for %s x%d: trigger %.2f / limit %.2f",
+            oid, tradingsymbol, spec["qty"], spec["trigger_price"], spec["limit_price"],
+        )
+        return {**spec, "order_id": str(oid), "tradingsymbol": tradingsymbol, "product": product}
+
+    def modify_option_sl_limit(
+        self,
+        order_id: str,
+        tradingsymbol: str,
+        token: str = "",
+        qty: int = 0,
+        entry_premium: float = 0.0,
+        peak_net_rs: float = 0.0,
+        current_trigger: float | None = None,
+        max_loss_rs: float = 2000.0,
+        product: str = "MIS",
+    ) -> dict | None:
+        """Ratchet an existing Kite NFO SL (`STOPLOSS_LIMIT`) order upward once profit trail arms."""
+        spec = build_option_sl_limit_order(
+            entry_premium=entry_premium,
+            qty=qty,
+            max_loss_rs=max_loss_rs,
+            peak_net_rs=peak_net_rs,
+        )
+        if current_trigger is not None and spec["trigger_price"] <= round(float(current_trigger), 2):
+            return None
+        self._throttle()
+        self.k.modify_order(
+            variety="regular",
+            order_id=str(order_id),
+            quantity=spec["qty"],
+            order_type="SL",
+            price=spec["limit_price"],
+            trigger_price=spec["trigger_price"],
+            validity="DAY",
+        )
+        log.info(
+            "[LIVE] Ratcheted Kite NFO SL-L %s for %s: trigger %.2f / limit %.2f",
+            order_id, tradingsymbol, spec["trigger_price"], spec["limit_price"],
+        )
+        return {**spec, "order_id": str(order_id), "tradingsymbol": tradingsymbol, "product": product}
 
 
 __all__ = [_k for _k in list(globals()) if not _k.startswith("__")]
