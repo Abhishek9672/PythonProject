@@ -43,7 +43,7 @@ class Base(unittest.TestCase):
                      "FII_HISTORY", "LOCK_FILE", "DB_FILE", "REPORTS_DIR", "INSTRUMENTS_FILE",
                      "HOLIDAY_FILE", "RISK_LOCK_FILE", "MEMBERSHIP_FILE", "VOLUME_PROFILE_FILE",
                      "RESULTS_FILE", "M5_LOG", "HIST5_DIR", "M5_POS_FILE", "M5_TRADES_FILE",
-                     "HIST1_DIR", "S1_TRADES_FILE", "S1_LOG_FILE", "S1_BLOCKED_FILE",
+                     "HIST1_DIR", "S1_TRADES_FILE", "S1_ARCHIVE_FILE", "S1_LOG_FILE", "S1_BLOCKED_FILE",
                      "S1_RETRAIN_LOG_FILE", "S1_OPEN_POS_FILE", "BOT_HEARTBEAT_FILE",
                      "RISK_APPROVAL_LOCK_FILE", "RISK_RESERVATIONS_FILE",
                      "OC_DIR", "HISTORY_TRIES_FILE", "VOL_DIR", "FLOW_DIR"]:
@@ -4038,6 +4038,84 @@ class TestMasterChecklistItems1To32(Base):
         appr_killed = bot.risk.approve("stock", "XYZ", 100.0, 2, 95.0)
         self.assertFalse(appr_killed.ok)
         self.assertTrue(any("kill rule" in r for r in appr_killed.reasons), appr_killed.reasons)
+
+
+class TestPostUpgradeRound2(Base):
+    """Targeted regression tests for post-upgrade round-2 safety, gate parity, and calendar fixes."""
+
+    def test_clear_manual_preserves_valid_losses_open_pos_and_archives_invalid_atomically(self):
+        day = dt.date(2026, 11, 26)
+        now = dt.datetime(2026, 11, 26, 11, 30, 0, tzinfo=b.IST)
+        # Seed S1_TRADES_FILE with:
+        # 1) valid=1 in-session manual loss of Rs -2,500 (breaches 2% = Rs -2,000 daily loss cap!)
+        # 2) valid=0 off-hours manual test row of Rs -500
+        # 3) valid=1 signal trade of Rs +300
+        base_row = {c: None for c in b.ScalpPaper.COLS}
+        pd.DataFrame([
+            base_row | {
+                "kind": "manual", "side": "CALL", "entry_time": "2026-11-26 10:15:00",
+                "exit_time": "2026-11-26 10:20:00", "regime": "DOWN", "option_pts": -25.0,
+                "lots": 1, "rs": -2500.0, "valid": 1,
+            },
+            base_row | {
+                "kind": "manual", "side": "PUT", "entry_time": "2026-11-26 21:15:00",
+                "exit_time": "2026-11-26 21:20:00", "regime": "UP", "option_pts": -5.0,
+                "lots": 1, "rs": -500.0, "valid": 0,
+            },
+            base_row | {
+                "kind": "signal", "side": "CALL", "entry_time": "2026-11-26 09:45:00",
+                "exit_time": "2026-11-26 09:52:00", "regime": "UP", "option_pts": 3.0,
+                "lots": 1, "rs": 300.0, "valid": 1,
+            },
+        ]).to_csv(b.S1_TRADES_FILE, index=False)
+
+        eng = b.ScalpEngine(b.DataFeed(), enforce_prod=False)
+        # Simulate an open manual position — clear_manual MUST NEVER drop an open position!
+        open_pos = {
+            "kind": "manual", "side": "CALL", "sg": 1, "entry_time": "2026-11-26 11:25:00",
+            "entry": 25000.0, "target": 25040.0, "stop": 24980.0, "exit_by": "2026-11-26 11:40:00",
+            "lots": 1, "premium": 120.0, "used": 7800.0, "risk_rs": 650.0, "cost": 1.2, "delta": 0.5, "valid": 1,
+        }
+        eng.paper.pos = dict(open_pos)
+
+        code, res = eng.action({"action": "clear_manual"}, now=now)
+        self.assertEqual(code, 200)
+        self.assertEqual(res["archived_rows"], 1)
+        self.assertEqual(res["kept_rows"], 2)
+        self.assertTrue(res["open_position_untouched"])
+
+        # Open manual position is still intact
+        self.assertIsNotNone(eng.paper.pos)
+        self.assertEqual(eng.paper.pos["entry_time"], "2026-11-26 11:25:00")
+
+        # Valid=1 manual loss (-2500) and signal trade (+300) remain in S1_TRADES_FILE
+        kept = b.ScalpPaper.trades(strict=True)
+        self.assertEqual(len(kept), 2)
+        self.assertEqual(sorted(kept["rs"].tolist()), [-2500.0, 300.0])
+
+        # Off-hours valid=0 row was moved to S1_ARCHIVE_FILE, not deleted silently
+        self.assertTrue(b.S1_ARCHIVE_FILE.exists())
+        arch = pd.read_csv(b.S1_ARCHIVE_FILE)
+        self.assertEqual(len(arch), 1)
+        self.assertEqual(float(arch.iloc[0]["rs"]), -500.0)
+        self.assertEqual(int(arch.iloc[0]["valid"]), 0)
+
+        # Daily loss limit (-2500 + 300 = -2200 <= -2000 limit) STILL blocks new trades!
+        eng.paper.pos = None  # clear open pos to test daily loss cap directly
+        port_chk = b.portfolio_risk_check("CALL", 500.0, 5000.0, eng, day=day)
+        self.assertFalse(port_chk["ok"])
+        self.assertTrue(any("daily loss" in r.lower() for r in port_chk["reasons"]), port_chk["reasons"])
+
+        # Append-only hash-chained audit trail recorded ARCHIVE_INVALID_MANUAL_TRADES
+        db = b.ExecDB(b.DB_FILE)
+        try:
+            ok_chain, _ = db.verify_chain()
+            self.assertTrue(ok_chain)
+            evs = [r[0] for r in db.con.execute("SELECT event FROM events").fetchall()]
+            self.assertIn("ARCHIVE_INVALID_MANUAL_TRADES", evs)
+        finally:
+            db.con.close()
+
 
 
 

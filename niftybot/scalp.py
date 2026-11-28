@@ -54,7 +54,20 @@ S1_RULES = {"delta": 0.5, "first_min": 5, "last_min": 355,  # entries 9:20 .. 15
 S1_SYMS = {"nifty": "^NSEI", "bank": "^NSEBANK", "vix": "^INDIAVIX"}
 S1_MODEL_FILE_NAME = "scalp_model.json"
 S1_TRADES_FILE = BASE_DIR / "scalp_paper_trades.csv"
+S1_ARCHIVE_FILE = BASE_DIR / "scalp_paper_trades_archive.csv"
 S1_LOG_FILE = BASE_DIR / "scalp_log.csv"
+
+
+def _atomic_write_csv(df: pd.DataFrame, path: Path) -> None:
+    """Write a DataFrame to `path` atomically via a unique per-process temp file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        df.to_csv(tmp, index=False)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------- data
@@ -1849,6 +1862,58 @@ class ScalpEngine:
                     return 200, {"ok": True, "position": st_now}
             except RiskLockTimeoutError as exc:
                 return 409, {"error": str(exc)}
+        if act == "clear_manual":
+            try:
+                with cross_process_risk_lock():
+                    with self.lock:
+                        archived_n = 0
+                        kept_n = 0
+                        arch_path = (
+                            S1_ARCHIVE_FILE
+                            if S1_ARCHIVE_FILE.parent == S1_TRADES_FILE.parent
+                            else S1_TRADES_FILE.with_name(f"{S1_TRADES_FILE.stem}_archive.csv")
+                        )
+                        if S1_TRADES_FILE.exists():
+                            t = ScalpPaper.trades(strict=True)
+                            v_col = pd.to_numeric(t["valid"], errors="coerce").fillna(1).astype(int)
+                            invalid_manual = (t["kind"] == "manual") & (v_col == 0)
+                            to_archive = t[invalid_manual].copy()
+                            kept = t[~invalid_manual].copy()
+                            archived_n = int(len(to_archive))
+                            kept_n = int(len(kept))
+                            if archived_n > 0:
+                                to_archive["archived_at"] = now.isoformat(timespec="seconds")
+                                if arch_path.exists():
+                                    prev_arch = pd.read_csv(arch_path)
+                                    arch_df = pd.concat([prev_arch, to_archive], ignore_index=True)
+                                else:
+                                    arch_df = to_archive
+                                _atomic_write_csv(arch_df, arch_path)
+                                _atomic_write_csv(kept, S1_TRADES_FILE)
+                        open_untouched = self.paper.pos is not None
+                        self.invalidate_today()
+                    db = ExecDB(DB_FILE)
+                    try:
+                        db.event(
+                            "-",
+                            "ARCHIVE_INVALID_MANUAL_TRADES",
+                            json.dumps({
+                                "archived_rows": archived_n,
+                                "kept_rows": kept_n,
+                                "archive_file": str(arch_path),
+                                "open_position_untouched": open_untouched,
+                            }),
+                        )
+                    finally:
+                        db.con.close()
+                    return 200, {
+                        "ok": True,
+                        "archived_rows": archived_n,
+                        "kept_rows": kept_n,
+                        "open_position_untouched": open_untouched,
+                    }
+            except RiskLockTimeoutError as exc:
+                return 409, {"error": str(exc)}
         with self.lock:
             if act == "arm_manual":
                 side = str(req.get("side") or "").upper()
@@ -1910,15 +1975,6 @@ class ScalpEngine:
                 else:
                     return 400, {"error": "unknown practice mode"}
                 return 200, {"ok": True, "on": S1_PRACTICE["on"], "mode": S1_PRACTICE["mode"], "research_only": True}
-            if act == "clear_manual":
-                if S1_TRADES_FILE.exists():
-                    t = ScalpPaper.trades()
-                    t[t["kind"] != "manual"].to_csv(S1_TRADES_FILE, index=False)
-                if self.paper.pos and self.paper.pos.get("kind") == "manual":
-                    self.paper.pos = None
-                    self.paper._sync_open_disk(0.0)
-                self.invalidate_today()
-                return 200, {"ok": True}
         return 400, {"error": "unknown scalp action"}
 
     # ---- one update

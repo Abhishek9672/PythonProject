@@ -150,11 +150,6 @@ export function TradeWorkspace({
           <span className="sec-title">
             PAPER SCALPS · SHARED PORTFOLIO EQUITY ₹{Math.round(sharedEq).toLocaleString("en-IN")} (1 POOL)
           </span>
-          {D?.today?.manual && (
-            <button className="btn" onClick={() => void scalpAct({ action: "clear_manual" }, "Cleared manual trades")}>
-              Clear Manual Test Trades
-            </button>
-          )}
         </div>
         <div className="card-body">
           {["signal", "manual", "shadow"].map((bk) => {
