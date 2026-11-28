@@ -4182,6 +4182,24 @@ class TestPostUpgradeRound2(Base):
         b._HOLIDAY_MEM.update(path=None, mtime=None, dates=set())
         self.assertIsNone(b.december_holiday_rollover_warning(dt.date(2026, 12, 10)))
 
+    def test_backend_module_splits_and_explicit_imports_enforced(self):
+        import niftybot as pkg
+
+        for mod_name in ("scalp", "scalp_engine", "governance", "portfolio_risk", "engine", "engine_ops", "dashboard", "watchdog"):
+            path = ROOT / "niftybot" / f"{mod_name}.py"
+            self.assertTrue(path.exists(), f"Missing {path}")
+            self.assertLess(len(path.read_text().splitlines()), 1300, f"{mod_name}.py exceeds 1300 lines")
+
+        # Every module in EXPLICIT_IMPORT_MODULES has zero wildcard imports and zero injected namespace globals
+        for mod_name in pkg.EXPLICIT_IMPORT_MODULES:
+            path = ROOT / "niftybot" / f"{mod_name}.py"
+            if path.exists():
+                src_txt = path.read_text()
+                self.assertNotIn("import *", src_txt, f"{mod_name}.py still uses wildcard import *")
+            if mod_name in pkg.modules:
+                self.assertNotIn("Bot", vars(pkg.modules[mod_name]), f"{mod_name} received implicit Bot global")
+
+
 
 
 

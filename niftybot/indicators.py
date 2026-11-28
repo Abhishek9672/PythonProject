@@ -1,16 +1,13 @@
-"""Technical indicators.
-
-Part of the niftybot package - every module sees every name, exactly as when this
-was one file (see niftybot/__init__.py)."""
+"""Technical indicators and Black-Scholes option pricing (explicit-import module)."""
 from __future__ import annotations
 
-from .config import *  # noqa: F401,F403
-from .logs import *  # noqa: F401,F403
+from math import erf, exp, log, sqrt
+from typing import Optional, Tuple
 
+import numpy as np
+import pandas as pd
 
-# ---------------------------------------------------------------------------
-# INDICATORS (pure pandas, no TA-lib needed)
-# ---------------------------------------------------------------------------
+from .config import CFG, StockFilters
 
 
 def ema(s: pd.Series, n: int) -> pd.Series:
@@ -23,9 +20,9 @@ def rsi(close: pd.Series, n: int = 14) -> pd.Series:
     dn = (-d.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
     rs = up / dn.replace(0, np.nan)
     out = 100 - 100 / (1 + rs)
-    out = out.where(dn != 0, 100.0)               # only gains -> 100
-    out = out.where((up != 0) | (dn != 0), 50.0)  # completely flat -> 50, not 100
-    return out.fillna(50.0)                        # first candle has no change yet
+    out = out.where(dn != 0, 100.0)
+    out = out.where((up != 0) | (dn != 0), 50.0)
+    return out.fillna(50.0)
 
 
 def atr(df: pd.DataFrame, n: int = 14) -> pd.Series:
@@ -48,14 +45,17 @@ def adx(df: pd.DataFrame, n: int = 14) -> pd.Series:
     return dx.ewm(alpha=1 / n, adjust=False).mean().fillna(0)
 
 
-def macd(close: pd.Series, f: int = 12, s: int = 26, sig: int = 9):
+def macd(close: pd.Series, f: int = 12, s: int = 26, sig: int = 9) -> Tuple[pd.Series, pd.Series, pd.Series]:
     line = ema(close, f) - ema(close, s)
     signal = ema(line, sig)
     return line, signal, line - signal
 
 
-def add_indicators(df: pd.DataFrame, nifty_close: pd.Series | None = None,
-                   sf: StockFilters = CFG.stock) -> pd.DataFrame:
+def add_indicators(
+    df: pd.DataFrame,
+    nifty_close: Optional[pd.Series] = None,
+    sf: StockFilters = CFG.stock,
+) -> pd.DataFrame:
     df = df.copy()
     df["ema_fast"] = ema(df["Close"], sf.ema_fast)
     df["ema_mid"] = ema(df["Close"], sf.ema_mid)
@@ -69,27 +69,31 @@ def add_indicators(df: pd.DataFrame, nifty_close: pd.Series | None = None,
     df["turnover_cr"] = (df["Close"] * df["Volume"]).rolling(20).mean() / 1e7
     if nifty_close is not None:
         n = nifty_close.reindex(df.index).ffill()
-        df["rs"] = (df["Close"].ffill().pct_change(sf.rs_days, fill_method=None)
-                    - n.pct_change(sf.rs_days, fill_method=None)) * 100
+        df["rs"] = (
+            df["Close"].ffill().pct_change(sf.rs_days, fill_method=None)
+            - n.pct_change(sf.rs_days, fill_method=None)
+        ) * 100
     else:
         df["rs"] = np.nan
     return df
 
 
+def _norm_cdf_bs(x: float) -> float:
+    return 0.5 * (1.0 + erf(x / sqrt(2.0)))
+
+
 def bs_price(S: float, K: float, T: float, r: float, sigma: float, kind: str) -> float:
     """Black-Scholes premium; used only when NSE option prices are unavailable."""
-    from math import log, sqrt, exp, erf
-    N = lambda x: 0.5 * (1 + erf(x / sqrt(2)))
     if T <= 0 or sigma <= 0:
         return max(0.0, S - K) if kind == "CE" else max(0.0, K - S)
     d1 = (log(S / K) + (r + 0.5 * sigma ** 2) * T) / (sigma * sqrt(T))
     d2 = d1 - sigma * sqrt(T)
     if kind == "CE":
-        return S * N(d1) - K * exp(-r * T) * N(d2)
-    return K * exp(-r * T) * N(-d2) - S * N(-d1)
+        return S * _norm_cdf_bs(d1) - K * exp(-r * T) * _norm_cdf_bs(d2)
+    return K * exp(-r * T) * _norm_cdf_bs(-d2) - S * _norm_cdf_bs(-d1)
 
 
-def implied_vol(price: float, S: float, K: float, T: float, r: float, kind: str) -> float | None:
+def implied_vol(price: float, S: float, K: float, T: float, r: float, kind: str) -> Optional[float]:
     """The volatility at which Black-Scholes gives this market price (bisection); None if impossible."""
     if not price or price <= 0 or T <= 0 or S <= 0:
         return None
@@ -108,4 +112,13 @@ def implied_vol(price: float, S: float, K: float, T: float, r: float, kind: str)
     return (lo + hi) / 2
 
 
-__all__ = [_k for _k in list(globals()) if not _k.startswith("__")]
+__all__ = [
+    "add_indicators",
+    "adx",
+    "atr",
+    "bs_price",
+    "ema",
+    "implied_vol",
+    "macd",
+    "rsi",
+]
