@@ -4250,7 +4250,9 @@ class TestPostUpgradeRound2(Base):
                 src_txt = path.read_text()
                 self.assertNotIn("import *", src_txt, f"{mod_name}.py still uses wildcard import *")
             if mod_name in pkg.modules:
-                self.assertNotIn("Bot", vars(pkg.modules[mod_name]), f"{mod_name} received implicit Bot global")
+                sentinel = "FlowTracker" if mod_name == "engine" else "Bot"
+                self.assertNotIn(sentinel, vars(pkg.modules[mod_name]),
+                                 f"{mod_name} received implicit {sentinel} global")
 
     def test_pre_2024_nifty50_constituent_history_synced_on_disk(self):
         disk_csv = (ROOT / "config" / "nifty50_membership.csv").read_text()

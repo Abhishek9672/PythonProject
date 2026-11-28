@@ -170,14 +170,15 @@ def all_execution_trades_checked() -> tuple[pd.DataFrame, list[str]]:
             log.error("Could not read TRADE_LOG for risk limits: %s", e)
             errors.append(f"TRADE_LOG unreadable ({e})")
 
-    from . import scalp as _sc
-    from . import governance as _gov
     from . import advisor as _adv
+    from . import governance as _gov
+    from . import scalp as _sc
     from . import sizing as _sz
+    from .scalp_engine import ScalpPaper
 
     if _sc.S1_TRADES_FILE.exists():
         try:
-            st_df = _sc.ScalpPaper.trades(strict=True)
+            st_df = ScalpPaper.trades(strict=True)
             if not st_df.empty and "kind" in st_df.columns:
                 valid_m = pd.to_numeric(st_df.get("valid", 1), errors="coerce").fillna(1).astype(int) == 1
                 ex_s = st_df[st_df["kind"].isin(["signal", "manual"]) & valid_m]
@@ -268,9 +269,9 @@ def equity_drawdown_pct(unrealized: float = 0.0) -> float:
     df = all_execution_trades()
     other_open = 0.0
     try:
-        from . import governance as _gov
         from . import dashboard as _dash
-        other_open = _gov.RISK_BUDGET.non_swing_open_pnl_rs(getattr(_dash, "_ACTIVE_SCALP", None))
+        from . import portfolio_risk as _pr
+        other_open = _pr.RISK_BUDGET.non_swing_open_pnl_rs(getattr(_dash, "_ACTIVE_SCALP", None))
     except Exception as e:
         log.debug("Cross-book open P&L read skipped in equity_drawdown_pct: %s", e)
     eq = cap + (df["pnl"].astype(float).cumsum() if not df.empty else pd.Series([0.0]))
@@ -300,9 +301,9 @@ def risk_limit_checks(state=None, unrealized: float = 0.0) -> list[tuple[str, bo
     _, ledger_errs = all_execution_trades_checked()
     other_day = 0.0
     try:
-        from . import governance as _gov
         from . import dashboard as _dash
-        exp_ns = _gov.RISK_BUDGET.exposure(
+        from . import portfolio_risk as _pr
+        exp_ns = _pr.RISK_BUDGET.exposure(
             scalp_engine=getattr(_dash, "_ACTIVE_SCALP", None), state=State(), include_swing=False
         )
         other_day = float(exp_ns["net_today_rs"])

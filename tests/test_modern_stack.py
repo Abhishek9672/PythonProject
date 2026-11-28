@@ -209,6 +209,17 @@ class TestModernStackUpgrade(unittest.TestCase):
             self.assertIn(required_step, ci_src)
         pw_src = (ROOT / "frontend/playwright.config.ts").read_text()
         self.assertIn("process.env.CI", pw_src)
+
+        import niftybot
+        expected_explicit = {
+            "config", "logs", "indicators", "state", "engine_ops", "engine",
+            "scalp_engine", "governance", "portfolio_risk", "docgen", "watchdog",
+            "schemas", "lakehouse", "scheduler", "api_server", "worker_service",
+        }
+        self.assertTrue(expected_explicit.issubset(niftybot.EXPLICIT_IMPORT_MODULES))
+        for mod_name in expected_explicit:
+            mod_src = (ROOT / "niftybot" / f"{mod_name}.py").read_text()
+            self.assertNotIn("import *", mod_src, f"{mod_name}.py still has wildcard import")
         app_src = (ROOT / "frontend/src/App.tsx").read_text()
         chart_src = (ROOT / "frontend/src/components/PriceChart.tsx").read_text()
         self.assertLess(len(app_src.splitlines()), 400)

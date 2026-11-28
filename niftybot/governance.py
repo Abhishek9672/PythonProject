@@ -1,26 +1,37 @@
 """Institutional execution governance, realistic microstructure fill simulation,
 cross-book portfolio risk, continuous drift detection, statistical overfitting audits,
-measured latency percentiles, and daily trade/block reconciliation.
-
-Part of the niftybot package - every module sees every name (see niftybot/__init__.py)."""
+measured latency percentiles, and daily trade/block reconciliation."""
 from __future__ import annotations
 
 import contextlib
 import dataclasses
+import hashlib
+import json
+import math
+import os
+import threading
+import time
 from collections import deque
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from datetime import time as dtime
 
-from .config import *  # noqa: F401,F403
-from .logs import *  # noqa: F401,F403
-from .indicators import *  # noqa: F401,F403
-from .data import *  # noqa: F401,F403
-from .signals import *  # noqa: F401,F403
-from .options import *  # noqa: F401,F403
-from .sizing import *  # noqa: F401,F403
-from .execdb import *  # noqa: F401,F403
-from .brokers import *  # noqa: F401,F403
-from .state import *  # noqa: F401,F403
-from .advisor import *  # noqa: F401,F403
-from .optionchain import *  # noqa: F401,F403
+import numpy as np
+import pandas as pd
+
+from .advisor import M5_OPTION_RULES
+from .config import (
+    BASE_DIR,
+    CFG,
+    HOLIDAY_FILE,
+    IST,
+    ROOT_DIR,
+    today_ist,
+    trade_costs,
+)
+from .logs import log
+from .signals import KNOWN_HOLIDAYS
+from .sizing import nifty_lot_size
 
 
 # ---------------------------------------------------------------------------
@@ -154,11 +165,11 @@ def cross_process_risk_lock(timeout_s: float = RISK_LOCK_TIMEOUT_S):
                             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                         locked = True
                         break
-                    except OSError:
+                    except OSError as lock_err:
                         if time.monotonic() >= deadline:
                             raise RiskLockTimeoutError(
                                 f"cross-process risk lock busy after {timeout_s:.2f}s - entry refused"
-                            )
+                            ) from lock_err
                         _REAL_OS_SLEEP(0.02)
             except BaseException:
                 if not locked:

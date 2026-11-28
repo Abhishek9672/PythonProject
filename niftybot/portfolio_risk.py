@@ -3,15 +3,40 @@ and daily expected-vs-realized reconciliation engine."""
 from __future__ import annotations
 
 import contextlib
+import json
+import threading
 from collections import deque
+from datetime import date, datetime
 
-from .config import *  # noqa: F401,F403
-from .logs import *  # noqa: F401,F403
-from .sizing import *  # noqa: F401,F403
-from .state import *  # noqa: F401,F403
-from .advisor import *  # noqa: F401,F403
-from .optionchain import *  # noqa: F401,F403
-from .governance import *  # noqa: F401,F403
+import numpy as np
+import pandas as pd
+
+from .advisor import M5_OPTION_RULES, M5_POS_FILE, M5_TRADES_FILE
+from .config import (
+    BASE_DIR,
+    CFG,
+    IST,
+    KILL_FILE,
+    NIFTY50_SECTORS,
+    RISK_LOCK_FILE,
+    TRADE_LOG,
+    today_ist,
+)
+from .governance import (
+    BLOCKED_COLS,
+    PROD_SCALP_CONFIG,
+    S1_BLOCKED_FILE,
+    S1_OPEN_POS_FILE,
+    RiskLockTimeoutError,
+    active_risk_reservations,
+    cross_process_risk_lock,
+    is_regular_session_timestamp,
+    s1_read_open_pos,
+)
+from .logs import log
+from .optionchain import OC_DIR, oc_read
+from .sizing import nifty_lot_size
+from .state import State
 
 
 # ---------------------------------------------------------------------------
@@ -189,10 +214,11 @@ class SharedRiskBudget:
 
             # 3) 1-Minute Scalper books (execution: signal & manual | non-execution: practice & shadow)
             from . import scalp as _sc
-            t_df = pd.DataFrame(columns=_sc.ScalpPaper.COLS)
+            from .scalp_engine import ScalpPaper
+            t_df = pd.DataFrame(columns=ScalpPaper.COLS)
             if _sc.S1_TRADES_FILE.exists():
                 try:
-                    t_df = _sc.ScalpPaper.trades(strict=True)
+                    t_df = ScalpPaper.trades(strict=True)
                 except Exception as e:
                     log.error("S1_TRADES_FILE unreadable for risk budget: %s", e)
                     ledger_errors.append(f"scalp_paper_trades unreadable ({e})")
@@ -446,10 +472,10 @@ def evaluate_book_kill_rules(book: str, M: dict | None = None, min_trades: int =
                              min_pf: float = 1.0, max_dd_mult: float = 1.5) -> dict:
     """Evaluate pre-set strategy kill rules across ANY execution book:
     `scalp` / `scalp_signal`, `swing_stocks`, `swing_options`, or `m5_advisor`."""
-    from . import scalp as _sc
+    from .scalp_engine import ScalpPaper
     b_norm = str(book or "scalp").lower()
     if b_norm in ("scalp", "scalp_signal", "signal"):
-        return evaluate_strategy_kill_rules(M, _sc.ScalpPaper.trades(), min_trades=min_trades,
+        return evaluate_strategy_kill_rules(M, ScalpPaper.trades(), min_trades=min_trades,
                                             min_pf=min_pf, max_dd_mult=max_dd_mult)
     if b_norm in ("swing_stocks", "swing_options"):
         if not TRADE_LOG.exists():
@@ -501,12 +527,13 @@ def s1_reconcile(day: date | None = None) -> dict:
     3) Modelled option cost vs Actual recorded NSE option-chain spreads
     4) Blocked-trade reason breakdown."""
     from . import scalp as _sc
+    from .scalp_engine import ScalpPaper
     day = day or today_ist()
     day_str = str(day)
     out: dict = {"date": day_str, "generated_at": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")}
 
     # 1) Expected vs Realized Paper P&L (Execution books: signal + manual)
-    t_all = _sc.ScalpPaper.trades()
+    t_all = ScalpPaper.trades()
     t_day = t_all[t_all["entry_time"].astype(str).str[:10] == day_str] if len(t_all) else pd.DataFrame()
     exec_t = t_day[t_day["kind"].isin(["signal", "manual"])] if len(t_day) else pd.DataFrame()
     if len(exec_t):

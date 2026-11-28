@@ -2,21 +2,79 @@
 server-authoritative order ticket gates, and CLI status formatter."""
 from __future__ import annotations
 
+import json
+import math
+import threading
+import time
+import uuid
 from collections import deque
+from datetime import date, datetime, timedelta
+from datetime import time as dtime
+from pathlib import Path
 
-from .config import *  # noqa: F401,F403
-from .logs import *  # noqa: F401,F403
-from .indicators import *  # noqa: F401,F403
-from .data import *  # noqa: F401,F403
-from .signals import *  # noqa: F401,F403
-from .options import *  # noqa: F401,F403
-from .sizing import *  # noqa: F401,F403
-from .execdb import *  # noqa: F401,F403
-from .brokers import *  # noqa: F401,F403
-from .state import *  # noqa: F401,F403
-from .advisor import *  # noqa: F401,F403
-from .optionchain import *  # noqa: F401,F403
-from .scalp import *  # noqa: F401,F403
+import numpy as np
+import pandas as pd
+
+from .advisor import M5_OPTION_RULES
+from .config import (
+    CFG,
+    DB_FILE,
+    IST,
+    KILL_FILE,
+    RISK_LOCK_FILE,
+    SCALP_ENTRY_END,
+    SCALP_ENTRY_START,
+    today_ist,
+)
+from .execdb import ExecDB
+from .governance import (
+    PROD_SCALP_CONFIG,
+    DriftMonitor,
+    RiskLockTimeoutError,
+    cross_process_risk_lock,
+    is_nse_trading_session,
+    is_regular_session_timestamp,
+    s1_config_fingerprint,
+    s1_feed_gate,
+    s1_quality_score,
+    s1_quote_gate,
+    s1_sim_entry_fill,
+    s1_sim_option_pnl,
+    s1_write_open_pos,
+)
+from .history5m import HIST1_DIR, hist5_merge
+from .logs import log
+from .optionchain import oc_premium_at
+from .portfolio_risk import (
+    RISK_BUDGET,
+    evaluate_book_kill_rules,
+    evaluate_strategy_kill_rules,
+    portfolio_exposure,
+    portfolio_risk_check,
+    s1_log_blocked,
+)
+from .scalp import (
+    S1_ARCHIVE_FILE,
+    S1_LOG_FILE,
+    S1_PAPER_RISK,
+    S1_PRACTICE,
+    S1_RULES,
+    S1_SYMS,
+    S1_TRADES_FILE,
+    TickBars,
+    _atomic_write_csv,
+    _merge_prefer,
+    s1_clean,
+    s1_combine,
+    s1_cost_pts,
+    s1_days,
+    s1_get_model,
+    s1_history,
+    s1_practice_check,
+    s1_public,
+    s1_reading,
+)
+from .sizing import drawdown_multiplier, nifty_lot_size
 
 
 # ---------------------------------------------------------------- paper scalps
@@ -552,8 +610,8 @@ class ScalpEngine:
             return
         c = day_df["Close"].to_numpy(float)
         h = day_df["High"].to_numpy(float)
-        l = day_df["Low"].to_numpy(float)
-        tp = (h + l + c) / 3.0
+        lo = day_df["Low"].to_numpy(float)
+        tp = (h + lo + c) / 3.0
         vwap = np.cumsum(tp) / (np.arange(len(tp)) + 1.0)
         e20 = pd.Series(c).ewm(span=20, adjust=False).mean().to_numpy()
         n_keep = min(len(day_df), 180)

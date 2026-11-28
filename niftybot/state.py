@@ -1,18 +1,31 @@
-"""Bot state, trade log and the risk manager.
-
-Part of the niftybot package - every module sees every name, exactly as when this
-was one file (see niftybot/__init__.py)."""
+"""Bot state, trade log and the risk manager."""
 from __future__ import annotations
 
-from .config import *  # noqa: F401,F403
-from .logs import *  # noqa: F401,F403
-from .indicators import *  # noqa: F401,F403
-from .data import *  # noqa: F401,F403
-from .signals import *  # noqa: F401,F403
-from .options import *  # noqa: F401,F403
-from .sizing import *  # noqa: F401,F403
-from .execdb import *  # noqa: F401,F403
-from .brokers import *  # noqa: F401,F403
+import json
+import os
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
+from datetime import date, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pandas as pd
+
+from .config import (
+    CFG,
+    IST,
+    NIFTY50_SECTORS,
+    RISK_LOCK_FILE,
+    STATE_FILE,
+    TRADE_LOG,
+    today_ist,
+    trade_costs,
+)
+from .signals import risk_limit_checks
+
+if TYPE_CHECKING:
+    from .engine import Bot
 
 
 # ---------------------------------------------------------------------------
@@ -202,8 +215,9 @@ class RiskManager:
         return val, risk
 
     def approve(self, asset: str, symbol: str, price: float, qty: int, stop: float) -> Approval:
-        from . import governance as _gov
         from . import dashboard as _dash
+        from . import governance as _gov
+        from . import portfolio_risk as _pr
         b, rc, st = self.bot, CFG.risk, self.bot.state
         # Perform ALL live broker/network calls BEFORE taking cross_process_risk_lock so exits never stall
         live_cash = b.available_funds(fresh=True) if (b.broker.live and asset == "stock") else None
@@ -219,7 +233,7 @@ class RiskManager:
                     reasons.append(f"{len(b.db.unresolved('live'))} order(s) with unresolved status")
 
                 book_name = "swing_options" if asset == "option" else "swing_stocks"
-                kill_chk = _gov.evaluate_book_kill_rules(book_name)
+                kill_chk = _pr.evaluate_book_kill_rules(book_name)
                 if kill_chk.get("killed"):
                     reasons.extend(kill_chk.get("reasons") or [])
 
@@ -245,7 +259,7 @@ class RiskManager:
                     ).fetchall()
                     excl_res = {str(r[0]) for r in rows_ev if r and r[0]}
                 stk_u, opt_u = self.unrealized_by_asset()
-                shared = _gov.RISK_BUDGET.exposure(
+                shared = _pr.RISK_BUDGET.exposure(
                     scalp_engine=getattr(_dash, "_ACTIVE_SCALP", None),
                     state=st,
                     swing_unrealized=stk_u + opt_u,
@@ -294,7 +308,7 @@ class RiskManager:
                         reasons.append("daily option entry limit reached")
                 a = Approval(uuid.uuid4().hex[:10], asset, symbol, qty, not reasons, reasons,
                              time.time() + 60, stop_price=float(stop))
-                _gov.RISK_BUDGET.record_decision("swing_" + asset, symbol, a.ok, new_risk, new_value)
+                _pr.RISK_BUDGET.record_decision("swing_" + asset, symbol, a.ok, new_risk, new_value)
                 b.db.con.execute("BEGIN IMMEDIATE")
                 try:
                     b.db.con.execute("INSERT INTO risk_checks VALUES (?,?,?,?,?,?,?)",

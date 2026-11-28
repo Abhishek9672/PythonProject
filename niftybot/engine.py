@@ -1,24 +1,50 @@
-"""Trading engine (the paper/live bot).
-
-Part of the niftybot package - every module sees every name, exactly as when this
-was one file (see niftybot/__init__.py)."""
+"""Trading engine (the paper/live bot)."""
 from __future__ import annotations
 
 import copy
 import dataclasses
+import json
+import shutil
+import time
+from datetime import date, datetime
 
-from .config import *  # noqa: F401,F403
-from .logs import *  # noqa: F401,F403
-from .indicators import *  # noqa: F401,F403
-from .data import *  # noqa: F401,F403
-from .signals import *  # noqa: F401,F403
-from .options import *  # noqa: F401,F403
-from .sizing import *  # noqa: F401,F403
-from .execdb import *  # noqa: F401,F403
-from .brokers import *  # noqa: F401,F403
-from .state import *  # noqa: F401,F403
+import numpy as np
+import pandas as pd
+
+from .brokers import AngelOneBroker, PaperBroker, ZerodhaBroker
+from .config import (
+    BASE_DIR,
+    CFG,
+    DECISIONS_FILE,
+    IST,
+    KILL_FILE,
+    RISK_LOCK_FILE,
+    YF,
+    get_nifty50_list,
+    today_ist,
+    trade_costs,
+)
+from .data import DataFeed
 from .engine_ops import _BotOpsMixin, acquire_lock, try_acquire_lock  # noqa: F401
-
+from .execdb import (
+    Alerter,
+    ExecDB,
+    HoldingsUnavailable,
+    OrderStatusUnknown,
+    PendingExit,
+    RiskViolation,
+)
+from .indicators import add_indicators
+from .logs import log
+from .options import (
+    plan_option,
+    position_option_exit_fill,
+    position_option_quote,
+    spread_trade_costs,
+)
+from .signals import check_stock_row, market_view, pretrade_checks, scan_stocks
+from .sizing import position_size
+from .state import Approval, OptionPosition, Position, RiskManager, State, log_trade
 
 # ---------------------------------------------------------------------------
 # TRADING ENGINE
@@ -454,7 +480,7 @@ class Bot(_BotOpsMixin):
         today = today_ist()
         if not hasattr(self, "view_history"):          # restart: reload today's earlier scans
             self.view_history = []
-            for ts, data in self.db.con.execute(
+            for _ts, data in self.db.con.execute(
                     "SELECT ts, data FROM snapshots WHERE kind='view' AND ts LIKE ? ORDER BY rowid",
                     (today.isoformat() + "%",)).fetchall():
                 v = json.loads(data)
@@ -845,9 +871,9 @@ class Bot(_BotOpsMixin):
         breach = None
         if oc.close_on_daily_limit and self.state.options:
             try:
-                from . import governance as _gov
                 from . import dashboard as _dash
-                other_day = _gov.RISK_BUDGET.non_swing_net_today_rs(getattr(_dash, "_ACTIVE_SCALP", None))
+                from . import portfolio_risk as _pr
+                other_day = _pr.RISK_BUDGET.non_swing_net_today_rs(getattr(_dash, "_ACTIVE_SCALP", None))
                 day = self.state.realised_today + other_day + min(0.0, self.unrealized())
                 limit = CFG.risk.capital * CFG.risk.daily_loss_limit_pct / 100
                 if day <= -limit:
