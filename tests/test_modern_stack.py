@@ -254,6 +254,31 @@ class TestModernStackUpgrade(unittest.TestCase):
         hb_file.write_text(json.dumps({"pid": 1234, "status": "running", "ts": open_ep - 250.0}))
         self.assertFalse(check_worker_heartbeat_health(hb_file, now_ts=open_ep)[0])
 
+        # Unhealthy probes send a deduplicated CRITICAL alert and signal hung PID on strike >= 3
+        alerts: list[tuple[str, str]] = []
+        signals_sent: list[tuple[int, int]] = []
+        for i in range(3):
+            ok_i, _ = check_worker_heartbeat_health(
+                hb_file,
+                now_ts=open_ep + i * 20.0,
+                notify_on_unhealthy=True,
+                recover_hung_pid=True,
+                alert_fn=lambda m, lv: alerts.append((m, lv)),
+                kill_fn=lambda pid, sig: signals_sent.append((pid, int(sig))),
+            )
+            self.assertFalse(ok_i)
+        # Deduplicated within 10-minute cooldown -> exactly 1 alert across 3 20s probes
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0][1], "CRITICAL")
+        # Strike 3 sends SIGTERM to hung PID 1234 so Docker restart: on-failure:3 respawns it
+        self.assertEqual(len(signals_sent), 1)
+        self.assertEqual(signals_sent[0][0], 1234)
+        # Healthy heartbeat resets strike counter cleanly
+        hb_file.write_text(json.dumps({"pid": 1234, "status": "running", "ts": open_ep + 55.0}))
+        self.assertTrue(
+            check_worker_heartbeat_health(hb_file, now_ts=open_ep + 60.0, notify_on_unhealthy=True)[0]
+        )
+
         # Historical NSE holidays (2019-2025) shift backtest weekly expiry flags automatically
         # e.g. Thursday 2023-01-26 (Republic Day) shifts weekly expiry to Wednesday 2023-01-25
         exp_flags = b.s1_is_expiry(b.np.array(["2023-01-25", "2023-01-26"], dtype="datetime64[D]"))

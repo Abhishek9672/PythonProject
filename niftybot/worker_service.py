@@ -116,41 +116,113 @@ def run_worker_service(
         sched.shutdown()
 
 
+def _record_unhealthy_state(
+    state_file: Path,
+    healthy: bool,
+    now_t: float,
+    cooldown_s: float,
+) -> tuple[bool, int]:
+    """Persist cross-invocation healthcheck state (`last_alert_ts`, `consecutive_failures`)
+    so short-lived Docker `--healthcheck` probes deduplicate Telegram alerts and count strikes."""
+    if healthy:
+        if state_file.exists():
+            state_file.unlink(missing_ok=True)
+        return False, 0
+    prev_alert = 0.0
+    strikes = 0
+    if state_file.exists():
+        try:
+            st = json.loads(state_file.read_text())
+            prev_alert = float(st.get("last_alert_ts") or 0.0)
+            strikes = int(st.get("consecutive_failures") or 0)
+        except Exception:
+            prev_alert, strikes = 0.0, 0
+    strikes += 1
+    should_alert = (now_t - prev_alert) >= cooldown_s
+    new_alert_ts = now_t if should_alert else prev_alert
+    try:
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(json.dumps({"last_alert_ts": new_alert_ts, "consecutive_failures": strikes}))
+    except Exception as exc:
+        log.debug("Could not write worker health state %s: %s", state_file, exc)
+    return should_alert, strikes
+
+
 def check_worker_heartbeat_health(
     hb_path: Optional[Path] = None,
     max_age_s: float = 180.0,
     now_ts: Optional[float] = None,
+    notify_on_unhealthy: bool = False,
+    recover_hung_pid: bool = False,
+    alert_fn: Optional[Callable[[str, str], None]] = None,
+    kill_fn: Optional[Callable[[int, int], None]] = None,
+    alert_cooldown_s: float = 600.0,
 ) -> tuple[bool, str]:
-    """Verify `bot_heartbeat.json` freshness for container/service HEALTHCHECK probes."""
+    """Verify `bot_heartbeat.json` freshness for container/service HEALTHCHECK probes.
+    When `notify_on_unhealthy=True`, dispatches a rate-limited Telegram/system alert.
+    When `recover_hung_pid=True`, signals a hung worker PID after >=3 consecutive failures
+    so Docker `restart: on-failure:3` restarts the container without `/var/run/docker.sock`."""
     nb = _nb()
-    target = hb_path if hb_path is not None else Path(nb.BOT_HEARTBEAT_FILE)
-    if not target.exists():
-        return False, f"heartbeat file missing: {target}"
-    try:
-        raw = json.loads(target.read_text())
-    except Exception as exc:
-        return False, f"heartbeat unreadable: {exc}"
-    ts_val = float(raw.get("ts") or 0.0)
-    if ts_val <= 0:
-        return False, "heartbeat missing timestamp"
     cur_t = float(now_ts if now_ts is not None else time.time())
-    age = max(0.0, cur_t - ts_val)
-    now_ist = datetime.fromtimestamp(cur_t, _cfg.IST)
-    in_session = bool(nb.is_nse_trading_session(now_ist, nb.CFG.market_open, nb.CFG.market_close))
-    if in_session and age > max_age_s:
-        return False, f"worker heartbeat stale ({age:.0f}s > {max_age_s:.0f}s)"
-    return True, f"ok (status={raw.get('status', 'unknown')}, age={age:.1f}s)"
+    target = hb_path if hb_path is not None else Path(nb.BOT_HEARTBEAT_FILE)
+    state_file = target.with_name(f".{target.stem}_health_state.json")
+
+    raw: dict[str, Any] = {}
+    ok = True
+    msg = ""
+    if not target.exists():
+        ok, msg = False, f"heartbeat file missing: {target}"
+    else:
+        try:
+            raw = json.loads(target.read_text())
+        except Exception as exc:
+            ok, msg = False, f"heartbeat unreadable: {exc}"
+        else:
+            ts_val = float(raw.get("ts") or 0.0)
+            if ts_val <= 0:
+                ok, msg = False, "heartbeat missing timestamp"
+            else:
+                age = max(0.0, cur_t - ts_val)
+                now_ist = datetime.fromtimestamp(cur_t, _cfg.IST)
+                in_session = bool(nb.is_nse_trading_session(now_ist, nb.CFG.market_open, nb.CFG.market_close))
+                if in_session and age > max_age_s:
+                    ok, msg = False, f"worker heartbeat stale ({age:.0f}s > {max_age_s:.0f}s)"
+                else:
+                    ok, msg = True, f"ok (status={raw.get('status', 'unknown')}, age={age:.1f}s)"
+
+    if notify_on_unhealthy or recover_hung_pid:
+        should_alert, strikes = _record_unhealthy_state(state_file, ok, cur_t, alert_cooldown_s)
+        if not ok and notify_on_unhealthy and should_alert:
+            send_alert = alert_fn or nb.Alerter()
+            send_alert(f"Worker container UNHEALTHY (strike #{strikes}): {msg}", "CRITICAL")
+        hb_pid = int(raw.get("pid") or 0)
+        if not ok and recover_hung_pid and strikes >= 3 and hb_pid > 0 and hb_pid != os.getpid():
+            sig = signal.SIGKILL if strikes >= 5 else signal.SIGTERM
+            killer = kill_fn or os.kill
+            try:
+                killer(hb_pid, sig)
+                msg = f"{msg}; sent signal {int(sig)} to hung pid {hb_pid} for container restart"
+            except ProcessLookupError:
+                pass
+            except Exception as exc:
+                log.warning("Could not signal hung worker pid %s: %s", hb_pid, exc)
+    return ok, msg
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="NIFTY 50 Standalone Trading Worker Service")
-    ap.add_argument("--live", action="store_true", help="Place REAL broker orders (requires NIFTYBOT_LIVE_CONFIRM=YES + ANGEL_STATIC_IP)")
+    ap.add_argument("--live", action="store_true", help="Place REAL broker orders (requires live confirmation + ANGEL_STATIC_IP)")
     ap.add_argument("--broker", choices=["angel", "zerodha"], default="angel")
     ap.add_argument("--auto", action="store_true", help="Exit cleanly on holidays and after market close (paper only)")
     ap.add_argument("--healthcheck", action="store_true", help="Verify bot_heartbeat.json health and exit 0/1")
+    ap.add_argument("--notify", action="store_true", help="Send rate-limited Telegram/system alert when healthcheck fails")
+    ap.add_argument("--recover-hung", action="store_true", help="Terminate hung worker PID after 3 failed healthchecks so Docker restarts it")
     args = ap.parse_args()
     if args.healthcheck:
-        ok, msg = check_worker_heartbeat_health()
+        ok, msg = check_worker_heartbeat_health(
+            notify_on_unhealthy=args.notify,
+            recover_hung_pid=args.recover_hung,
+        )
         if not ok:
             print(f"UNHEALTHY: {msg}", file=sys.stderr)
             sys.exit(1)
