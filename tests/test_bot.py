@@ -1967,6 +1967,8 @@ class TestPackageLayout(Base):
             b.use_live_files()
             for mod, m in niftybot.modules.items():
                 for n in names:
+                    if mod in niftybot.EXPLICIT_IMPORT_MODULES and n not in m.__dict__:
+                        continue
                     self.assertIn("live", Path(m.__dict__[n]).name, f"{mod}.{n} still points at paper files")
             self.assertIn("live", b.State().path.name)          # code in another module really uses it
         finally:
@@ -4198,6 +4200,24 @@ class TestPostUpgradeRound2(Base):
                 self.assertNotIn("import *", src_txt, f"{mod_name}.py still uses wildcard import *")
             if mod_name in pkg.modules:
                 self.assertNotIn("Bot", vars(pkg.modules[mod_name]), f"{mod_name} received implicit Bot global")
+
+    def test_pre_2024_nifty50_constituent_history_synced_on_disk(self):
+        disk_csv = (ROOT / "config" / "nifty50_membership.csv").read_text()
+        self.assertEqual(disk_csv.strip(), b.DEFAULT_MEMBERSHIP.strip())
+        self.assertNotIn("Membership BEFORE 2024 is not modelled", disk_csv)
+
+        mem = b.load_membership()
+        # 2016-2023 constituent transitions & multi-spell memberships (e.g. VEDL)
+        self.assertTrue(b.member_on(mem, set(), "PNB", dt.date(2016, 2, 15)))
+        self.assertFalse(b.member_on(mem, set(), "PNB", dt.date(2016, 6, 15)))
+        self.assertFalse(b.member_on(mem, set(), "VEDL", dt.date(2016, 9, 1)))
+        self.assertTrue(b.member_on(mem, set(), "VEDL", dt.date(2018, 6, 1)))
+        self.assertFalse(b.member_on(mem, set(), "VEDL", dt.date(2021, 1, 1)))
+        self.assertFalse(b.member_on(mem, set(), "TITAN", dt.date(2017, 6, 1)))
+        self.assertTrue(b.member_on(mem, set(), "TITAN", dt.date(2019, 6, 1)))
+        self.assertTrue(b.member_on(mem, set(), "HDFC", dt.date(2023, 7, 1)))
+        self.assertFalse(b.member_on(mem, set(), "HDFC", dt.date(2023, 8, 1)))
+
 
 
 

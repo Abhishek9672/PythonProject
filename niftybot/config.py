@@ -178,6 +178,7 @@ def use_live_files():
         INSTRUMENTS_FILE=BASE_DIR / "live_instruments_cache.json",
         VOLUME_PROFILE_FILE=BASE_DIR / "live_volume_profile.json", IS_LIVE=True)
     rebind(**live)                                   # every module now uses the live files
+    from .logs import setup_file_logging
     setup_file_logging(live["LOG_FILE"], live["JSON_LOG_FILE"])
 LOG_FILE = BASE_DIR / "bot.log"
 JSON_LOG_FILE = BASE_DIR / "bot.jsonl"

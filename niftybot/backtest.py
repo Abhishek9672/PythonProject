@@ -24,29 +24,48 @@ from .engine import *  # noqa: F401,F403
 
 MEMBERSHIP_FILE = CONFIG_DIR / "nifty50_membership.csv"
 DEFAULT_MEMBERSHIP = """symbol,start,end
-# NSE Indices semi-annual & ad-hoc Nifty 50 constituent changes (2019-2026) from official
-# NSE Indices press releases (effective end-Mar / end-Sep + merger/replacement dates).
-# A blank start = member since before 2019; blank end = still a member.
-HPCL,,2019-03-28
+# Official NSE Indices semi-annual & ad-hoc Nifty 50 constituent changes (2016-2026)
+# Source: NSE Indices press releases (effective end-Mar / end-Sep + merger/replacement dates).
+# A blank start = member since before 2016; blank end = still a member.
+# Multiple rows for the same symbol represent distinct historical spells in the index.
+CAIRN,,2016-03-31
+PNB,,2016-03-31
+VEDL,,2016-03-31
+VEDL,2017-05-26,2020-07-30
+AUROPHARMA,2016-04-01,2018-03-28
+EICHERMOT,2016-04-01,
+INFRATEL,2016-04-01,2020-11-18
+TATAMTRDVR,2016-04-01,2017-09-28
+BHEL,,2017-03-30
+IDEA,,2017-03-30
+IBULHSGFIN,2017-03-31,2019-09-26
+IOC,2017-03-31,2022-03-30
+ACC,,2017-09-28
+BANKBARODA,,2017-09-28
+TATAPOWER,,2017-09-28
+BAJFINANCE,2017-09-29,
+HPCL,2017-09-29,2019-03-28
+UPL,2017-09-29,2024-03-27
+AMBUJACEM,,2018-03-28
+BOSCHLTD,,2018-03-28
+BAJAJFINSV,2018-04-02,
+TITAN,2018-04-02,
+LUPIN,,2018-09-27
+JSWSTEEL,2018-09-28,
 BRITANNIA,2019-03-29,2025-03-27
-IBULHSGFIN,,2019-09-26
 NESTLEIND,2019-09-27,
 YESBANK,,2020-03-18
 SHREECEM,2020-03-19,2022-09-29
-VEDL,,2020-09-24
+HDFCLIFE,2020-07-31,
 ZEEL,,2020-09-24
 SBILIFE,2020-09-25,
 DIVISLAB,2020-09-25,2024-09-27
-INFRATEL,,2020-11-18
-HDFCLIFE,2020-07-31,
 GAIL,,2021-03-30
 TATACONSUM,2021-03-31,
-IOC,,2022-03-30
 APOLLOHOSP,2022-03-31,
 ADANIENT,2022-09-30,
 HDFC,,2023-07-12
 LTIM,2023-07-13,2024-09-27
-UPL,,2024-03-27
 SHRIRAMFIN,2024-03-28,
 BEL,2024-09-30,
 TRENT,2024-09-30,
