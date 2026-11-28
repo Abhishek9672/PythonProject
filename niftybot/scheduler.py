@@ -64,6 +64,20 @@ class TradingScheduler:
             id="state_snapshot_persist",
             replace_existing=True,
         )
+        self.scheduler.add_job(
+            self._check_december_holiday_calendar,
+            trigger=CronTrigger(month="12", day_of_week="mon-fri", hour=9, minute=10, timezone=_cfg.IST),
+            id="december_holiday_calendar_reminder",
+            replace_existing=True,
+        )
+
+    @staticmethod
+    def _check_december_holiday_calendar() -> None:
+        import nifty50_bot as _nb_mod
+        nb: Any = _nb_mod
+        warn = nb.december_holiday_rollover_warning()
+        if warn:
+            nb.Alerter()(warn, "WARNING")
 
     def start(self) -> None:
         if not self._started:

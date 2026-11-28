@@ -4158,6 +4158,31 @@ class TestPostUpgradeRound2(Base):
         finally:
             b.CFG.risk.daily_loss_limit_pct = keep_dl
 
+    def test_2016_2018_holidays_and_december_rollover_reminder(self):
+        # Full 10-year historical weekday holiday coverage (2016-2025)
+        years_covered = {d.year for d in b.HISTORICAL_NSE_HOLIDAYS}
+        for yr in range(2016, 2026):
+            self.assertIn(yr, years_covered)
+        for d in b.HISTORICAL_NSE_HOLIDAYS:
+            self.assertLess(d.weekday(), 5, f"Weekend date in HISTORICAL_NSE_HOLIDAYS: {d}")
+
+        # Thursday 2016-03-24 (Holi) and Thursday 2018-03-29 (Mahavir Jayanti) shift weekly expiry to Wednesday
+        exp_2016 = b.s1_is_expiry(np.array(["2016-03-23", "2016-03-24"], dtype="datetime64[D]"))
+        self.assertEqual(exp_2016.tolist(), [1.0, 0.0])
+        exp_2018 = b.s1_is_expiry(np.array(["2018-03-28", "2018-03-29"], dtype="datetime64[D]"))
+        self.assertEqual(exp_2018.tolist(), [1.0, 0.0])
+
+        # Annual December rollover check warns if next year's holidays aren't loaded yet, clears once loaded
+        self.assertIsNone(b.december_holiday_rollover_warning(dt.date(2026, 11, 28)))
+        warn_dec = b.december_holiday_rollover_warning(dt.date(2026, 12, 10))
+        self.assertIsNotNone(warn_dec)
+        self.assertIn("2027", warn_dec)
+
+        b.HOLIDAY_FILE.write_text(json.dumps({"dates": ["2027-01-26"]}))
+        b._HOLIDAY_MEM.update(path=None, mtime=None, dates=set())
+        self.assertIsNone(b.december_holiday_rollover_warning(dt.date(2026, 12, 10)))
+
+
 
 
 

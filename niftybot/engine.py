@@ -1235,6 +1235,10 @@ class Bot:
         ev = events_outlook()
         if ev:
             self.alert(ev, "WARNING")
+        from . import governance as _gov
+        hol_warn = _gov.december_holiday_rollover_warning()
+        if hol_warn:
+            self.alert(hol_warn, "WARNING")
         for x in blocks:
             self.alert(f"Startup check failed: {x} - new entries blocked until fixed", "WARNING")
         log.info("Startup checks: %s", "all passed" if not blocks else f"{len(blocks)} blocking problem(s)")

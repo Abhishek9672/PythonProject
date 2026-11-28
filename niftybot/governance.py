@@ -188,11 +188,23 @@ def cross_process_risk_lock(timeout_s: float = RISK_LOCK_TIMEOUT_S):
     finally:
         _RISK_PROC_RLOCK.release()
 
-# Official historical NSE Capital Market / F&O weekday trading holidays (2019-2025)
-# Ensures multi-year walk-forward backtests and `s1_is_expiry` shift holiday Thursdays/Tuesdays accurately.
+# Official historical NSE Capital Market / F&O weekday trading holidays (2016-2025)
+# Covers the full 10-year walk-forward backtest window so `s1_is_expiry` and session gates shift holiday expiries accurately.
 HISTORICAL_NSE_HOLIDAYS: frozenset[date] = frozenset(
     date.fromisoformat(s)
     for s in (
+        # 2016
+        "2016-01-26", "2016-03-07", "2016-03-24", "2016-03-25", "2016-04-14", "2016-04-15",
+        "2016-04-19", "2016-07-06", "2016-08-15", "2016-09-05", "2016-09-13", "2016-10-11",
+        "2016-10-12", "2016-10-31", "2016-11-14",
+        # 2017
+        "2017-01-26", "2017-02-24", "2017-03-13", "2017-04-04", "2017-04-14", "2017-05-01",
+        "2017-06-26", "2017-08-15", "2017-08-25", "2017-10-02", "2017-10-19", "2017-10-20",
+        "2017-12-25",
+        # 2018
+        "2018-01-26", "2018-02-13", "2018-03-02", "2018-03-29", "2018-03-30", "2018-05-01",
+        "2018-08-15", "2018-08-22", "2018-09-13", "2018-09-20", "2018-10-02", "2018-10-18",
+        "2018-11-07", "2018-11-08", "2018-11-23", "2018-12-25",
         # 2019
         "2019-03-04", "2019-03-21", "2019-04-17", "2019-04-19", "2019-04-29", "2019-05-01",
         "2019-06-05", "2019-08-12", "2019-08-15", "2019-09-02", "2019-09-10", "2019-10-02",
@@ -245,6 +257,22 @@ def nse_holiday_dates(include_historical: bool = True) -> set[date]:
     except Exception as e:
         log.warning("Could not read NSE holiday cache %s: %s", HOLIDAY_FILE, e)
     return out
+
+
+def december_holiday_rollover_warning(day: date | None = None) -> str | None:
+    """Every December, verify that next year's NSE trading holidays are already populated;
+    return an actionable warning string if missing so operators add December's NSE circular on time."""
+    cur = day or today_ist()
+    if cur.month != 12:
+        return None
+    next_yr = cur.year + 1
+    has_next = any(d.year == next_yr for d in nse_holiday_dates(include_historical=True))
+    if has_next:
+        return None
+    return (
+        f"NSE holiday calendar reminder: December {cur.year} has arrived and no {next_yr} NSE trading "
+        f"holidays are loaded yet — add {next_yr} dates to HISTORICAL_NSE_HOLIDAYS / config/nse_holidays.json before Jan 1."
+    )
 
 
 def is_nse_trading_session(now: datetime, start: dtime = dtime(9, 15), end: dtime = dtime(15, 30)) -> bool:
