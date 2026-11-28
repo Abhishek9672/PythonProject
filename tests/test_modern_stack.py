@@ -8,7 +8,7 @@ import shutil
 import sys
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +34,7 @@ if _HAS_MODERN_STACK:
     from niftybot.worker_service import (
         check_worker_heartbeat_health,
         verify_live_worker_authorization,
+        write_live_confirm_token,
     )
 
 
@@ -209,24 +210,35 @@ class TestModernStackUpgrade(unittest.TestCase):
         self.assertIn("*.env", gi)
 
         # Paper mode needs no confirmation
-        verify_live_worker_authorization(live=False, auto=True, env={})
+        verify_live_worker_authorization(live=False, auto=True, env={}, data_dir=self.tmp)
 
-        # --live + --auto is unconditionally forbidden
-        with self.assertRaises(PermissionError):
-            verify_live_worker_authorization(
-                live=True,
-                auto=True,
-                env={"NIFTYBOT_LIVE_CONFIRM": "YES", "ANGEL_STATIC_IP": "203.0.113.10"},
-                public_ip_fn=lambda: "203.0.113.10",
-            )
+        day1 = date(2026, 11, 26)
+        day2 = date(2026, 11, 27)
 
-        # Missing NIFTYBOT_LIVE_CONFIRM=YES is refused
+        # Sticky NIFTYBOT_LIVE_CONFIRM=YES in .env WITHOUT dated LIVE_CONFIRMED_YYYY-MM-DD file is refused!
         with self.assertRaises(PermissionError):
             verify_live_worker_authorization(
                 live=True,
                 auto=False,
+                env={"NIFTYBOT_LIVE_CONFIRM": "YES", "ANGEL_STATIC_IP": "203.0.113.10"},
+                public_ip_fn=lambda: "203.0.113.10",
+                data_dir=self.tmp,
+                today=day1,
+            )
+
+        # Create dated confirmation file for 2026-11-26
+        tok_file = write_live_confirm_token(self.tmp, today=day1)
+        self.assertEqual(tok_file.name, "LIVE_CONFIRMED_2026-11-26")
+
+        # --live + --auto is unconditionally forbidden even with valid token file
+        with self.assertRaises(PermissionError):
+            verify_live_worker_authorization(
+                live=True,
+                auto=True,
                 env={"ANGEL_STATIC_IP": "203.0.113.10"},
                 public_ip_fn=lambda: "203.0.113.10",
+                data_dir=self.tmp,
+                today=day1,
             )
 
         # Mismatched or missing static IP is refused
@@ -234,17 +246,32 @@ class TestModernStackUpgrade(unittest.TestCase):
             verify_live_worker_authorization(
                 live=True,
                 auto=False,
-                env={"NIFTYBOT_LIVE_CONFIRM": "YES", "ANGEL_STATIC_IP": "203.0.113.10"},
+                env={"ANGEL_STATIC_IP": "203.0.113.10"},
                 public_ip_fn=lambda: "198.51.100.99",
+                data_dir=self.tmp,
+                today=day1,
             )
 
-        # Matching static IP + explicit NIFTYBOT_LIVE_CONFIRM=YES passes
+        # Matching static IP + today's LIVE_CONFIRMED_2026-11-26 passes on day1
         verify_live_worker_authorization(
             live=True,
             auto=False,
-            env={"NIFTYBOT_LIVE_CONFIRM": "YES", "ANGEL_STATIC_IP": "203.0.113.10"},
+            env={"ANGEL_STATIC_IP": "203.0.113.10"},
             public_ip_fn=lambda: "203.0.113.10",
+            data_dir=self.tmp,
+            today=day1,
         )
+
+        # Next day (2026-11-27), yesterday's LIVE_CONFIRMED_2026-11-26 automatically expires and is refused!
+        with self.assertRaises(PermissionError):
+            verify_live_worker_authorization(
+                live=True,
+                auto=False,
+                env={"ANGEL_STATIC_IP": "203.0.113.10"},
+                public_ip_fn=lambda: "203.0.113.10",
+                data_dir=self.tmp,
+                today=day2,
+            )
 
         # Worker Docker healthcheck verifies bot_heartbeat.json age during market hours
         hb_file = self.tmp / "hb.json"

@@ -14,7 +14,7 @@ import signal
 import sys
 import time
 import urllib.request
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
@@ -36,24 +36,86 @@ def _detect_public_ip() -> str:
         return resp.read().decode("utf-8").strip()
 
 
+LIVE_CONFIRM_PREFIX = "LIVE_CONFIRMED_"
+
+
+def write_live_confirm_token(
+    data_dir: Optional[Path] = None,
+    today: Optional[date] = None,
+) -> Path:
+    """Create today's one-day live-trading confirmation file (`data/LIVE_CONFIRMED_YYYY-MM-DD`)
+    and prune any stale confirmation files from prior dates."""
+    target_dir = data_dir if data_dir is not None else Path(_cfg.BASE_DIR)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    cur_day = today if today is not None else datetime.now(_cfg.IST).date()
+    for old in target_dir.glob(f"{LIVE_CONFIRM_PREFIX}*"):
+        old.unlink(missing_ok=True)
+    out = target_dir / f"{LIVE_CONFIRM_PREFIX}{cur_day.isoformat()}"
+    out.write_text(
+        json.dumps(
+            {
+                "confirmed": "YES",
+                "date": cur_day.isoformat(),
+                "created_ts": round(time.time(), 2),
+            }
+        )
+        + "\n"
+    )
+    return out
+
+
+def _has_unexpired_live_confirm_file(
+    target_dir: Path,
+    cur_day: date,
+    max_valid_days: int = 1,
+) -> tuple[bool, str]:
+    if not target_dir.exists():
+        return False, f"directory {target_dir} does not exist"
+    found_stale: list[str] = []
+    for p in sorted(target_dir.glob(f"{LIVE_CONFIRM_PREFIX}*")):
+        suffix = p.name[len(LIVE_CONFIRM_PREFIX):]
+        try:
+            file_day = date.fromisoformat(suffix)
+        except ValueError:
+            continue
+        age_days = (cur_day - file_day).days
+        if 0 <= age_days < max(1, int(max_valid_days)):
+            txt = p.read_text().strip()
+            if txt == "YES" or '"confirmed": "YES"' in txt or '"confirmed":"YES"' in txt:
+                return True, str(p)
+        else:
+            found_stale.append(p.name)
+    expected = target_dir / f"{LIVE_CONFIRM_PREFIX}{cur_day.isoformat()}"
+    if found_stale:
+        return False, f"live confirmation expired ({', '.join(found_stale)}); run 'python nifty50_bot.py confirm-live' for {expected.name}"
+    return False, f"missing dated confirmation file {expected}; run 'python nifty50_bot.py confirm-live'"
+
+
 def verify_live_worker_authorization(
     live: bool,
     auto: bool,
     env: Optional[Mapping[str, str]] = None,
     public_ip_fn: Optional[Callable[[], str]] = None,
+    data_dir: Optional[Path] = None,
+    today: Optional[date] = None,
+    max_valid_days: int = 1,
 ) -> None:
-    """Enforce strict live-trading authorization on non-interactive worker startups:
+    """Enforce strict live-trading authorization on worker startups:
     1) Never allow `--live` with `--auto` (scheduled auto-start is strictly paper-only).
-    2) Require explicit `NIFTYBOT_LIVE_CONFIRM=YES` in environment.
+    2) Require an unexpired dated confirmation file (`data/LIVE_CONFIRMED_YYYY-MM-DD`, valid 1 day);
+       sticky `.env` flags alone are never sufficient.
     3) Require `ANGEL_STATIC_IP` to be a valid IP matching the host's outbound static IP."""
     if not live:
         return
     if auto:
         raise PermissionError("Auto-start is strictly for paper trading; --live cannot be combined with --auto.")
     env_map: Mapping[str, str] = env if env is not None else os.environ
-    if env_map.get("NIFTYBOT_LIVE_CONFIRM") != "YES":
+    target_dir = data_dir if data_dir is not None else Path(_cfg.BASE_DIR)
+    cur_day = today if today is not None else datetime.now(_cfg.IST).date()
+    ok_conf, detail = _has_unexpired_live_confirm_file(target_dir, cur_day, max_valid_days=max_valid_days)
+    if not ok_conf:
         raise PermissionError(
-            "Live worker refused: set NIFTYBOT_LIVE_CONFIRM=YES explicitly after completing paper checks."
+            f"Live worker refused: {detail} (sticky .env flags never authorize unattended live trading)."
         )
     expected_ip = (env_map.get("ANGEL_STATIC_IP") or "").strip()
     if not expected_ip:
@@ -231,7 +293,14 @@ def main() -> None:
     run_worker_service(live=args.live, broker=args.broker, auto=args.auto)
 
 
-__all__ = ["check_worker_heartbeat_health", "main", "run_worker_service", "verify_live_worker_authorization"]
+__all__ = [
+    "LIVE_CONFIRM_PREFIX",
+    "check_worker_heartbeat_health",
+    "main",
+    "run_worker_service",
+    "verify_live_worker_authorization",
+    "write_live_confirm_token",
+]
 
 if __name__ == "__main__":
     main()

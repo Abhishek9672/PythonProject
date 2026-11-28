@@ -96,6 +96,7 @@ def main():
     va.add_argument("--live", action="store_true")
     co = sub.add_parser("cancel-orders", help="LIVE emergency: cancel the bot's open BUY orders")
     co.add_argument("--broker", choices=["angel", "zerodha"], default="angel")
+    sub.add_parser("confirm-live", help="approve LIVE worker for today only (creates expiring data/LIVE_CONFIRMED_YYYY-MM-DD)")
     rc_p = sub.add_parser("reconcile", help="daily reconciliation: EV vs realized P&L, move accuracy, costs, blocked trades")
     rc_p.add_argument("--date", default=None, help="YYYY-MM-DD (default: today IST)")
     sub.add_parser("docs", help="generate docs/SYSTEM_SPEC.md from live code, saved model, and test count")
@@ -510,6 +511,17 @@ def main():
     elif args.cmd == "docs":
         path, _ = generate_system_docs()
         print(f"Generated specification: {path}")
+
+    elif args.cmd == "confirm-live":
+        from .worker_service import write_live_confirm_token
+        d_now = today_ist()
+        ans = input(
+            f"LIVE mode places real orders with real money. Type YES to approve live trading for {d_now.isoformat()} only: "
+        )
+        if ans.strip() != "YES":
+            sys.exit("Aborted.")
+        tok_path = write_live_confirm_token(BASE_DIR, today=d_now)
+        print(f"Created 1-day live confirmation token: {tok_path} (expires automatically tomorrow)")
 
 
 __all__ = [_k for _k in list(globals()) if not _k.startswith("__")]
