@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { BarPoint, DashState, HealthData, LakehouseData, ScalpState } from "./types";
 
@@ -64,6 +64,8 @@ export interface LiveTickInfo {
 
 export function useLiveTerminalStream(token?: string): LiveTickInfo {
   const qc = useQueryClient();
+  const tokenRef = useRef<string | undefined>(token);
+  tokenRef.current = token;
   const [tick, setTick] = useState<LiveTickInfo>({
     price: null,
     source: "",
@@ -126,16 +128,17 @@ export function useLiveTerminalStream(token?: string): LiveTickInfo {
     });
 
     const flushTimer = window.setInterval(() => {
-      if (!token || pendingSse.length === 0) return;
+      const curToken = tokenRef.current || qc.getQueryData<DashState>(["state"])?.token;
+      if (!curToken || pendingSse.length === 0) return;
       const batch = pendingSse.splice(0, 24);
-      void postJson("/api/telemetry", { sse_delivery: batch }, token);
+      void postJson("/api/telemetry", { sse_delivery: batch }, curToken);
     }, 8000);
 
     return () => {
       window.clearInterval(flushTimer);
       es.close();
     };
-  }, [qc, token]);
+  }, [qc]);
 
   return tick;
 }

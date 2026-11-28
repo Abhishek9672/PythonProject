@@ -49,12 +49,22 @@ export function App() {
     return () => window.clearInterval(id);
   }, []);
 
-  const stateQ = useQuery({ queryKey: ["state"], queryFn: fetchDashState, refetchInterval: 4000 });
-  const scalpQ = useQuery({ queryKey: ["scalp"], queryFn: fetchScalpState, refetchInterval: 2500 });
+  const liveTick = useLiveTerminalStream();
+  const sseOn = liveTick.sseConnected;
+  const stateQ = useQuery({
+    queryKey: ["state"],
+    queryFn: fetchDashState,
+    refetchInterval: sseOn ? 25000 : 4000,
+  });
+  const scalpQ = useQuery({
+    queryKey: ["scalp"],
+    queryFn: fetchScalpState,
+    refetchInterval: sseOn ? 20000 : 2500,
+  });
   const barsQ = useQuery({
     queryKey: ["bars", chartTf],
     queryFn: () => fetchBars(chartTf, 180),
-    refetchInterval: 4000,
+    refetchInterval: sseOn ? 15000 : 4000,
   });
   const healthQ = useQuery({ queryKey: ["health"], queryFn: fetchHealth, refetchInterval: 6000 });
   const reconcileQ = useQuery({
@@ -71,7 +81,6 @@ export function App() {
   });
 
   const token = stateQ.data?.token || "";
-  const liveTick = useLiveTerminalStream(token);
 
   const D = scalpQ.data;
   const S = stateQ.data?.struct;

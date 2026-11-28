@@ -1,0 +1,229 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import { RiskStrip } from "./components/RiskStrip";
+import { evaluateTicketGates } from "./gates";
+import type { DashState, HealthData, LakehouseData, PortfolioExposure, ScalpState } from "./types";
+import { OptionsWorkspace } from "./workspaces/OptionsWorkspace";
+import { QuantWorkspace } from "./workspaces/QuantWorkspace";
+import { SwingWorkspace } from "./workspaces/SwingWorkspace";
+
+const samplePortfolio: PortfolioExposure = {
+  capital: 100000,
+  lot_size: 65,
+  portfolio_equity_rs: 101850,
+  all_time_realised_rs: 1850,
+  realised_today_rs: -1600,
+  unrealised_rs: -100,
+  net_today_rs: -1700,
+  open_risk_rs: 1500,
+  reserved_risk_rs: 500,
+  reservations_count: 1,
+  option_prem_rs: 12000,
+  used_rs: 32000,
+  net_beta_rs: 14000,
+  net_beta_pct: 14,
+  call_exposure_count: 1,
+  put_exposure_count: 0,
+  ledger_ok: true,
+  ledger_errors: [],
+  books: {
+    scalp: {
+      execution: true,
+      open_count: 1,
+      open_risk_rs: 1500,
+      used_rs: 12000,
+      realised_today_rs: -1600,
+      unrealised_rs: -100,
+    },
+    practice: {
+      execution: false,
+      open_count: 0,
+      open_risk_rs: 0,
+      used_rs: 0,
+      realised_today_rs: 420,
+      unrealised_rs: 0,
+    },
+  },
+  limits: {
+    daily_loss_pct: 2,
+    daily_loss_cap_rs: 2000,
+    max_open_risk_pct: 5,
+    max_open_risk_rs: 5000,
+    max_option_prem_pct: 35,
+    max_option_prem_rs: 35000,
+  },
+};
+
+describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
+  it("renders RiskStrip progress meters and flags >75% daily loss cap usage", () => {
+    const html = renderToStaticMarkup(
+      <RiskStrip port={samplePortfolio} sharedEq={101850} cap={100000} />,
+    );
+    expect(html).toContain("Portfolio Equity");
+    expect(html).toContain("₹1,01,850");
+    expect(html).toContain("85% used");
+    expect(html).toContain("background:var(--down)");
+    expect(html).toContain("30% reserved");
+    expect(html).toContain("34% of cap");
+  });
+
+  it("renders OptionsWorkspace Greeks, ATM option ladder, and 30m No-edge honesty", () => {
+    const scalp: ScalpState = {
+      status: "ready",
+      open: true,
+      trail: true,
+      manual_cooldown_s: 0,
+      config_id: "s1-test",
+      history_days: 900,
+      signal: null,
+      live: {
+        bar: "10:15",
+        price: 25110,
+        atr_pts: 10.5,
+        signal: "BUY CALL",
+        best: "CALL",
+        ev_best: 1.5,
+        ev_rs_lot: 98,
+        cost_pts: 1.2,
+        cost_src: "NSE",
+        regime: "UP",
+        delta: 0.52,
+        conviction: 62,
+        next1: { p_up: 0.61, move_pts: 8.5 },
+        sides: {
+          CALL: { p_win: 0.58, ev: 1.5, exp_nifty_pts: 5.2 },
+          PUT: { p_win: 0.34, ev: -2.1, exp_nifty_pts: -1.8 },
+        },
+        setup: { hold: 15, target_pts: 24, stop_pts: 14 },
+        why: ["Above VWAP"],
+      },
+      position: null,
+      chain: {
+        atm: 25100,
+        pcr: 1.24,
+        atm_iv: 13.2,
+        greeks: {
+          CALL: { signed_delta: "+0.52", gamma: "0.0018", theta_hr: "-4.2", vega: "9.1" },
+        },
+        ladder: [
+          { strike: 25050, ce_oi: 120000, ce_ltp: 168.4, pe_ltp: 98.2, pe_oi: 185000 },
+          { strike: 25100, ce_oi: 210000, ce_ltp: 139.5, pe_ltp: 121.0, pe_oi: 205000 },
+        ],
+      },
+    };
+    const gates = evaluateTicketGates(scalp);
+    const html = renderToStaticMarkup(
+      <OptionsWorkspace
+        D={scalp}
+        S={{ option: { prob: 0.51, lean: "CALL", verdict: "NO TRADE", strength: "Coin-flip regime" } }}
+        gates={gates}
+        pos30Act={async () => {}}
+      />,
+    );
+    expect(html).toContain("ATM 25100 · PCR 1.24 · IV 13.2%");
+    expect(html).toContain("Delta (Δ)");
+    expect(html).toContain("+0.52");
+    expect(html).toContain("139.5");
+    expect(html).toContain("No edge (51%)");
+  });
+
+  it("renders SwingWorkspace cross-book risk scopes, global matrix, and active holdings", () => {
+    const dash: DashState = {
+      version: 3,
+      status: "ok",
+      token: "csrf-1",
+      bot_owner: "isolated subprocess (pid 4321)",
+      bot: {
+        positions: [{ symbol: "HDFCBANK", qty: 12, entry: 1740, stop: 1653, target: 1914 }],
+        options: [],
+      },
+      struct: {
+        global: [{ name: "S&P 500 Fut", m30: 0.3, m24: 0.8, last: "6012" }],
+      },
+    };
+    const html = renderToStaticMarkup(<SwingWorkspace port={samplePortfolio} dash={dash} />);
+    expect(html).toContain("Execution");
+    expect(html).toContain("Research");
+    expect(html).toContain("HDFCBANK");
+    expect(html).toContain("S&amp;P 500 Fut");
+    expect(html).toContain("isolated subprocess (pid 4321)");
+  });
+
+  it("renders QuantWorkspace DSR audit, Context Filter A/B Lift, and DuckDB Parquet rollup", () => {
+    const scalp: ScalpState = {
+      status: "ready",
+      open: true,
+      trail: true,
+      manual_cooldown_s: 0,
+      config_id: "s1-test",
+      history_days: 1200,
+      signal: null,
+      live: null,
+      position: null,
+      model: {
+        ok: true,
+        gate: { ok: true, why: "Holdout positive after realistic spread & slippage" },
+        report: {
+          bias_audit: { n_trials: 48, dsr_prob: 0.972, pbo_pct: 8.3, holdout_ci95_pts: [0.42, 1.88] },
+          holdout: { profit_factor: 1.46 },
+        },
+      },
+      context_audit: {
+        trades: 18,
+        approved_trades: 12,
+        blocked_trades: 6,
+        all_net_rs: 2150,
+        approved_net_rs: 4300,
+        blocked_net_rs: -2150,
+        net_lift_rs: 2150,
+        auto_demote: false,
+      },
+    };
+    const health: HealthData = {
+      status: "ok",
+      degraded: false,
+      market_open: true,
+      degraded_reasons: [],
+      config_id: "s1-test",
+      mode: "paper",
+      uptime_s: 3600,
+      connections: { sse_clients: 1, client_resets: 0 },
+      workers: { bot_worker: { alive: true } },
+      feed_errors: {},
+      latency_ms: {
+        inference: { p50_ms: 4.1, p95_ms: 8.9 },
+        tick_to_server: { p50_ms: 12.0, p95_ms: 28.0 },
+        sse_delivery: { p50_ms: 3.2, p95_ms: 7.4 },
+      },
+      drift: { ok: true, shadow_active: false },
+      portfolio: samplePortfolio,
+    };
+    const lake: LakehouseData = {
+      ok: true,
+      engine: "duckdb",
+      parquet_dir: "data/lakehouse",
+      regime_attribution: [],
+      tables: [{ name: "scalp_trades", parquet_file: "scalp_trades.parquet", rows: 142, size_kb: 18.4 }],
+      book_rollup: [{ book: "scalp", trades: 142, win_pct: 56.3, total_rs: 18450 }],
+    };
+    const html = renderToStaticMarkup(
+      <QuantWorkspace
+        D={scalp}
+        M={scalp.model}
+        H={health}
+        lake={lake}
+        reconcile={{ ok: true, checked: 3 }}
+        edgeProven={true}
+        resumeWatchdog={async () => {}}
+        scalpAct={async () => {}}
+      />,
+    );
+    expect(html).toContain("Edge proven");
+    expect(html).toContain("0.972");
+    expect(html).toContain("Context Filter A/B Lift");
+    expect(html).toContain("Approved Trades (12)");
+    expect(html).toContain("+₹2,150");
+    expect(html).toContain("scalp_trades.parquet");
+    expect(html).toContain("+₹18,450");
+  });
+});
