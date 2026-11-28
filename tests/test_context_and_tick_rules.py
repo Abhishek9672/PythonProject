@@ -280,3 +280,91 @@ class TestTickRulesAndClaudeContextFilter(Base):
         self.assertEqual(ab["blocked_net_rs"], -1350.0)
         self.assertEqual(ab["net_lift_rs"], 1350.0)  # avoided Rs 1,350 of net losses!
         self.assertFalse(ab["auto_demote"])
+
+    def test_dotenv_loader_respects_existing_env_and_strips_quotes(self):
+        env_file = self.tmp / ".env"
+        env_file.write_text(
+            "# Local secrets\n"
+            "ANTHROPIC_API_KEY='sk-ant-from-dotenv'\n"
+            'export TELEGRAM_CHAT_ID="998877"\n'
+            "ANGEL_CLIENT_ID=AB1234 # inline comment\n",
+            encoding="utf-8",
+        )
+        fake_env = {"TELEGRAM_CHAT_ID": "already-set"}
+        loaded = b.load_dotenv_file(env_file, override=False, environ=fake_env)
+        self.assertEqual(fake_env["ANTHROPIC_API_KEY"], "sk-ant-from-dotenv")
+        self.assertEqual(fake_env["TELEGRAM_CHAT_ID"], "already-set")
+        self.assertEqual(fake_env["ANGEL_CLIENT_ID"], "AB1234")
+        self.assertNotIn("TELEGRAM_CHAT_ID", loaded)
+
+    def test_live_engine_context_inputs_wire_struct_news_events_and_iv_crush(self):
+        b.EVENTS_FILE.write_text(
+            "date,time,event,block_before_min,block_after_min\n"
+            "2026-11-26,10:30,RBI liquidity announcement,5,30\n",
+            encoding="utf-8",
+        )
+        now = dt.datetime(2026, 11, 26, 10, 15, tzinfo=IST)  # 10m before 10:25 block_start -> within 15m!
+        eng = b.ScalpEngine(b.DataFeed(), enforce_prod=True, clock_fn=lambda: now)
+        eng.last_tick_ts = now.timestamp() - 1.0
+        eng.struct_fn = lambda: {
+            "global": [{"name": "S&P 500 Futures", "chg_pct": 0.45}],
+            "news": {
+                "items": [
+                    {"title": "RBI surprise auction headline", "side": "PUT", "age_min": 6},
+                    {"title": "Old overnight wrap", "side": "CALL", "age_min": 42},
+                ]
+            },
+        }
+        reading = {"price": 25120.0, "vwap": 25090.0, "regime": "UP", "best": "CALL", "ev_live": 1.6, "live_cost_pts": 1.2}
+        oc_pub = {"atm": 25100, "atm_iv": 13.4, "iv_chg": -1.55, "pcr": 1.2, "spread_pts": 0.8}
+        ctx_in = b.extract_engine_context_inputs(eng, reading, now, oc_pub, {"obi": 0.2})
+
+        self.assertEqual(len(ctx_in["global_cues"]), 1)
+        self.assertEqual(len(ctx_in["fresh_news_15m"]), 1)
+        self.assertEqual(ctx_in["older_priced_in_news_count"], 1)
+        self.assertTrue(ctx_in["event_within_15m"])
+        self.assertIn("RBI liquidity announcement", ctx_in["upcoming_event"] or "")
+
+        # ATM IV crush (-1.55 <= -1.2) blocks microstructure gate automatically
+        micro = evaluate_microstructure_gates("CALL", ctx_in)
+        self.assertFalse(micro["ok"])
+        self.assertTrue(any("ATM IV crushing" in r for r in micro["reasons"]))
+
+    def test_scalp_engine_on_tick_persists_closed_trade_outside_engine_lock(self):
+        t0 = dt.datetime(2026, 11, 26, 10, 20, 0, tzinfo=IST)
+        eng = b.ScalpEngine(b.DataFeed(), enforce_prod=False, clock_fn=lambda: t0)
+        R = {
+            "signal": "BUY CALL",
+            "best": "CALL",
+            "price": 25000.0,
+            "vwap": 24990.0,
+            "cost_pts": 1.0,
+            "regime": "UP",
+            "ev_best": 2.0,
+            "ev_live": 2.0,
+            "delta": 0.5,
+            "atr_pts": 12.0,
+            "setup": {"hold": 15, "target_pts": 20.0, "stop_pts": 15.0},
+            "context": {"decision": "BUY_CE", "confidence": 80, "source": "deterministic_fallback", "inputs_hash": "abc123"},
+        }
+        pos = eng.paper.open(R, t0, premium=140.0)
+        self.assertIsNotNone(pos)
+
+        lock_held_during_persist = []
+        orig_persist = b.persist_closed_scalp
+
+        def spy_persist(*args, **kwargs):
+            lock_held_during_persist.append(eng.lock.locked())
+            return orig_persist(*args, **kwargs)
+
+        b.persist_closed_scalp = spy_persist
+        try:
+            eng.on_tick(25025.0, "nse", (t0 + dt.timedelta(seconds=12)).timestamp())
+        finally:
+            b.persist_closed_scalp = orig_persist
+
+        self.assertIsNone(eng.paper.pos)
+        self.assertEqual(lock_held_during_persist, [False])
+        df = b.ScalpPaper.trades(strict=True)
+        self.assertEqual(len(df), 1)
+        self.assertEqual(df.iloc[0]["reason"], "target")

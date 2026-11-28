@@ -10,22 +10,61 @@ import logging
 import os
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from datetime import time as dtime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
 import httpx
+import pandas as pd
 from pydantic import BaseModel, Field
 
 from . import config as _cfg
-from .governance import PROD_SCALP_CONFIG, s1_config_fingerprint, s1_sim_option_pnl
+from . import signals as _sig
+from .governance import (
+    PROD_SCALP_CONFIG,
+    is_nse_trading_session,
+    is_regular_session_timestamp,
+    s1_config_fingerprint,
+    s1_feed_gate,
+    s1_quote_gate,
+    s1_sim_option_pnl,
+)
+from .portfolio_risk import evaluate_book_kill_rules, portfolio_exposure, portfolio_risk_check
+from .scalp import s1_cost_pts
 from .sizing import nifty_lot_size
 
 log = logging.getLogger("nifty50_bot")
 
 S1_CONTEXT_AUDIT_FILE: Path = _cfg.BASE_DIR / "scalp_context_audit.jsonl"
 HEAVYWEIGHTS: Tuple[str, ...] = ("HDFCBANK", "ICICIBANK", "RELIANCE", "INFY", "TCS")
+_EVENTS_MEM_CACHE: Dict[str, Any] = {"path": "", "mtime_ns": -1, "holidays_id": 0, "rows": []}
+
+
+def upcoming_event_within(now: datetime, minutes: int = 15) -> Tuple[bool, Optional[str]]:
+    """Check whether `now` falls inside an active no-trade macro/RBI window or within `minutes` of one starting."""
+    try:
+        ev_file = Path(_cfg.EVENTS_FILE)
+        mtime_ns = ev_file.stat().st_mtime_ns if ev_file.exists() else -1
+        hols = _sig.KNOWN_HOLIDAYS
+        hol_id = id(hols)
+        if (
+            _EVENTS_MEM_CACHE["path"] != str(ev_file)
+            or _EVENTS_MEM_CACHE["mtime_ns"] != mtime_ns
+            or _EVENTS_MEM_CACHE["holidays_id"] != hol_id
+        ):
+            rows = _sig.load_events(hols)
+            mtime_after = ev_file.stat().st_mtime_ns if ev_file.exists() else -1
+            _EVENTS_MEM_CACHE.update(path=str(ev_file), mtime_ns=mtime_after, holidays_id=hol_id, rows=rows)
+        lead = timedelta(minutes=max(0, int(minutes)))
+        for start, end, name in _EVENTS_MEM_CACHE["rows"]:
+            if (start - lead) <= now <= end:
+                if now < start:
+                    return True, f"{name} (starts {start:%H:%M})"
+                return True, f"{name} ({start:%H:%M}-{end:%H:%M})"
+    except Exception as exc:
+        log.debug("Event proximity check skipped: %s", exc)
+    return False, None
 
 ANALYST_SYSTEM_PROMPT = """You are a pre-trade market analyst for an Indian index-options scalper
 (Nifty / Bank Nifty, CE and PE, holding seconds to a few minutes).
@@ -228,6 +267,7 @@ def build_context_inputs(
         "options": {
             "atm_strike": oc.get("atm"),
             "atm_iv": oc.get("atm_iv"),
+            "iv_chg": oc.get("iv_chg"),
             "iv_skew_pe_minus_ce": oc.get("iv_skew"),
             "pcr": oc.get("pcr"),
             "max_pain": oc.get("max_pain"),
@@ -257,7 +297,7 @@ def extract_engine_context_inputs(
     chain_pub: Optional[Dict[str, Any]],
     flow_pub: Optional[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """Extract live BankNifty, VIX, and event-window inputs from ScalpEngine without I/O."""
+    """Extract live BankNifty, VIX, global cues/news (`struct_fn`), and cached event-window inputs."""
     spot_age = (now.timestamp() - engine.last_tick_ts) if engine.last_tick_ts else None
     bn_ret_3m = None
     tb_bank = engine.bars.frame("bank")
@@ -270,15 +310,26 @@ def extract_engine_context_inputs(
         if len(tb_vix) >= 2 and float(tb_vix["Close"].iloc[0]) > 0
         else None
     )
+    dash_struct = None
+    st_fn = getattr(engine, "struct_fn", None)
+    if callable(st_fn):
+        try:
+            dash_struct = st_fn()
+        except Exception:
+            dash_struct = None
+    ev_15m, ev_name = upcoming_event_within(now, minutes=15)
     return build_context_inputs(
         now=now,
         reading=reading,
         bars_1m=engine.bars_1m,
         chain_pub=chain_pub,
         flow_pub=flow_pub,
+        dash_struct=dash_struct,
         bank_ret_3m_pct=bn_ret_3m,
         vix_level=vix_lvl,
         vix_chg_pct=vix_chg,
+        upcoming_event=ev_name,
+        event_within_15m=ev_15m,
         spot_age_s=spot_age,
     )
 
@@ -325,8 +376,9 @@ def evaluate_microstructure_gates(
     vix_chg = inputs.get("vix_chg_pct")
     if side == "PUT" and vix_chg is not None and float(vix_chg) <= -3.5:
         reasons.append(f"India VIX falling sharply ({float(vix_chg):+.1f}%) — high PUT IV-crush risk")
-    if iv_change_pts is not None and float(iv_change_pts) <= -1.2:
-        reasons.append(f"ATM IV crushing ({float(iv_change_pts):+.2f} vol pts) — option vega headwind")
+    use_iv_chg = iv_change_pts if iv_change_pts is not None else (inputs.get("options") or {}).get("iv_chg")
+    if use_iv_chg is not None and float(use_iv_chg) <= -1.2:
+        reasons.append(f"ATM IV crushing ({float(use_iv_chg):+.2f} vol pts) — option vega headwind")
 
     return {"ok": len(reasons) == 0, "reasons": reasons}
 
@@ -761,6 +813,213 @@ def manage_scalp_tick(
     if now.time() >= dtime(15, 25) and str(pos.get("entry_time", ""))[11:19] < "15:25:00":
         return "market closing", net_rs, opt_pts
     return None, net_rs, opt_pts
+
+
+def persist_closed_scalp(
+    row: Dict[str, Any],
+    closed_pos: Dict[str, Any],
+    cols: List[str],
+    trades_file: Path,
+    audit_file: Optional[Path] = None,
+) -> None:
+    """Persist a closed scalp trade row and optional context filter A/B audit entry outside engine locks."""
+    if trades_file.exists():
+        with open(trades_file, encoding="utf-8") as f:
+            head = f.readline().strip().split(",")
+        if head != cols:
+            old_df = pd.read_csv(trades_file)
+            if "valid" not in old_df.columns and "entry_time" in old_df.columns:
+                old_df["valid"] = old_df["entry_time"].map(is_regular_session_timestamp).astype(int)
+            old_df.reindex(columns=cols).to_csv(trades_file, index=False)
+    pd.DataFrame([row]).reindex(columns=cols).to_csv(
+        trades_file, mode="a", header=not trades_file.exists(), index=False
+    )
+    if (
+        int(row.get("valid", 0)) == 1
+        and closed_pos.get("kind") in ("signal", "shadow", "manual")
+        and closed_pos.get("context_source") != "uninitialized"
+    ):
+        exp_dec = "BUY_CE" if closed_pos["side"] == "CALL" else "BUY_PE"
+        try:
+            record_context_audit(
+                {
+                    "exit_time": row["exit_time"],
+                    "kind": closed_pos["kind"],
+                    "side": closed_pos["side"],
+                    "context_source": closed_pos.get("context_source", ""),
+                    "context_decision": closed_pos.get("context_decision", "NO_TRADE"),
+                    "context_confidence": closed_pos.get("context_confidence", 0),
+                    "inputs_hash": closed_pos.get("context_hash", ""),
+                    "filter_agreed": closed_pos.get("context_decision") == exp_dec,
+                    "net_rs": row["rs"],
+                    "reason": row["reason"],
+                },
+                path=audit_file,
+            )
+        except Exception as exc_aud:
+            log.debug("Context audit log skipped: %s", exc_aud)
+
+
+def evaluate_ticket_gates(
+    engine: Any,
+    now: datetime,
+    feed_g: Optional[Dict[str, Any]] = None,
+    port_exp: Optional[Dict[str, Any]] = None,
+    oc_pub: Optional[Dict[str, Any]] = None,
+    kill_file: Optional[Path] = None,
+    risk_lock_file: Optional[Path] = None,
+    size_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Authoritative server-evaluated gate checklist for the UI order ticket."""
+    import math as _math
+
+    need_chain = bool(engine.chain is not None or engine.enforce_prod)
+    oc = oc_pub if oc_pub is not None else (engine.chain.public() if engine.chain is not None else None)
+    fl = engine.flow.public() if engine.flow is not None else None
+    fg = feed_g if feed_g is not None else s1_feed_gate(
+        now, engine.last_tick_ts or None, engine.last_tick_src, oc, fl, enforce_chain=need_chain
+    )
+    exp = port_exp if port_exp is not None else portfolio_exposure(engine, day=now.date())
+    R = engine.live_R or engine.conf_R
+    px = engine.last_px or (R and R.get("price"))
+    now_ep = now.timestamp()
+
+    session_ok = bool(is_nse_trading_session(now, _cfg.SCALP_ENTRY_START, _cfg.SCALP_ENTRY_END))
+    session_reason = (
+        "09:20–15:10 IST unified trading session active"
+        if session_ok
+        else "Outside 09:20–15:10 IST, weekend, or NSE holiday"
+    )
+
+    spot_stale = bool(
+        need_chain and engine.last_tick_ts and (now_ep - engine.last_tick_ts) > PROD_SCALP_CONFIG["max_spot_age_s"]
+    )
+    feed_ok = bool(px) and bool(fg.get("ok")) and not spot_stale
+    if not px:
+        feed_reason = "Waiting for live Nifty spot tick"
+    elif not fg.get("ok"):
+        feed_reason = "; ".join(fg.get("reasons") or ["Feed stale"])
+    elif spot_stale:
+        feed_reason = f"Spot tick stale ({now_ep - engine.last_tick_ts:.1f}s > {PROD_SCALP_CONFIG['max_spot_age_s']}s)"
+    else:
+        feed_reason = "Spot, option chain & money flow fresh"
+
+    model_cost = float((engine.M or {}).get("cost_pts") or (R or {}).get("cost_pts") or s1_cost_pts())
+    pref_side = str((R or {}).get("best") or "CALL")
+    q_pref = s1_quote_gate(oc, pref_side, model_cost, now) if need_chain else {"ok": True, "reason": "Quote check ok"}
+    quote_ok = bool(q_pref.get("ok"))
+    quote_reason = (
+        f"ATM {q_pref.get('strike', '')} {q_pref.get('leg', pref_side)} spread {q_pref.get('spread_pts', 0)}p ok".strip()
+        if quote_ok
+        else str(q_pref.get("reason") or "Option quote unavailable or spread too wide")
+    )
+
+    kill_chk = evaluate_book_kill_rules("scalp", M=engine.M)
+    kill_reasons: List[str] = []
+    if (kill_file or _cfg.KILL_FILE).exists():
+        kill_reasons.append("Global KILL SWITCH active")
+    if (risk_lock_file or _cfg.RISK_LOCK_FILE).exists():
+        kill_reasons.append("Global RISK LOCK active")
+    if kill_chk.get("killed"):
+        kill_reasons.extend(kill_chk.get("reasons") or [])
+    kill_ok = len(kill_reasons) == 0
+    kill_reason = "No kill switch, risk lock, or book kill rule triggered" if kill_ok else "; ".join(kill_reasons)
+
+    guard_err = engine.paper.entry_guard(now)
+    stop_pts = float(((R or {}).get("setup") or {}).get("stop_pts", 18.0))
+    live_cost = float((q_pref or {}).get("live_cost_pts") or (R or {}).get("live_cost_pts") or model_cost)
+    prem_est = (q_pref or {}).get("ask") or (
+        (oc or {}).get("ce" if pref_side == "CALL" else "pe") if oc and not oc.get("cached") else None
+    )
+    assert size_fn is not None
+    sz_est = size_fn(stop_pts, live_cost, prem_est, delta=engine._live_delta(pref_side))
+    port_chk = portfolio_risk_check(
+        pref_side, sz_est["risk_rs"], sz_est["used"], engine, day=now.date(), acquire_lock=False
+    )
+    risk_reasons: List[str] = []
+    if guard_err:
+        risk_reasons.append(guard_err)
+    if not sz_est["lots"]:
+        risk_reasons.append(sz_est["skip"] or "0 lots under risk cap")
+    for pr in port_chk.get("reasons") or []:
+        if pr not in kill_reasons and "kill switch" not in pr.lower() and "risk lock" not in pr.lower():
+            risk_reasons.append(pr)
+    risk_ok = len(risk_reasons) == 0 and bool(exp.get("ledger_ok", True))
+    lims = exp.get("limits") or {}
+    risk_reason = (
+        f"Day net ₹{exp.get('net_today_rs', 0):,.0f} vs −₹{lims.get('daily_loss_cap_rs', 0):,.0f} ({lims.get('daily_loss_pct', 2.0)}%) cap"
+        if risk_ok
+        else "; ".join(risk_reasons or exp.get("ledger_errors") or ["Risk cap breached"])
+    )
+
+    cd_left = (
+        max(0, int(_math.ceil(PROD_SCALP_CONFIG["manual_cooldown_s"] - (now_ep - engine.last_manual_ts))))
+        if engine.last_manual_ts > 0
+        else 0
+    )
+    pos_open = engine.paper.pos is not None
+    cd_ok = cd_left <= 0 and not pos_open
+    if pos_open:
+        cd_reason = "Scalp position already open — flatten first"
+    elif cd_left > 0:
+        cd_reason = f"Manual cooldown active ({cd_left}s left)"
+    else:
+        cd_reason = "No manual cooldown & flat book"
+
+    thr = float((engine.M or {}).get("thr", 0.0))
+    ev_live = float((R or {}).get("ev_live", (R or {}).get("ev_best", -99.0))) if R else None
+    qual = (R or {}).get("quality") or {}
+    qual_ok = bool(qual.get("ok", True)) if R else False
+    edge_ok = bool(R is not None and ev_live is not None and ev_live >= thr and qual_ok)
+    if R is None:
+        edge_reason = "Waiting for model bar reading"
+    else:
+        q_txt = (
+            f", Quality {qual.get('score', '—')}/{qual.get('min_score', PROD_SCALP_CONFIG['min_quality_score'])}"
+            if qual
+            else ""
+        )
+        edge_reason = f"Live EV {ev_live:+.2f}p vs {thr:+.2f}p hurdle{q_txt}"
+
+    drift_eval = engine.drift.last_eval or (R or {}).get("drift") or {}
+    drift_ok = not bool(drift_eval.get("shadow_active"))
+    drift_reason = (
+        "Feature, cost & EV distributions within bounds"
+        if drift_ok
+        else "; ".join(drift_eval.get("reasons") or ["Drift shadow active"])
+    )
+
+    can_call, call_err, _ = engine._manual_precheck("CALL", now, acquire_lock=False)
+    can_put, put_err, _ = engine._manual_precheck("PUT", now, acquire_lock=False)
+
+    gates = [
+        {"id": "session", "label": "Session 09:20–15:10", "ok": session_ok, "blocks_manual": True, "reason": session_reason},
+        {"id": "feeds", "label": "Feeds Fresh", "ok": feed_ok, "blocks_manual": True, "reason": feed_reason},
+        {"id": "quote", "label": "Quote & Spread", "ok": quote_ok, "blocks_manual": True, "reason": quote_reason},
+        {"id": "risk_budget", "label": "Shared Risk Budget", "ok": risk_ok, "blocks_manual": True, "reason": risk_reason},
+        {"id": "kill_rules", "label": "Kill Rules & Locks", "ok": kill_ok, "blocks_manual": True, "reason": kill_reason},
+        {
+            "id": "cooldown",
+            "label": f"Cooldown {cd_left}s" if cd_left > 0 else ("Position Open" if pos_open else "No Cooldown"),
+            "ok": cd_ok,
+            "blocks_manual": True,
+            "reason": cd_reason,
+        },
+        {"id": "edge_quality", "label": "Edge & Quality", "ok": edge_ok, "blocks_manual": False, "reason": edge_reason},
+        {"id": "drift", "label": "Drift Monitor", "ok": drift_ok, "blocks_manual": False, "reason": drift_reason},
+    ]
+    return {
+        "gates": gates,
+        "can_arm": bool(can_call or can_put),
+        "can_arm_call": bool(can_call),
+        "can_arm_put": bool(can_put),
+        "call_reason": call_err,
+        "put_reason": put_err,
+        "block_reason": "" if (can_call or can_put) else (call_err or put_err),
+        "session_ok": session_ok,
+        "feed_ok": feed_ok,
+        "cooldown_s": cd_left,
+    }
 
 
 def s1_text(M: Dict[str, Any], R: Optional[Dict[str, Any]] = None) -> str:

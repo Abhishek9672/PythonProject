@@ -16,6 +16,27 @@ if [[ ! -x "$PY" ]]; then
 fi
 
 mkdir -p "$ROOT_DIR/data"
+
+# Safely load KEY=VALUE pairs from local .env without shell eval or overriding existing env vars
+if [[ -f "$ROOT_DIR/.env" ]]; then
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    line="${line#export }"
+    if [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+      k="${BASH_REMATCH[1]}"
+      v="${BASH_REMATCH[2]}"
+      v="${v%"${v##*[![:space:]]}"}"
+      if [[ "$v" =~ ^\"(.*)\"$ ]] || [[ "$v" =~ ^\'(.*)\'$ ]]; then
+        v="${BASH_REMATCH[1]}"
+      fi
+      if [[ -z "${!k+x}" ]]; then
+        export "$k=$v"
+      fi
+    fi
+  done < "$ROOT_DIR/.env"
+fi
+
 PID_FILE="$ROOT_DIR/data/terminal_api.pid"
 LOG_FILE="$ROOT_DIR/data/terminal_api.log"
 PORT="${PORT:-8050}"

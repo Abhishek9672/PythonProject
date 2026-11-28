@@ -10,7 +10,6 @@ import time
 import uuid
 from collections import deque
 from datetime import date, datetime, timedelta
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -31,9 +30,10 @@ from .context_filter import (
     context_ab_summary,
     detect_tick_reversal,  # noqa: F401
     evaluate_microstructure_gates,
+    evaluate_ticket_gates,
     extract_engine_context_inputs,
     manage_scalp_tick,
-    record_context_audit,
+    persist_closed_scalp,
     s1_text,  # noqa: F401
 )
 from .execdb import ExecDB
@@ -57,7 +57,6 @@ from .logs import log
 from .optionchain import oc_premium_at
 from .portfolio_risk import (
     RISK_BUDGET,
-    evaluate_book_kill_rules,
     evaluate_strategy_kill_rules,
     portfolio_exposure,
     portfolio_risk_check,
@@ -114,19 +113,6 @@ def s1_size(stop_pts: float, cost: float, premium: float | None, delta: float = 
             "by_risk": by_risk, "by_premium": by_prem, "dd_mult": dd_mult, "skip": why}
 
 
-def _csv_append(path: Path, row: dict, cols: list[str]):
-    """Append one row; an older file with different columns is rewritten once with the new ones."""
-    if path.exists():
-        with open(path) as f:
-            head = f.readline().strip().split(",")
-        if head != cols:
-            old_df = pd.read_csv(path)
-            if "valid" not in old_df.columns and "entry_time" in old_df.columns:
-                old_df["valid"] = old_df["entry_time"].map(is_regular_session_timestamp).astype(int)
-            old_df.reindex(columns=cols).to_csv(path, index=False)
-    pd.DataFrame([row]).reindex(columns=cols).to_csv(path, mode="a", header=not path.exists(), index=False)
-
-
 class ScalpPaper:
     """Opens a paper scalp on a confirmed signal (or 2-step verified manual order) and closes it on
     target / stop / trailing-lock / time from live ticks, with realistic bid/ask/slippage/gamma/theta fills."""
@@ -140,10 +126,35 @@ class ScalpPaper:
         self.trail = trail
         self.realistic = realistic
         self.persist_open = persist_open
+        self._io_lock = threading.Lock()
+        self._last_disk_sync_t: float = 0.0
+        self._last_disk_sig: tuple | None = None
 
-    def _sync_open_disk(self, unrealised_rs: float = 0.0):
-        if self.persist_open:
-            s1_write_open_pos(self.pos, unrealised_rs=unrealised_rs)
+    def _prepare_open_sync(self, unrealised_rs: float = 0.0, force: bool = True) -> tuple[dict | None, float] | None:
+        if not self.persist_open:
+            return None
+        if self.pos is None:
+            self._last_disk_sig = None
+            self._last_disk_sync_t = 0.0
+            return (None, 0.0)
+        sig = (
+            self.pos.get("entry_time"),
+            self.pos.get("stop"),
+            bool(self.pos.get("trailed")),
+            bool(self.pos.get("rupee_trailed")),
+        )
+        now_m = time.monotonic()
+        if force or sig != self._last_disk_sig or (now_m - self._last_disk_sync_t) >= 2.0:
+            self._last_disk_sig = sig
+            self._last_disk_sync_t = now_m
+            return (dict(self.pos), unrealised_rs)
+        return None
+
+    def _sync_open_disk(self, unrealised_rs: float = 0.0, force: bool = True):
+        payload = self._prepare_open_sync(unrealised_rs=unrealised_rs, force=force)
+        if payload is not None:
+            with self._io_lock:
+                s1_write_open_pos(payload[0], unrealised_rs=payload[1])
 
     def entry_guard(self, now: datetime, kind_filter: str | None = None) -> str | None:
         """Return a reason to block new entries after a material bad run."""
@@ -287,8 +298,10 @@ class ScalpPaper:
             "nifty_pts": round(pts, 1), "option_pts": round(opt, 1),
             "rs": rs_now}
 
-    def close_now(self, price: float, now: datetime, reason: str = "manual exit", delta: float = 0.5,
-                  chain_pub: dict | None = None) -> dict | None:
+    def _pop_close_transition(
+        self, price: float, now: datetime, reason: str = "manual exit",
+        delta: float = 0.5, chain_pub: dict | None = None,
+    ) -> tuple[dict, dict] | None:
         P = self.pos
         if not P:
             return None
@@ -311,41 +324,50 @@ class ScalpPaper:
                "config_id": P.get("config_id", ""), "quality_score": P.get("quality_score"),
                "fill_ratio": P.get("fill_ratio", 1.0), "slippage_pts": round(slip, 2),
                "spread_pts": P.get("spread_pts"), "valid": valid_flag}
-        _csv_append(S1_TRADES_FILE, row, self.COLS)
-        if valid_flag == 1 and P.get("kind") in ("signal", "shadow", "manual") and P.get("context_source") != "uninitialized":
-            exp_dec = "BUY_CE" if P["side"] == "CALL" else "BUY_PE"
-            try:
-                record_context_audit({
-                    "exit_time": row["exit_time"],
-                    "kind": P["kind"],
-                    "side": P["side"],
-                    "context_source": P.get("context_source", ""),
-                    "context_decision": P.get("context_decision", "NO_TRADE"),
-                    "context_confidence": P.get("context_confidence", 0),
-                    "inputs_hash": P.get("context_hash", ""),
-                    "filter_agreed": P.get("context_decision") == exp_dec,
-                    "net_rs": row["rs"],
-                    "reason": reason,
-                })
-            except Exception as exc_aud:
-                log.debug("Context audit log skipped: %s", exc_aud)
         self.pos = None
-        self._sync_open_disk(0.0)
+        self._last_disk_sig = None
+        self._last_disk_sync_t = 0.0
+        return row, P
+
+    def _flush_close_transition(self, row: dict, closed_pos: dict) -> dict:
+        with self._io_lock:
+            persist_closed_scalp(row, closed_pos, self.COLS, trades_file=S1_TRADES_FILE)
+            if self.persist_open and self.pos is None:
+                s1_write_open_pos(None, unrealised_rs=0.0)
         return row
 
-    def on_tick(self, price: float, now: datetime, delta: float = 0.5, chain_pub: dict | None = None,
-                flow_pub: dict | None = None, vwap: float | None = None) -> dict | None:
+    def close_now(self, price: float, now: datetime, reason: str = "manual exit", delta: float = 0.5,
+                  chain_pub: dict | None = None) -> dict | None:
+        tr = self._pop_close_transition(price, now, reason, delta, chain_pub=chain_pub)
+        return self._flush_close_transition(*tr) if tr is not None else None
+
+    def step_tick_in_memory(
+        self, price: float, now: datetime, delta: float = 0.5, chain_pub: dict | None = None,
+        flow_pub: dict | None = None, vwap: float | None = None,
+    ) -> tuple[tuple[dict, dict] | None, tuple[dict | None, float] | None]:
+        """Pure in-memory tick step safe inside `ScalpEngine.lock`; returns `(close_transition, open_sync)`."""
         P = self.pos
         if not P or not price:
-            return None
+            return None, None
         reason, net_rs, _ = manage_scalp_tick(
             P, float(price), now, delta=delta, trail=self.trail, realistic=self.realistic,
             chain_pub=chain_pub, flow_pub=flow_pub, vwap=vwap,
         )
         if not reason:
-            self._sync_open_disk(net_rs)
-            return None
-        return self.close_now(float(price), now, reason, delta, chain_pub=chain_pub)
+            return None, self._prepare_open_sync(net_rs, force=False)
+        return self._pop_close_transition(float(price), now, reason, delta, chain_pub=chain_pub), None
+
+    def on_tick(self, price: float, now: datetime, delta: float = 0.5, chain_pub: dict | None = None,
+                flow_pub: dict | None = None, vwap: float | None = None) -> dict | None:
+        close_tr, open_sync = self.step_tick_in_memory(
+            price, now, delta=delta, chain_pub=chain_pub, flow_pub=flow_pub, vwap=vwap
+        )
+        if close_tr is not None:
+            return self._flush_close_transition(*close_tr)
+        if open_sync is not None:
+            with self._io_lock:
+                s1_write_open_pos(open_sync[0], unrealised_rs=open_sync[1])
+        return None
 
     @staticmethod
     def trades(strict: bool = False) -> pd.DataFrame:
@@ -503,6 +525,7 @@ class ScalpEngine:
         self.practice_check: dict | None = None
         self.practice_last: datetime | None = None
         self.view30 = lambda: None
+        self.struct_fn = lambda: None
         self.tape: deque = deque(maxlen=24)
         self.bars_1m: list[dict] = []
         self.bars_1m_date: str | None = None
@@ -524,20 +547,28 @@ class ScalpEngine:
                 self.tape.appendleft({"t": datetime.fromtimestamp(now_ts, IST).strftime("%H:%M:%S"),
                                       "p": round(float(price), 2), "d": chg, "src": source or "live"})
             if self.paper.pos is not None:
+                close_tr = None
+                open_sync = None
                 with self.lock:
                     if self.paper.pos is not None:
                         oc_p = self.chain.public() if self.chain is not None else None
                         fl_p = self.flow.public() if self.flow is not None else None
                         cur_vwap = (self.live_R or self.conf_R or {}).get("vwap")
-                        if self.paper.on_tick(
+                        close_tr, open_sync = self.paper.step_tick_in_memory(
                             float(price),
                             datetime.fromtimestamp(now_ts, IST),
                             self._live_delta(self.paper.pos["side"]),
                             chain_pub=oc_p,
                             flow_pub=fl_p,
                             vwap=cur_vwap,
-                        ):
-                            self.invalidate_today()
+                        )
+                if close_tr is not None:
+                    self.paper._flush_close_transition(*close_tr)
+                    self.invalidate_today()
+                elif open_sync is not None:
+                    with self.paper._io_lock:
+                        if self.paper.pos is not None:
+                            s1_write_open_pos(open_sync[0], unrealised_rs=open_sync[1])
         for k, v in (extra or {}).items():
             if k in ("bank", "vix") and v:
                 self.bars.add(k, v, now_ts)
@@ -733,7 +764,7 @@ class ScalpEngine:
         ctx_in = extract_engine_context_inputs(self, R, now, oc_pub, fl_pub)
         self.context_filter.maybe_refresh_async(lambda: ctx_in, now_ts=now.timestamp())
         ctx_verdict = self.context_filter.current(now_ts=now.timestamp())
-        micro_g = evaluate_microstructure_gates(R["best"], ctx_in)
+        micro_g = evaluate_microstructure_gates(R["best"], ctx_in, iv_change_pts=(oc_pub or {}).get("iv_chg"))
         R["context"] = ctx_verdict
         R["micro_gate"] = micro_g
 
@@ -871,148 +902,11 @@ class ScalpEngine:
 
     def build_ticket_gates(self, now: datetime, feed_g: dict | None = None,
                            port_exp: dict | None = None, oc_pub: dict | None = None) -> dict:
-        """Authoritative server-evaluated gate checklist for the UI order ticket.
-        Eliminates client-side gate formulas and hardcoded risk/capital constants."""
-        need_chain = bool(self.chain is not None or self.enforce_prod)
-        oc = oc_pub if oc_pub is not None else (self.chain.public() if self.chain is not None else None)
-        fl = self.flow.public() if self.flow is not None else None
-        fg = feed_g if feed_g is not None else s1_feed_gate(
-            now, self.last_tick_ts or None, self.last_tick_src, oc, fl, enforce_chain=need_chain
+        """Authoritative server-evaluated gate checklist for the UI order ticket."""
+        return evaluate_ticket_gates(
+            self, now, feed_g=feed_g, port_exp=port_exp, oc_pub=oc_pub,
+            kill_file=KILL_FILE, risk_lock_file=RISK_LOCK_FILE, size_fn=s1_size,
         )
-        exp = port_exp if port_exp is not None else portfolio_exposure(self, day=now.date())
-        R = self.live_R or self.conf_R
-        px = self.last_px or (R and R.get("price"))
-        now_ep = now.timestamp()
-
-        session_ok = bool(is_nse_trading_session(now, SCALP_ENTRY_START, SCALP_ENTRY_END))
-        session_reason = (
-            "09:20–15:10 IST unified trading session active"
-            if session_ok
-            else "Outside 09:20–15:10 IST, weekend, or NSE holiday"
-        )
-
-        spot_stale = bool(
-            need_chain and self.last_tick_ts and (now_ep - self.last_tick_ts) > PROD_SCALP_CONFIG["max_spot_age_s"]
-        )
-        feed_ok = bool(px) and bool(fg.get("ok")) and not spot_stale
-        if not px:
-            feed_reason = "Waiting for live Nifty spot tick"
-        elif not fg.get("ok"):
-            feed_reason = "; ".join(fg.get("reasons") or ["Feed stale"])
-        elif spot_stale:
-            feed_reason = f"Spot tick stale ({now_ep - self.last_tick_ts:.1f}s > {PROD_SCALP_CONFIG['max_spot_age_s']}s)"
-        else:
-            feed_reason = "Spot, option chain & money flow fresh"
-
-        model_cost = float((self.M or {}).get("cost_pts") or (R or {}).get("cost_pts") or s1_cost_pts())
-        pref_side = str((R or {}).get("best") or "CALL")
-        q_pref = s1_quote_gate(oc, pref_side, model_cost, now) if need_chain else {"ok": True, "reason": "Quote check ok"}
-        quote_ok = bool(q_pref.get("ok"))
-        quote_reason = (
-            f"ATM {q_pref.get('strike', '')} {q_pref.get('leg', pref_side)} spread {q_pref.get('spread_pts', 0)}p ok".strip()
-            if quote_ok
-            else str(q_pref.get("reason") or "Option quote unavailable or spread too wide")
-        )
-
-        kill_chk = evaluate_book_kill_rules("scalp", M=self.M)
-        kill_reasons: list[str] = []
-        if KILL_FILE.exists():
-            kill_reasons.append("Global KILL SWITCH active")
-        if RISK_LOCK_FILE.exists():
-            kill_reasons.append("Global RISK LOCK active")
-        if kill_chk.get("killed"):
-            kill_reasons.extend(kill_chk.get("reasons") or [])
-        kill_ok = len(kill_reasons) == 0
-        kill_reason = "No kill switch, risk lock, or book kill rule triggered" if kill_ok else "; ".join(kill_reasons)
-
-        guard_err = self.paper.entry_guard(now)
-        stop_pts = float(((R or {}).get("setup") or {}).get("stop_pts", 18.0))
-        live_cost = float((q_pref or {}).get("live_cost_pts") or (R or {}).get("live_cost_pts") or model_cost)
-        prem_est = (q_pref or {}).get("ask") or ((oc or {}).get("ce" if pref_side == "CALL" else "pe") if oc and not oc.get("cached") else None)
-        sz_est = s1_size(stop_pts, live_cost, prem_est, delta=self._live_delta(pref_side))
-        port_chk = portfolio_risk_check(
-            pref_side, sz_est["risk_rs"], sz_est["used"], self, day=now.date(), acquire_lock=False
-        )
-        risk_reasons: list[str] = []
-        if guard_err:
-            risk_reasons.append(guard_err)
-        if not sz_est["lots"]:
-            risk_reasons.append(sz_est["skip"] or "0 lots under risk cap")
-        for pr in port_chk.get("reasons") or []:
-            if pr not in kill_reasons and "kill switch" not in pr.lower() and "risk lock" not in pr.lower():
-                risk_reasons.append(pr)
-        risk_ok = len(risk_reasons) == 0 and bool(exp.get("ledger_ok", True))
-        lims = exp.get("limits") or {}
-        risk_reason = (
-            f"Day net ₹{exp.get('net_today_rs', 0):,.0f} vs −₹{lims.get('daily_loss_cap_rs', 0):,.0f} ({lims.get('daily_loss_pct', 2.0)}%) cap"
-            if risk_ok
-            else "; ".join(risk_reasons or exp.get("ledger_errors") or ["Risk cap breached"])
-        )
-
-        cd_left = (
-            max(0, int(math.ceil(PROD_SCALP_CONFIG["manual_cooldown_s"] - (now_ep - self.last_manual_ts))))
-            if self.last_manual_ts > 0
-            else 0
-        )
-        pos_open = self.paper.pos is not None
-        cd_ok = cd_left <= 0 and not pos_open
-        if pos_open:
-            cd_reason = "Scalp position already open — flatten first"
-        elif cd_left > 0:
-            cd_reason = f"Manual cooldown active ({cd_left}s left)"
-        else:
-            cd_reason = "No manual cooldown & flat book"
-
-        thr = float((self.M or {}).get("thr", 0.0))
-        ev_live = float((R or {}).get("ev_live", (R or {}).get("ev_best", -99.0))) if R else None
-        qual = (R or {}).get("quality") or {}
-        qual_ok = bool(qual.get("ok", True)) if R else False
-        edge_ok = bool(R is not None and ev_live is not None and ev_live >= thr and qual_ok)
-        if R is None:
-            edge_reason = "Waiting for model bar reading"
-        else:
-            q_txt = f", Quality {qual.get('score', '—')}/{qual.get('min_score', PROD_SCALP_CONFIG['min_quality_score'])}" if qual else ""
-            edge_reason = f"Live EV {ev_live:+.2f}p vs {thr:+.2f}p hurdle{q_txt}"
-
-        drift_eval = self.drift.last_eval or (R or {}).get("drift") or {}
-        drift_ok = not bool(drift_eval.get("shadow_active"))
-        drift_reason = (
-            "Feature, cost & EV distributions within bounds"
-            if drift_ok
-            else "; ".join(drift_eval.get("reasons") or ["Drift shadow active"])
-        )
-
-        can_call, call_err, _ = self._manual_precheck("CALL", now, acquire_lock=False)
-        can_put, put_err, _ = self._manual_precheck("PUT", now, acquire_lock=False)
-
-        gates = [
-            {"id": "session", "label": "Session 09:20–15:10", "ok": session_ok, "blocks_manual": True, "reason": session_reason},
-            {"id": "feeds", "label": "Feeds Fresh", "ok": feed_ok, "blocks_manual": True, "reason": feed_reason},
-            {"id": "quote", "label": "Quote & Spread", "ok": quote_ok, "blocks_manual": True, "reason": quote_reason},
-            {"id": "risk_budget", "label": "Shared Risk Budget", "ok": risk_ok, "blocks_manual": True, "reason": risk_reason},
-            {"id": "kill_rules", "label": "Kill Rules & Locks", "ok": kill_ok, "blocks_manual": True, "reason": kill_reason},
-            {
-                "id": "cooldown",
-                "label": f"Cooldown {cd_left}s" if cd_left > 0 else ("Position Open" if pos_open else "No Cooldown"),
-                "ok": cd_ok,
-                "blocks_manual": True,
-                "reason": cd_reason,
-            },
-            {"id": "edge_quality", "label": "Edge & Quality", "ok": edge_ok, "blocks_manual": False, "reason": edge_reason},
-            {"id": "drift", "label": "Drift Monitor", "ok": drift_ok, "blocks_manual": False, "reason": drift_reason},
-        ]
-        return {
-            "gates": gates,
-            "can_arm": bool(can_call or can_put),
-            "can_arm_call": bool(can_call),
-            "can_arm_put": bool(can_put),
-            "call_reason": call_err,
-            "put_reason": put_err,
-            "block_reason": "" if (can_call or can_put) else (call_err or put_err),
-            "session_ok": session_ok,
-            "feed_ok": feed_ok,
-            "cooldown_s": cd_left,
-        }
 
     def action(self, req: dict, now: datetime | None = None) -> tuple[int, dict]:
         """Interactive scalper desk actions with strict 2-step manual confirmation & full risk enforcement.
@@ -1165,17 +1059,30 @@ class ScalpEngine:
         self.heartbeat_t = time.time()
         M = self.M
         is_open = is_nse_trading_session(now)
+        close_paper = None
+        sync_paper = None
+        close_prac = None
         with self.lock:
             if self.paper.pos and self.last_px:
                 oc_step = self.chain.public() if self.chain is not None else None
                 fl_step = self.flow.public() if self.flow is not None else None
                 vw_step = (self.live_R or self.conf_R or {}).get("vwap")
-                if self.paper.on_tick(self.last_px, now, (M or {}).get("delta", 0.5),
-                                      chain_pub=oc_step, flow_pub=fl_step, vwap=vw_step):
-                    self.invalidate_today()
+                close_paper, sync_paper = self.paper.step_tick_in_memory(
+                    self.last_px, now, (M or {}).get("delta", 0.5),
+                    chain_pub=oc_step, flow_pub=fl_step, vwap=vw_step,
+                )
             if self.practice.pos and self.last_px:
-                if self.practice.on_tick(self.last_px, now, (M or {}).get("delta", 0.5)):
-                    self.invalidate_today()
+                close_prac, _ = self.practice.step_tick_in_memory(self.last_px, now, (M or {}).get("delta", 0.5))
+        if close_paper is not None:
+            self.paper._flush_close_transition(*close_paper)
+            self.invalidate_today()
+        elif sync_paper is not None:
+            with self.paper._io_lock:
+                if self.paper.pos is not None:
+                    s1_write_open_pos(sync_paper[0], unrealised_rs=sync_paper[1])
+        if close_prac is not None:
+            self.practice._flush_close_transition(*close_prac)
+            self.invalidate_today()
         if not M or not M.get("ok") or not is_open:
             if M and M.get("ok") and not self.bars_1m:
                 self._seed_closed_snapshot(now)

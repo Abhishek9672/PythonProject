@@ -289,10 +289,10 @@ def oc_last_recorded(now: datetime | None = None) -> dict | None:
         return {
             "expiry": exp, "expiry_today": str(r.get("expiry_today")).lower() == "true",
             "spot": round(spot, 2), "atm": int(atm), "ce": ce, "pe": pe,
-            "atm_iv": atm_iv, "iv_skew": None, "max_pain": int(atm),
+            "atm_iv": atm_iv, "iv_chg": _num(r.get("iv_chg")), "iv_skew": None, "max_pain": int(atm),
             "greeks": {"CALL": g_ce, "PUT": g_pe}, "ladder": [],
             "straddle": _num(r.get("straddle")), "implied_move_pct": _num(r.get("implied_move_pct")),
-            "pcr": _num(r.get("pcr")),
+            "pcr": _num(r.get("pcr")), "pcr_chg": _num(r.get("pcr_chg")),
             "near_call_oi_chg": int(_num(r.get("near_call_oi_chg")) or 0),
             "near_put_oi_chg": int(_num(r.get("near_put_oi_chg")) or 0),
             "near_call_vol": int(_num(r.get("near_call_vol")) or 0),

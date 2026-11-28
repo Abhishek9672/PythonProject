@@ -71,6 +71,48 @@ WEB_DIR = ROOT_DIR / "web"
 BASE_DIR = DATA_DIR                               # generated files live here
 
 
+def load_dotenv_file(
+    path: Path | None = None,
+    override: bool = False,
+    environ: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Load KEY=VALUE pairs from a local .env file without overriding existing environment variables."""
+    env_path = path if path is not None else (ROOT_DIR / ".env")
+    target_env = os.environ if environ is None else environ
+    loaded: dict[str, str] = {}
+    if not env_path.is_file():
+        return loaded
+    try:
+        raw = env_path.read_text(encoding="utf-8")
+    except OSError:
+        return loaded
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("export "):
+            s = s[7:].strip()
+        if "=" not in s:
+            continue
+        key, val = s.split("=", 1)
+        key = key.strip()
+        if not key or not key.replace("_", "").isalnum():
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        elif " #" in val:
+            val = val.split(" #", 1)[0].rstrip()
+        if override or key not in target_env:
+            target_env[key] = val
+            loaded[key] = val
+    return loaded
+
+
+if "unittest" not in sys.modules and "pytest" not in sys.modules:
+    load_dotenv_file()
+
+
 def rebind(**names):
     """Change a module-level setting everywhere at once (all niftybot modules + nifty50_bot)."""
     import sys as _sys

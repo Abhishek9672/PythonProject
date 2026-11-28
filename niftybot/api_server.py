@@ -89,6 +89,7 @@ def _start_live_runtime(spawn_worker: bool = True) -> TradingScheduler:
     scalp.chain = chain
     nb._ACTIVE_CHAIN = chain
     scalp.view30 = lambda: ((nb._DASH.get("struct") or {}).get("option") or {}).get("lean")
+    scalp.struct_fn = lambda: nb._DASH.get("struct")
 
     flow = nb.FlowWatch(
         nb.DataFeed(),
