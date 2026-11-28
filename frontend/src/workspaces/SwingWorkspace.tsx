@@ -1,5 +1,5 @@
 import { fmtRs, fmtSgn, pnlCls } from "../gates";
-import type { DashState, PortfolioExposure } from "../types";
+import type { DashState, GlobalAssetRow, NewsWireItem, PortfolioExposure, SwingPositionRow } from "../types";
 
 interface SwingWorkspaceProps {
   port: PortfolioExposure | null | undefined;
@@ -57,7 +57,7 @@ export function SwingWorkspace({ port, dash }: SwingWorkspaceProps) {
                   <tr><th>Asset</th><th className="r">30m</th><th className="r">24h</th><th className="r">Last</th></tr>
                 </thead>
                 <tbody>
-                  {(S?.global || []).slice(0, 6).map((g: any) => (
+                  {((S?.global || []) as GlobalAssetRow[]).slice(0, 6).map((g) => (
                     <tr key={g.name}>
                       <td style={{ fontWeight: 600 }}>{g.name}</td>
                       <td className={`r ${pnlCls(g.m30)}`}>{fmtSgn(g.m30, 1)}%</td>
@@ -95,7 +95,7 @@ export function SwingWorkspace({ port, dash }: SwingWorkspaceProps) {
                 </tr>
               </thead>
               <tbody>
-                {(dash?.bot?.positions || []).map((p: any) => (
+                {((dash?.bot?.positions || []) as SwingPositionRow[]).map((p) => (
                   <tr key={p.symbol}>
                     <td style={{ fontWeight: 700 }}>{p.symbol}</td>
                     <td className="r">{p.qty}</td>
@@ -104,7 +104,7 @@ export function SwingWorkspace({ port, dash }: SwingWorkspaceProps) {
                     <td className="r">{p.target}</td>
                   </tr>
                 ))}
-                {(dash?.bot?.options || []).map((o: any) => (
+                {((dash?.bot?.options || []) as SwingPositionRow[]).map((o) => (
                   <tr key={o.name}>
                     <td style={{ fontWeight: 700 }}>{o.name}</td>
                     <td className="r">{o.qty}</td>
@@ -120,7 +120,7 @@ export function SwingWorkspace({ port, dash }: SwingWorkspaceProps) {
           {(S?.news?.items || []).length > 0 && (
             <div style={{ marginTop: 18 }}>
               <div className="sec-title" style={{ marginBottom: 8 }}>6-Hour Financial Wire</div>
-              {(S?.news?.items || []).slice(0, 6).map((item: any, idx: number) => (
+              {((S?.news?.items || []) as NewsWireItem[]).slice(0, 6).map((item, idx: number) => (
                 <div key={idx} style={{ padding: "7px 0", borderBottom: "1px solid var(--border)", fontSize: 12.5 }}>
                   <span className={`chip ${item.side === "CALL" ? "ok" : item.side === "PUT" ? "bad" : ""}`}>
                     {item.side}

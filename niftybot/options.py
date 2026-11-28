@@ -69,7 +69,7 @@ def option_bid_ask(feed: DataFeed, kind: str, strike: float, expiry: date):
 
 
 def option_fill(feed: DataFeed, op_kind: str, strike: float, expiry: date, mid: float, side: str,
-                source: str, oc: "OptionsConfig" = None) -> float:
+                source: str, oc: OptionsConfig | None = None) -> float:
     """Realistic paper fill: pay the ask / receive the bid (or an estimated half-spread)."""
     oc = oc or CFG.options
     ba = option_bid_ask(feed, op_kind, strike, expiry) if source == "NSE" else None
@@ -254,12 +254,13 @@ def position_option_quote(feed: DataFeed, op: "OptionPosition", exp: date,
     l_px, l_src = option_quote(feed, op.kind, op.strike, exp, need_source)
     if not l_px:
         return None, need_source or l_src
-    if not getattr(op, "short_strike", None):
+    short_k = getattr(op, "short_strike", None)
+    if not short_k:
         return l_px, l_src
-    s_px, s_src = option_quote(feed, op.kind, float(op.short_strike), exp, need_source)
+    s_px, s_src = option_quote(feed, op.kind, float(short_k), exp, need_source)
     if s_px is None:
         return None, need_source or s_src
-    max_val = abs(float(op.short_strike) - float(op.strike))
+    max_val = abs(float(short_k) - float(op.strike))
     net_px = round(min(max_val, max(0.05, float(l_px) - float(s_px))), 2)
     src = "NSE" if (l_src == "NSE" and s_src == "NSE") else "estimate"
     return net_px, src
@@ -269,18 +270,19 @@ def position_option_exit_fill(feed: DataFeed, op: "OptionPosition", exp: date,
                               net_mid_px: float, oc: OptionsConfig = CFG.options) -> tuple[float, float, float]:
     """Realistic paper exit fill: single option sells at bid; vertical debit spread sells long leg at bid
     and buys back short leg at ask, bounded by [0.05, spread_width]."""
-    if not getattr(op, "short_strike", None):
+    short_k = getattr(op, "short_strike", None)
+    if not short_k:
         bid = option_fill(feed, op.kind, op.strike, exp, net_mid_px, "SELL", op.source, oc=oc)
         return bid, bid, 0.0
     l_px, l_src = option_quote(feed, op.kind, op.strike, exp, op.source)
     if not l_px:
         l_px, l_src = option_quote(feed, op.kind, op.strike, exp, None)
-    s_px, s_src = option_quote(feed, op.kind, float(op.short_strike), exp, op.source)
+    s_px, s_src = option_quote(feed, op.kind, float(short_k), exp, op.source)
     if s_px is None:
-        s_px, s_src = option_quote(feed, op.kind, float(op.short_strike), exp, None)
+        s_px, s_src = option_quote(feed, op.kind, float(short_k), exp, None)
     l_bid = option_fill(feed, op.kind, op.strike, exp, float(l_px or net_mid_px), "SELL", l_src, oc=oc)
-    s_ask = option_fill(feed, op.kind, float(op.short_strike), exp, float(s_px or 0.0), "BUY", s_src, oc=oc)
-    max_val = abs(float(op.short_strike) - float(op.strike))
+    s_ask = option_fill(feed, op.kind, float(short_k), exp, float(s_px or 0.0), "BUY", s_src, oc=oc)
+    max_val = abs(float(short_k) - float(op.strike))
     net_exit = round(min(max_val, max(0.05, l_bid - s_ask)), 2)
     return net_exit, round(l_bid, 2), round(s_ask, 2)
 

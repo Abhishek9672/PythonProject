@@ -90,6 +90,9 @@ class PaperBroker:
     ) -> dict | None:
         return None
 
+    def cancel_option_sl_limit(self, order_id: str) -> bool:
+        return False
+
     TRIGGERED = ()
     ARMED = ()
 
@@ -111,6 +114,21 @@ class LiveOrders:
 
     WORKING = ("open", "trigger pending", "open pending", "validation pending", "modify pending",
                "put order req received", "after market order req received", "cancel pending")
+
+    def _tick(self, p: float, symbol: str | None = None) -> float:
+        raise NotImplementedError
+
+    def _submit(self, symbol: str, side: str, qty: int, otype: str, limit: float, tag: str | None = None) -> str:
+        raise NotImplementedError
+
+    def _status(self, boid: str) -> tuple[str, int, float, str]:
+        raise NotImplementedError
+
+    def _cancel(self, boid: str) -> None:
+        raise NotImplementedError
+
+    def _find(self, symbol: str, side: str, qty: int, known: set, tag: str | None = None) -> str | None:
+        raise NotImplementedError
 
     def place_and_confirm(self, db: "ExecDB", oid: str, symbol: str, side: str, qty: int,
                           expected: float) -> dict:
@@ -420,7 +438,7 @@ class AngelOneBroker(LiveOrders):
         r = self._api(self.api.position)
         if not r or not r.get("status"):
             raise HoldingsUnavailable(f"positions call failed: {(r or {}).get('message')}")
-        out = {}
+        out: dict[str, int] = {}
         for p in r.get("data") or []:
             if str(p.get("producttype", "")).upper() == "DELIVERY" and str(p.get("exchange", "NSE")) == "NSE":
                 sym = str(p.get("tradingsymbol", "")).replace("-EQ", "")
@@ -449,8 +467,15 @@ class AngelOneBroker(LiveOrders):
         df.index = pd.to_datetime(df["t"]).dt.tz_localize(None).dt.normalize()
         return df[["Open", "High", "Low", "Close", "Volume"]].astype(float)
 
+    @staticmethod
+    def _gtt_ids(pos: "Position") -> list[str]:
+        g = pos.gtt_id
+        if isinstance(g, (list, tuple)):
+            return [str(x) for x in g]
+        return [str(g)] if g else []
+
     def gtt_states(self, pos: "Position") -> list[str]:
-        return [self._gtt_status(r) for r in (pos.gtt_id or [])]
+        return [self._gtt_status(r) for r in self._gtt_ids(pos)]
 
     # ---- GTT exits ----------------------------------------------------------
     def _sl_limit(self, stop_loss: float) -> float:
@@ -511,7 +536,7 @@ class AngelOneBroker(LiveOrders):
             return None
 
     def exit_protection_ok(self, pos: "Position") -> bool:
-        ids = pos.gtt_id or []
+        ids = self._gtt_ids(pos)
         try:
             return len(ids) == 2 and all(self._gtt_status(r) in ("NEW", "ACTIVE") for r in ids)
         except Exception:
@@ -525,7 +550,7 @@ class AngelOneBroker(LiveOrders):
     ARMED = ("NEW", "ACTIVE")
 
     def exit_triggered(self, pos: "Position") -> bool:
-        for rid in pos.gtt_id or []:
+        for rid in self._gtt_ids(pos):
             try:
                 if self._gtt_status(rid) in self.TRIGGERED:
                     return True
@@ -536,8 +561,7 @@ class AngelOneBroker(LiveOrders):
     def cancel_exit_orders(self, pos: "Position") -> list[str]:
         _, tok = self._sym(pos.symbol)
         failed: list[str] = []
-        for rid in pos.gtt_id or []:
-            rid_s = str(rid)
+        for rid_s in self._gtt_ids(pos):
             try:
                 st = self._gtt_status(rid_s)
                 if st in ("NEW", "ACTIVE"):
@@ -642,6 +666,13 @@ class AngelOneBroker(LiveOrders):
             order_id, tradingsymbol, spec["trigger_price"], spec["limit_price"],
         )
         return {**spec, "order_id": str(order_id), "tradingsymbol": tradingsymbol, "product": product}
+
+    def cancel_option_sl_limit(self, order_id: str) -> bool:
+        """Cancel a resting NFO STOPLOSS_LIMIT order using the required STOPLOSS variety."""
+        self._throttle()
+        self._api(self.api.cancelOrder, str(order_id), "STOPLOSS")
+        log.info("[LIVE] Cancelled NFO SL-L %s (variety=STOPLOSS)", order_id)
+        return True
 
 
 def build_option_sl_limit_order(
@@ -918,6 +949,13 @@ class ZerodhaBroker(LiveOrders):
         )
         return {**spec, "order_id": str(order_id), "tradingsymbol": tradingsymbol, "product": product}
 
+    def cancel_option_sl_limit(self, order_id: str) -> bool:
+        """Cancel a resting Kite NFO SL (`STOPLOSS_LIMIT`) order."""
+        self._throttle()
+        self.k.cancel_order("regular", str(order_id))
+        log.info("[LIVE] Cancelled Kite NFO SL-L %s", order_id)
+        return True
+
 
 class LiveScalpProtectionAdapter:
     """Wires exchange-resting NFO `STOPLOSS_LIMIT` (`SL-L`) placement, monotone `+₹2,150` profit-ratchet,
@@ -930,6 +968,9 @@ class LiveScalpProtectionAdapter:
         pilot_max_lots: int = 1,
         auth_check_fn: Any = None,
         db_factory: Any = None,
+        retry_cooldown_s: float = 5.0,
+        min_ratchet_pts: float = 0.50,
+        clock_fn: Any = None,
     ) -> None:
         if not getattr(broker, "live", False):
             raise PermissionError("LiveScalpProtectionAdapter requires a live broker instance")
@@ -943,6 +984,9 @@ class LiveScalpProtectionAdapter:
         self.contract_resolver = contract_resolver
         self.pilot_max_lots = max(1, int(pilot_max_lots))
         self.db_factory = db_factory or ExecDB
+        self.retry_cooldown_s = max(0.0, float(retry_cooldown_s))
+        self.min_ratchet_pts = max(0.05, float(min_ratchet_pts))
+        self._clock = clock_fn or time.monotonic
 
     def cap_lots(self, requested_lots: int) -> int:
         return min(int(requested_lots), self.pilot_max_lots)
@@ -957,6 +1001,8 @@ class LiveScalpProtectionAdapter:
         contract = self.contract_resolver(pos)
         if not contract:
             pos["sl_unprotected"] = True
+            pos["sl_fail_count"] = int(pos.get("sl_fail_count") or 0) + 1
+            pos["sl_next_retry_at"] = self._clock() + self.retry_cooldown_s
             log.error("[LIVE] CRITICAL: Live scalp contract resolver returned no NFO symbol/token")
             return None
         tsym = str(contract["tradingsymbol"])
@@ -973,11 +1019,17 @@ class LiveScalpProtectionAdapter:
             )
         except Exception as exc:
             pos["sl_unprotected"] = True
-            log.error("[LIVE] CRITICAL: NFO SL-L placement failed for %s (%s) - retrying on next tick", tsym, exc)
-            self._audit("LIVE_SCALP_SL_FAILED", {"tradingsymbol": tsym, "error": str(exc)[:160]})
+            pos["sl_fail_count"] = int(pos.get("sl_fail_count") or 0) + 1
+            pos["sl_next_retry_at"] = self._clock() + self.retry_cooldown_s
+            log.error("[LIVE] CRITICAL: NFO SL-L placement failed for %s (%s) - retrying after %.1fs",
+                      tsym, exc, self.retry_cooldown_s)
+            self._audit("LIVE_SCALP_SL_FAILED", {
+                "tradingsymbol": tsym, "attempt": pos["sl_fail_count"], "error": str(exc)[:160],
+            })
             return None
         if res:
             pos["sl_unprotected"] = False
+            pos.pop("sl_next_retry_at", None)
             pos["sl_order_id"] = res["order_id"]
             pos["sl_tradingsymbol"] = tsym
             pos["sl_token"] = tok
@@ -988,17 +1040,27 @@ class LiveScalpProtectionAdapter:
 
     def on_tick_ratchet(self, pos: dict) -> dict | None:
         oid = pos.get("sl_order_id")
-        if not oid or float(pos.get("peak_net_rs") or 0.0) < 2150.0:
+        peak_rs = float(pos.get("peak_net_rs") or 0.0)
+        if not oid or peak_rs < 2150.0:
             return None
+        qty = int(pos.get("sl_qty") or (int(pos.get("lots") or 1) * 65))
+        entry_prem = float(pos["premium"])
+        cur_trig = pos.get("sl_trigger")
+        if cur_trig is not None:
+            preview = build_option_sl_limit_order(
+                entry_premium=entry_prem, qty=qty, max_loss_rs=2000.0, peak_net_rs=peak_rs,
+            )
+            if (preview["trigger_price"] - float(cur_trig)) < self.min_ratchet_pts:
+                return None
         try:
             res = self.broker.modify_option_sl_limit(
                 order_id=str(oid),
                 tradingsymbol=str(pos.get("sl_tradingsymbol") or ""),
                 token=str(pos.get("sl_token") or ""),
-                qty=int(pos.get("sl_qty") or 0),
-                entry_premium=float(pos["premium"]),
-                peak_net_rs=float(pos["peak_net_rs"]),
-                current_trigger=pos.get("sl_trigger"),
+                qty=qty,
+                entry_premium=entry_prem,
+                peak_net_rs=peak_rs,
+                current_trigger=cur_trig,
             )
         except Exception as exc:
             log.warning("NFO SL-L ratchet modify failed for %s: %s", oid, exc)
@@ -1009,20 +1071,28 @@ class LiveScalpProtectionAdapter:
         return res
 
     def sync_live_protection(self, pos: dict) -> dict | None:
-        """Ensure live option scalp has a resting NFO SL-L (retrying if initial placement failed)
-        and ratchet it upward once peak_net_rs >= +₹2,150."""
+        """Ensure live option scalp has a resting NFO SL-L (retrying with cooldown if initial placement failed)
+        and ratchet it upward once peak_net_rs >= +₹2,150 by at least `min_ratchet_pts`."""
         if pos.get("sl_unprotected") and not pos.get("sl_order_id"):
+            if self._clock() < float(pos.get("sl_next_retry_at") or 0.0):
+                return None
             return self.on_open(pos)
         return self.on_tick_ratchet(pos)
 
     def on_close(self, pos: dict) -> None:
         oid = pos.get("sl_order_id")
-        if oid and hasattr(self.broker, "_cancel"):
-            try:
+        if not oid:
+            return
+        try:
+            if hasattr(self.broker, "cancel_option_sl_limit"):
+                self.broker.cancel_option_sl_limit(str(oid))
+            elif hasattr(self.broker, "_cancel"):
                 self.broker._cancel(str(oid))
-                self._audit("LIVE_SCALP_SL_CANCELLED", {"order_id": str(oid)})
-            except Exception as exc:
-                log.warning("Could not cancel resting NFO SL-L %s on close: %s", oid, exc)
+            else:
+                return
+            self._audit("LIVE_SCALP_SL_CANCELLED", {"order_id": str(oid)})
+        except Exception as exc:
+            log.warning("Could not cancel resting NFO SL-L %s on close: %s", oid, exc)
 
 
 __all__ = [_k for _k in list(globals()) if not _k.startswith("__")]

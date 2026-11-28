@@ -989,8 +989,7 @@ def s1_reading(M: dict, d: pd.DataFrame, bank=None, vix=None, now: datetime | No
         why.append(M["gate"]["why"])
 
     latency_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
-    if "LATENCY" in globals():
-        LATENCY.record("inference", latency_ms)
+    LATENCY.record("inference", latency_ms)
     return {
         "time": now.strftime("%H:%M:%S"), "bar": d.index[-1].strftime("%H:%M"), "confirmed": bool(confirmed),
         "price": round(px, 2), "regime": regime, "atr_pts": round(atr_pts, 1), "delta": round(delta, 3),

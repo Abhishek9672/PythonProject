@@ -55,8 +55,7 @@ class LiveFeed:
 
     def _rec_lat(self, ms: float):
         try:
-            if "LATENCY" in globals():
-                LATENCY.record("tick_to_server", ms)
+            LATENCY.record("tick_to_server", ms)
         except Exception as e:
             log.warning("Tick latency record failed: %s", e)
 

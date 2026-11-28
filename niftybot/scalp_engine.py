@@ -188,7 +188,8 @@ class ScalpPaper:
 
     def open(self, R: dict, now: datetime, premium: float | None = None, kind: str | None = None,
              side: str | None = None, bypass_guard: bool = False, chain_pub: dict | None = None,
-             config_id: str = "", quality_score: int | None = None, drawdown_pct: float | None = None):
+             config_id: str = "", quality_score: int | None = None, drawdown_pct: float | None = None,
+             defer_side_effects: bool = False):
         if self.pos is not None:
             return None
         if kind is None:
@@ -268,13 +269,20 @@ class ScalpPaper:
                     "valid": is_valid,
                     "mfe_pts": 0.0, "mae_pts": 0.0, "peak_net_rs": -round(R["cost_pts"] * s1_account()["lot"] * lots, 0),
                     "trailed": False, "rupee_trailed": False, **fill_meta}
-        if self.live_adapter and kind in ("signal", "manual"):
-            self.live_adapter.on_open(self.pos)
-        self._sync_open_disk(0.0)
+        if not defer_side_effects:
+            self._flush_open_side_effects(self.pos)
         return self.pos
 
+    def _flush_open_side_effects(self, pos: dict | None) -> None:
+        """Run broker SL-L placement and disk snapshot outside `ScalpEngine.lock`."""
+        if not pos:
+            return
+        if self.live_adapter and pos.get("kind") in ("signal", "manual"):
+            self.live_adapter.on_open(pos)
+        self._sync_open_disk(0.0)
+
     def status(self, price: float | None, delta: float = 0.5, now: datetime | None = None,
-               chain_pub: dict | None = None) -> dict | None:
+               chain_pub: dict | None = None, persist_disk: bool = True) -> dict | None:
         P = self.pos
         if not P:
             return None
@@ -289,7 +297,8 @@ class ScalpPaper:
         mfe = max(float(P.get("mfe_pts", 0.0)), pts)
         mae = min(float(P.get("mae_pts", 0.0)), pts)
         rs_now = round(opt * s1_account()["lot"] * P["lots"], 0)
-        self._sync_open_disk(rs_now)
+        if persist_disk:
+            self._sync_open_disk(rs_now)
         peak_rs = max(float(P.get("peak_net_rs", rs_now)), rs_now)
         return {k: P[k] for k in ("kind", "side", "entry_time", "entry", "target", "stop", "exit_by",
                                   "lots", "premium", "used", "risk_rs")} | {
@@ -945,13 +954,19 @@ class ScalpEngine:
                         if not ok:
                             return 409, {"error": err}
                         cfg_id = s1_config_fingerprint(self.M)
-                        pos = self.paper.open(ctx["base_R"], now, ctx["prem"], kind="manual", side=side,
-                                              bypass_guard=False, chain_pub=ctx["oc_pub"], config_id=cfg_id)
+                        pos = self.paper.open(
+                            ctx["base_R"], now, ctx["prem"], kind="manual", side=side,
+                            bypass_guard=False, chain_pub=ctx["oc_pub"], config_id=cfg_id,
+                            defer_side_effects=True,
+                        )
                         if not pos:
                             return 409, {"error": (self.paper.last_skip or {}).get("why", "order rejected")}
                         self.last_manual_ts = now.timestamp()
                         self.invalidate_today()
-                        st_now = self.paper.status(ctx["base_R"]["price"], ctx["base_R"]["delta"], now, ctx["oc_pub"])
+                        st_now = self.paper.status(
+                            ctx["base_R"]["price"], ctx["base_R"]["delta"], now, ctx["oc_pub"], persist_disk=False,
+                        )
+                    self.paper._flush_open_side_effects(pos)
                     return 200, {"ok": True, "position": st_now}
             except RiskLockTimeoutError as exc:
                 return 409, {"error": str(exc)}
@@ -985,8 +1000,7 @@ class ScalpEngine:
                                 _atomic_write_csv(kept, S1_TRADES_FILE)
                         open_untouched = self.paper.pos is not None
                         self.invalidate_today()
-                    db = ExecDB(DB_FILE)
-                    try:
+                    with ExecDB(DB_FILE) as db:
                         db.event(
                             "-",
                             "ARCHIVE_INVALID_MANUAL_TRADES",
@@ -997,8 +1011,6 @@ class ScalpEngine:
                                 "open_position_untouched": open_untouched,
                             }),
                         )
-                    finally:
-                        db.con.close()
                     return 200, {
                         "ok": True,
                         "archived_rows": archived_n,
@@ -1007,6 +1019,21 @@ class ScalpEngine:
                     }
             except RiskLockTimeoutError as exc:
                 return 409, {"error": str(exc)}
+        if act == "close":
+            target_book = str(req.get("book") or "paper")
+            close_tr = None
+            with self.lock:
+                book = self.practice if target_book == "practice" else self.paper
+                if book.pos is None:
+                    return 409, {"error": "no open scalp position"}
+                px = self.last_px or book.pos["entry"]
+                oc_pub = self.chain.public() if self.chain is not None else None
+                close_tr = book._pop_close_transition(
+                    float(px), now, "manual flatten", self._live_delta(book.pos["side"]), chain_pub=oc_pub,
+                )
+                self.invalidate_today()
+            row = book._flush_close_transition(*close_tr) if close_tr is not None else None
+            return 200, {"ok": True, "closed": row}
         with self.lock:
             if act == "arm_manual":
                 side = str(req.get("side") or "").upper()
@@ -1044,16 +1071,6 @@ class ScalpEngine:
             if act == "cancel_arm":
                 self._manual_arm = None
                 return 200, {"ok": True}
-            if act == "close":
-                target_book = str(req.get("book") or "paper")
-                book = self.practice if target_book == "practice" else self.paper
-                if book.pos is None:
-                    return 409, {"error": "no open scalp position"}
-                px = self.last_px or book.pos["entry"]
-                oc_pub = self.chain.public() if self.chain is not None else None
-                row = book.close_now(float(px), now, "manual flatten", self._live_delta(book.pos["side"]), chain_pub=oc_pub)
-                self.invalidate_today()
-                return 200, {"ok": True, "closed": row}
             if act == "toggle_trail":
                 on = not self.paper.trail
                 self.paper.trail = self.practice.trail = on
@@ -1142,9 +1159,16 @@ class ScalpEngine:
                                     )
                                     if not re_port["ok"]:
                                         R["signal"] = "WAIT"
+                                opened_auto = None
                                 with self.lock:
-                                    if self.paper.open(R, now, prem, chain_pub=oc_pub, config_id=R.get("config_id", "")):
+                                    opened_auto = self.paper.open(
+                                        R, now, prem, chain_pub=oc_pub, config_id=R.get("config_id", ""),
+                                        defer_side_effects=True,
+                                    )
+                                    if opened_auto:
                                         self.invalidate_today()
+                                if opened_auto:
+                                    self.paper._flush_open_side_effects(opened_auto)
                         except RiskLockTimeoutError as exc_lock:
                             log.warning("Scalper signal skipped due to risk lock timeout: %s", exc_lock)
                             R["signal"] = "WAIT"

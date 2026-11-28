@@ -1,7 +1,15 @@
 import { PriceChart } from "../components/PriceChart";
 import { ScalpTicket } from "../components/ScalpTicket";
 import { fmtRs, fmtSgn, isNoEdgeProbability, pnlCls, type GateCheckResult } from "../gates";
-import type { ArmedOrder, BarPoint, ScalpPosition, ScalpReading, ScalpState } from "../types";
+import type {
+  ArmedOrder,
+  BarPoint,
+  HorizonForecast,
+  ScalpClosedTradeRow,
+  ScalpPosition,
+  ScalpReading,
+  ScalpState,
+} from "../types";
 
 interface TradeWorkspaceProps {
   D: ScalpState | null | undefined;
@@ -116,7 +124,7 @@ export function TradeWorkspace({
               )}
             </div>
 
-            {(S?.horizons || []).slice(0, 3).map((h: any) => {
+            {((S?.horizons || []) as HorizonForecast[]).slice(0, 3).map((h) => {
               const dn = Math.round((h.p_down ?? 0.5) * 100);
               const up = 100 - dn;
               const noEdge = h.key !== "NOW" && isNoEdgeProbability(up, 2);
@@ -142,7 +150,7 @@ export function TradeWorkspace({
                   )}
                   <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5 }} className="mut">
                     <span>Exp {fmtSgn(h.exp_pts || 0, 0)}p</span>
-                    <span>{h.lo ? `${Math.round(h.lo)}–${Math.round(h.hi)}` : "—"}</span>
+                        <span>{h.lo && h.hi ? `${Math.round(h.lo)}–${Math.round(h.hi)}` : "—"}</span>
                   </div>
                 </div>
               );
@@ -196,7 +204,7 @@ export function TradeWorkspace({
                         </tr>
                       </thead>
                       <tbody>
-                        {t.last.slice(0, 8).map((r: any, idx: number) => (
+                        {(t.last as ScalpClosedTradeRow[]).slice(0, 8).map((r, idx: number) => (
                           <tr key={idx}>
                             <td className={r.side === "CALL" ? "up" : "down"} style={{ fontWeight: 700 }}>
                               {r.side === "CALL" ? "▲ CALL" : "▼ PUT"}

@@ -375,14 +375,16 @@ class TestTickRulesAndClaudeContextFilter(Base):
         pb = b.PaperBroker()
         self.assertIsNone(pb.place_option_sl_limit("NIFTY03DEC2625000CE", "45678", 65, 150.0))
 
-        # 2) AngelOneBroker places NFO STOPLOSS_LIMIT and ratchets upward monotonically
+        # 2) AngelOneBroker places NFO STOPLOSS_LIMIT, ratchets upward monotonically, and cancels with STOPLOSS variety
         placed_calls = []
         modified_calls = []
+        cancelled_calls = []
         angel = object.__new__(b.AngelOneBroker)
         angel._last_call = 0.0
         angel.api = types.SimpleNamespace(
             placeOrder=lambda p: (placed_calls.append(p) or "ANG-SL-1"),
             modifyOrder=lambda p: (modified_calls.append(p) or "ANG-SL-1"),
+            cancelOrder=lambda oid, var: (cancelled_calls.append((oid, var)) or "ANG-SL-1"),
         )
 
         res_ang = angel.place_option_sl_limit(
@@ -413,15 +415,19 @@ class TestTickRulesAndClaudeContextFilter(Base):
         self.assertGreater(ratcheted["trigger_price"], 150.0)
         self.assertEqual(len(modified_calls), 1)
         self.assertEqual(modified_calls[0]["orderid"], "ANG-SL-1")
+        self.assertTrue(angel.cancel_option_sl_limit("ANG-SL-1"))
+        self.assertEqual(cancelled_calls, [("ANG-SL-1", "STOPLOSS")])
 
-        # 3) ZerodhaBroker places NFO order_type="SL" and ratchets monotonically
+        # 3) ZerodhaBroker places NFO order_type="SL", ratchets monotonically, and cancels cleanly
         kite_placed = []
         kite_modified = []
+        kite_cancelled = []
         z = object.__new__(b.ZerodhaBroker)
         z._last_call = 0.0
         z.k = types.SimpleNamespace(
             place_order=lambda **kw: (kite_placed.append(kw) or "KITE-SL-9"),
             modify_order=lambda **kw: (kite_modified.append(kw) or "KITE-SL-9"),
+            cancel_order=lambda var, oid: (kite_cancelled.append((var, oid)) or "KITE-SL-9"),
         )
         res_z = z.place_option_sl_limit("NIFTY26DEC25000CE", qty=65, entry_premium=150.0, tag="sltag12345")
         self.assertEqual(res_z["order_id"], "KITE-SL-9")
@@ -435,6 +441,8 @@ class TestTickRulesAndClaudeContextFilter(Base):
         self.assertIsNotNone(z_mod)
         self.assertEqual(len(kite_modified), 1)
         self.assertGreater(kite_modified[0]["trigger_price"], 150.0)
+        self.assertTrue(z.cancel_option_sl_limit("KITE-SL-9"))
+        self.assertEqual(kite_cancelled, [("regular", "KITE-SL-9")])
 
     def test_context_filter_shadow_auto_enforce_modes_and_live_scalp_adapter(self):
         # 1) Default mode is non-blocking 'shadow' even when ANTHROPIC_API_KEY is set
@@ -465,14 +473,15 @@ class TestTickRulesAndClaudeContextFilter(Base):
 
             def place_option_sl_limit(self, **kw):
                 events.append(("place", kw))
-                return {"order_id": "SL-101", "trigger_price": 120.3, "limit_price": 116.7}
+                return {"order_id": "SL-101", "trigger_price": 71.15, "limit_price": 69.0}
 
             def modify_option_sl_limit(self, **kw):
                 events.append(("modify", kw))
                 return {"order_id": "SL-101", "trigger_price": 165.0, "limit_price": 160.05}
 
-            def _cancel(self, oid):
-                events.append(("cancel", oid))
+            def cancel_option_sl_limit(self, oid):
+                events.append(("cancel_sl", oid))
+                return True
 
         adapter = b.LiveScalpProtectionAdapter(
             MockLiveBroker(),
@@ -497,13 +506,14 @@ class TestTickRulesAndClaudeContextFilter(Base):
         self.assertEqual(events[1][0], "modify")
         self.assertEqual(pos["sl_trigger"], 165.0)
 
-        # Manual close cancels resting SL-L so no orphan NFO order remains
+        # Manual close cancels resting SL-L via cancel_option_sl_limit so no orphan NFO order remains
         P.close_now(25072.0, t0 + dt.timedelta(seconds=45), "manual flatten")
-        self.assertEqual(events[2], ("cancel", "SL-101"))
+        self.assertEqual(events[2], ("cancel_sl", "SL-101"))
 
-        # 3) ScalpEngine.on_tick() retries initial SL-L failure AND ratchets outside eng.lock
+        # 3) ScalpEngine.on_tick() respects 5s retry backoff on SL-L failure AND ratchets outside eng.lock
         eng_events = []
         fail_first = {"v": True}
+        fake_mono = {"t": 100.0}
 
         class FlakyLiveBroker:
             live = True
@@ -513,14 +523,15 @@ class TestTickRulesAndClaudeContextFilter(Base):
                     fail_first["v"] = False
                     raise TimeoutError("transient broker timeout")
                 eng_events.append(("place_recovered", eng.lock.locked()))
-                return {"order_id": "SL-202", "trigger_price": 120.3, "limit_price": 116.7}
+                return {"order_id": "SL-202", "trigger_price": 71.15, "limit_price": 69.0}
 
             def modify_option_sl_limit(self, **kw):
                 eng_events.append(("ratchet_off_lock", eng.lock.locked(), kw["peak_net_rs"]))
-                return {"order_id": "SL-202", "trigger_price": 166.0, "limit_price": 161.0}
+                return {"order_id": "SL-202", "trigger_price": 106.15, "limit_price": 102.95}
 
-            def _cancel(self, oid):
-                eng_events.append(("cancel", oid))
+            def cancel_option_sl_limit(self, oid):
+                eng_events.append(("cancel_off_lock", oid, eng.lock.locked()))
+                return True
 
         eng = b.ScalpEngine(b.DataFeed(), enforce_prod=False, clock_fn=lambda: t0)
         eng.paper = b.ScalpPaper(
@@ -530,20 +541,39 @@ class TestTickRulesAndClaudeContextFilter(Base):
                 FlakyLiveBroker(),
                 contract_resolver=lambda pos: {"tradingsymbol": "NIFTY03DEC2625000CE", "token": "45678", "lot_size": 65},
                 auth_check_fn=lambda: None,
+                retry_cooldown_s=5.0,
+                min_ratchet_pts=0.50,
+                clock_fn=lambda: fake_mono["t"],
             ),
         )
         pos_e = eng.paper.open(R, t0, premium=100.0)
         self.assertTrue(pos_e["sl_unprotected"])
         self.assertNotIn("sl_order_id", pos_e)
 
-        # First tick recovers unprotected SL-L outside eng.lock!
-        eng.on_tick(25010.0, "nse", (t0 + dt.timedelta(seconds=5)).timestamp())
+        # Tick at +2s (< 5s cooldown) does NOT hammer broker yet
+        fake_mono["t"] = 102.0
+        eng.on_tick(25005.0, "nse", (t0 + dt.timedelta(seconds=2)).timestamp())
+        self.assertTrue(pos_e["sl_unprotected"])
+        self.assertEqual(len(eng_events), 0)
+
+        # Tick at +5.5s (>= 5s cooldown) recovers unprotected SL-L outside eng.lock!
+        fake_mono["t"] = 105.5
+        eng.on_tick(25010.0, "nse", (t0 + dt.timedelta(seconds=6)).timestamp())
         self.assertFalse(pos_e["sl_unprotected"])
         self.assertEqual(pos_e["sl_order_id"], "SL-202")
         self.assertEqual(eng_events[0], ("place_recovered", False))
 
-        # Second tick rallies past +Rs 2,150 -> ratchets SL-L outside eng.lock!
+        # Rally past +Rs 2,150 -> ratchets SL-L outside eng.lock!
         eng.on_tick(25072.0, "nse", (t0 + dt.timedelta(seconds=15)).timestamp())
         self.assertEqual(eng_events[1][0], "ratchet_off_lock")
         self.assertFalse(eng_events[1][1])
-        self.assertEqual(pos_e["sl_trigger"], 166.0)
+        self.assertEqual(pos_e["sl_trigger"], 106.15)
+
+        # Sub-0.50pt micro-tick (+0.2 Nifty pts -> +0.10 opt pts) is suppressed by min_ratchet_pts hysteresis!
+        eng.on_tick(25072.2, "nse", (t0 + dt.timedelta(seconds=16)).timestamp())
+        self.assertEqual(len(eng_events), 2)
+
+        # Manual action("close") cancels SL-L outside eng.lock!
+        code_cl, _ = eng.action({"action": "close"}, now=t0 + dt.timedelta(seconds=20))
+        self.assertEqual(code_cl, 200)
+        self.assertEqual(eng_events[2], ("cancel_off_lock", "SL-202", False))

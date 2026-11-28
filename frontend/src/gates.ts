@@ -36,6 +36,12 @@ export function shouldIgnoreGlobalShortcut(ev: {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 }
 
+export function isInteractiveShortcutTarget(ev: { target?: unknown }): boolean {
+  const t = ev.target as { tagName?: string } | null | undefined;
+  const tag = (t?.tagName || "").toUpperCase();
+  return tag === "BUTTON" || tag === "A" || tag === "SUMMARY";
+}
+
 export interface GateCheckResult {
   list: ServerTicketGateItem[];
   canArm: boolean;

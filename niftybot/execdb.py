@@ -135,7 +135,7 @@ class ExecDB:
         r = self.con.execute("SELECT hash FROM events ORDER BY seq DESC LIMIT 1").fetchone()
         return (r[0] if r and r[0] else "GENESIS")
 
-    def event(self, order_id: str, event: str, detail: str = ""):
+    def event(self, order_id: str, event: str, detail: object = ""):
         ts, det = self._now(), str(detail)[:2000]
         prev = self.last_hash()
         self.con.execute("INSERT INTO events(ts, order_id, event, detail, prev_hash, hash) VALUES (?,?,?,?,?,?)",

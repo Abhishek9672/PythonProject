@@ -1,5 +1,5 @@
 import { isNoEdgeProbability, type GateCheckResult } from "../gates";
-import type { ScalpState } from "../types";
+import type { OptionChainLadderRow, ScalpState } from "../types";
 
 interface OptionsWorkspaceProps {
   D: ScalpState | null | undefined;
@@ -53,7 +53,7 @@ export function OptionsWorkspace({ D, S, gates, pos30Act }: OptionsWorkspaceProp
                 </tr>
               </thead>
               <tbody>
-                {D.chain.ladder.map((r: any) => (
+                {(D.chain.ladder as OptionChainLadderRow[]).map((r) => (
                   <tr
                     key={r.strike}
                     style={r.strike === D.chain?.atm ? { background: "var(--accent-dim)", fontWeight: 750 } : undefined}

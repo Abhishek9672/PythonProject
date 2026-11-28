@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { evaluateTicketGates, fmtRs, fmtSgn, isNoEdgeProbability, shouldIgnoreGlobalShortcut } from "./gates";
+import {
+  evaluateTicketGates,
+  fmtRs,
+  fmtSgn,
+  isInteractiveShortcutTarget,
+  isNoEdgeProbability,
+  shouldIgnoreGlobalShortcut,
+} from "./gates";
 import type { ScalpState, ServerTicketGates } from "./types";
 
 function serverGates(overrides: Partial<ServerTicketGates> = {}): ServerTicketGates {
@@ -105,5 +112,8 @@ describe("Server-Authoritative Ticket Gate Projection & Edge Honesty", () => {
     expect(shouldIgnoreGlobalShortcut({ target: { tagName: "SELECT" } })).toBe(true);
     expect(shouldIgnoreGlobalShortcut({ target: { isContentEditable: true } })).toBe(true);
     expect(shouldIgnoreGlobalShortcut({ target: { tagName: "DIV" } })).toBe(false);
+    expect(isInteractiveShortcutTarget({ target: { tagName: "BUTTON" } })).toBe(true);
+    expect(isInteractiveShortcutTarget({ target: { tagName: "A" } })).toBe(true);
+    expect(isInteractiveShortcutTarget({ target: { tagName: "DIV" } })).toBe(false);
   });
 });

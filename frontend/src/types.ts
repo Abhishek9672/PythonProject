@@ -186,6 +186,56 @@ export interface ContextVerdict {
   expired?: boolean;
 }
 
+export interface OptionChainLadderRow {
+  strike: number;
+  ce_oi?: number;
+  ce_ltp?: number;
+  pe_ltp?: number;
+  pe_oi?: number;
+}
+
+export interface ScalpClosedTradeRow {
+  side: "CALL" | "PUT";
+  entry_time: string;
+  exit_time: string;
+  reason: string;
+  lots: number;
+  option_pts: number;
+  rs: number;
+  balance: number;
+}
+
+export interface HorizonForecast {
+  key: string;
+  window?: string;
+  p_down?: number;
+  late?: boolean;
+  exp_pts?: number;
+  lo?: number;
+  hi?: number;
+}
+
+export interface GlobalAssetRow {
+  name: string;
+  m30: number | null;
+  m24: number | null;
+  last: string | number;
+}
+
+export interface NewsWireItem {
+  side: string;
+  title: string;
+  age_min?: number;
+}
+
+export interface SwingPositionRow {
+  symbol?: string;
+  name?: string;
+  qty: number;
+  entry: number;
+  stop: number;
+  target: number;
+}
 export interface ContextAuditSummary {
   trades: number;
   approved_trades: number;

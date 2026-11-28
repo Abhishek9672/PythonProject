@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   fetchBars,
@@ -10,7 +10,13 @@ import {
   postJson,
   useLiveTerminalStream,
 } from "./api";
-import { evaluateTicketGates, fmtSgn, pnlCls, shouldIgnoreGlobalShortcut } from "./gates";
+import {
+  evaluateTicketGates,
+  fmtSgn,
+  isInteractiveShortcutTarget,
+  pnlCls,
+  shouldIgnoreGlobalShortcut,
+} from "./gates";
 import { RiskStrip } from "./components/RiskStrip";
 import type { ArmedOrder, WorkspaceTab } from "./types";
 import { OptionsWorkspace } from "./workspaces/OptionsWorkspace";
@@ -31,6 +37,7 @@ export function App() {
   const [chartTf, setChartTf] = useState<"1m" | "5m">("1m");
   const [theme, setTheme] = useState<"dark" | "light">(initialTheme);
   const [armed, setArmed] = useState<ArmedOrder | null>(null);
+  const confirmingRef = useRef(false);
   const [toast, setToast] = useState<string>("");
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
@@ -112,18 +119,23 @@ export function App() {
   );
 
   const confirmManual = useCallback(async () => {
-    if (!armed || !token) return;
-    const { status, data } = await postJson<{ ok?: boolean; error?: string }>(
-      "/api/scalp/action",
-      { action: "open", side: armed.side, confirm_token: armed.confirm_token },
-      token,
-    );
-    setArmed(null);
-    if (status === 200) {
-      showToast(`Confirmed ${armed.side} × ${armed.lots}L`);
-      void qc.invalidateQueries({ queryKey: ["scalp"] });
-    } else {
-      showToast(data.error || "Confirmation rejected");
+    if (!armed || !token || confirmingRef.current) return;
+    confirmingRef.current = true;
+    try {
+      const { status, data } = await postJson<{ ok?: boolean; error?: string }>(
+        "/api/scalp/action",
+        { action: "open", side: armed.side, confirm_token: armed.confirm_token },
+        token,
+      );
+      setArmed(null);
+      if (status === 200) {
+        showToast(`Confirmed ${armed.side} × ${armed.lots}L`);
+        void qc.invalidateQueries({ queryKey: ["scalp"] });
+      } else {
+        showToast(data.error || "Confirmation rejected");
+      }
+    } finally {
+      confirmingRef.current = false;
     }
   }, [armed, qc, showToast, token]);
 
@@ -179,7 +191,10 @@ export function App() {
       if (k === "c" && gates.canArmCall) void armManual("CALL");
       if (k === "p" && gates.canArmPut) void armManual("PUT");
       if (k === "x" && P) void scalpAct({ action: "close" }, "Position flattened");
-      if (ev.key === "Enter" && armed) void confirmManual();
+      if (ev.key === "Enter" && armed && !isInteractiveShortcutTarget(ev)) {
+        ev.preventDefault();
+        void confirmManual();
+      }
       if (ev.key === "Escape" && armed) setArmed(null);
     };
     window.addEventListener("keydown", onKey);
