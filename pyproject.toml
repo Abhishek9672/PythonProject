@@ -43,7 +43,7 @@ src = ["niftybot", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B"]
-ignore = ["E501", "F403", "F405", "E402"]
+ignore = ["E501", "E402"]
 
 [tool.ruff.lint.per-file-ignores]
 "niftybot/config.py" = ["F401", "I001"]
@@ -54,9 +54,16 @@ ignore_missing_imports = true
 follow_imports = "silent"
 check_untyped_defs = true
 warn_unused_ignores = true
+disable_error_code = ["import-untyped"]
 files = [
+    "niftybot/__init__.py",
     "niftybot/logs.py",
     "niftybot/indicators.py",
+    "niftybot/sizing.py",
+    "niftybot/execdb.py",
+    "niftybot/livefeed.py",
+    "niftybot/news.py",
+    "niftybot/portfolio_risk.py",
     "niftybot/docgen.py",
     "niftybot/watchdog.py",
     "niftybot/context_filter.py",

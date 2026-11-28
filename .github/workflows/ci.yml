@@ -30,38 +30,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
-      - name: Run Ruff linter on explicit-import modules & tests
-        run: |
-          ruff check \
-            niftybot/__init__.py \
-            niftybot/config.py \
-            niftybot/logs.py \
-            niftybot/indicators.py \
-            niftybot/data.py \
-            niftybot/signals.py \
-            niftybot/sizing.py \
-            niftybot/options.py \
-            niftybot/execdb.py \
-            niftybot/brokers.py \
-            niftybot/state.py \
-            niftybot/engine_ops.py \
-            niftybot/engine.py \
-            niftybot/optionchain.py \
-            niftybot/scalp.py \
-            niftybot/flow.py \
-            niftybot/scalp_engine.py \
-            niftybot/context_filter.py \
-            niftybot/governance.py \
-            niftybot/portfolio_risk.py \
-            niftybot/docgen.py \
-            niftybot/watchdog.py \
-            niftybot/dashboard.py \
-            niftybot/schemas.py \
-            niftybot/lakehouse.py \
-            niftybot/scheduler.py \
-            niftybot/api_server.py \
-            niftybot/worker_service.py \
-            tests/
+      - name: Run Ruff linter across entire repository
+        run: ruff check niftybot/ tests/
 
       - name: Run Mypy static typecheck
         run: mypy

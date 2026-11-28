@@ -10,34 +10,24 @@ because volume is always high at the open and close):
     price-volume divergence.
 
 `vol_test` answers one question honestly: do these inputs improve the 5-min, 30-min and
-1-minute scalp predictions on days the models never saw, after real costs?
-
-Part of the niftybot package - every module sees every name, exactly as when this
-was one file (see niftybot/__init__.py)."""
+1-minute scalp predictions on days the models never saw, after real costs?"""
 from __future__ import annotations
 
-from .config import *  # noqa: F401,F403
-from .logs import *  # noqa: F401,F403
-from .indicators import *  # noqa: F401,F403
-from .data import *  # noqa: F401,F403
-from .signals import *  # noqa: F401,F403
-from .options import *  # noqa: F401,F403
-from .sizing import *  # noqa: F401,F403
-from .execdb import *  # noqa: F401,F403
-from .brokers import *  # noqa: F401,F403
-from .state import *  # noqa: F401,F403
-from .engine import *  # noqa: F401,F403
-from .backtest import *  # noqa: F401,F403
-from .intraday_model import *  # noqa: F401,F403
-from .history5m import *  # noqa: F401,F403
-from .intraday_view import *  # noqa: F401,F403
-from .news import *  # noqa: F401,F403
-from .advisor import *  # noqa: F401,F403
-from .overnight import *  # noqa: F401,F403
-from .livefeed import *  # noqa: F401,F403
-from .optionchain import *  # noqa: F401,F403
-from .scalp import *  # noqa: F401,F403
+import json
+import os
+import time
+from datetime import date, timedelta
+from pathlib import Path
 
+import numpy as np
+import pandas as pd
+
+from .config import BASE_DIR, IST, YF, today_ist
+from .history5m import HIST5_MAX_DAYS, hist5_load, m5_clean_session
+from .intraday_model import M5_CORE, LogitModel, _logit, m5_calibrator, m5_features, m5_fit, m5_folds, m5_targets
+from .logs import log
+from .optionchain import measured_option_cost
+from .scalp import S1_SYMS, _daycode, _shift, s1_features, s1_history, s1_train
 
 VOL_DIR = BASE_DIR / "history_vol"
 # 15 heaviest Nifty stocks (about 60% of the index). ISINs are a fallback - the current
@@ -81,6 +71,7 @@ def upstox_equity_keys(symbols=None, getter=None) -> dict:
             rows = getter(UPSTOX_MASTER_URL)
         else:
             import gzip
+
             import requests
             r = requests.get(UPSTOX_MASTER_URL, timeout=30)
             r.raise_for_status()

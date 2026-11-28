@@ -1,35 +1,71 @@
-"""Command line (python nifty50_bot.py <command>).
-
-Part of the niftybot package - every module sees every name, exactly as when this
-was one file (see niftybot/__init__.py)."""
+"""Command line (python nifty50_bot.py <command>)."""
 from __future__ import annotations
 
-from .config import *  # noqa: F401,F403
-from .logs import *  # noqa: F401,F403
-from .indicators import *  # noqa: F401,F403
-from .data import *  # noqa: F401,F403
-from .signals import *  # noqa: F401,F403
-from .options import *  # noqa: F401,F403
-from .sizing import *  # noqa: F401,F403
-from .execdb import *  # noqa: F401,F403
-from .brokers import *  # noqa: F401,F403
-from .state import *  # noqa: F401,F403
-from .engine import *  # noqa: F401,F403
-from .backtest import *  # noqa: F401,F403
-from .intraday_model import *  # noqa: F401,F403
-from .history5m import *  # noqa: F401,F403
-from .intraday_view import *  # noqa: F401,F403
-from .news import *  # noqa: F401,F403
-from .advisor import *  # noqa: F401,F403
-from .overnight import *  # noqa: F401,F403
-from .livefeed import *  # noqa: F401,F403
-from .optionchain import *  # noqa: F401,F403
-from .scalp import *  # noqa: F401,F403
-from .volume import *  # noqa: F401,F403
-from .flow import *  # noqa: F401,F403
-from .governance import *  # noqa: F401,F403
-from .docgen import *  # noqa: F401,F403
-from .dashboard import *  # noqa: F401,F403
+import argparse
+import json
+import signal
+import sys
+from datetime import date, datetime
+from datetime import time as dtime
+
+import numpy as np
+import pandas as pd
+
+from .backtest import (
+    backtest_report,
+    backtest_universe,
+    compare_report,
+    compare_strategies,
+    historical_blocks,
+    historical_scores,
+    portfolio_backtest,
+    score_check,
+    walk_forward,
+    walk_forward_report,
+)
+from .config import (
+    BASE_DIR,
+    CFG,
+    DECISIONS_FILE,
+    IST,
+    KILL_FILE,
+    RISK_LOCK_FILE,
+    ROOT_DIR,
+    YF,
+    get_nifty50_list,
+    today_ist,
+    use_live_files,
+)
+from .context_filter import s1_text
+from .dashboard import m5_watch
+from .data import DataFeed
+from .docgen import generate_system_docs
+from .engine import Bot
+from .engine_ops import acquire_lock
+from .execdb import STOP_REQUESTED, ExecDB
+from .flow import flow_test
+from .history5m import HIST1_DIR, HIST5_DIR, backfill_5m
+from .indicators import add_indicators, bs_price
+from .intraday_view import m5_report
+from .logs import log
+from .options import plan_option
+from .overnight import overnight_analysis, overnight_text
+from .portfolio_risk import s1_reconcile, s1_reconcile_text
+from .scalp import s1_get_model, s1_reading
+from .scalp_engine import ScalpEngine
+from .signals import (
+    closed_trades,
+    equity_drawdown_pct,
+    market_view,
+    monthly_pnl,
+    pretrade_checks,
+    risk_limit_checks,
+    scan_stocks,
+    weekly_pnl,
+)
+from .sizing import nifty_lot_size, position_size
+from .state import State
+from .volume import VOL_BASKET, VOL_DIR, vol_backfill, vol_test, vol_test_1m, vol_text
 
 
 def main():
@@ -360,14 +396,14 @@ def main():
             sys.exit("No closed trades yet.")
         df["pnl"] = pd.to_numeric(df["pnl"], errors="coerce").fillna(0)
         df["type"] = np.where(df["symbol"].astype(str).str.startswith("NIFTY "), "option", "stock")
-        w, l = df[df.pnl > 0], df[df.pnl <= 0]
+        w, losses = df[df.pnl > 0], df[df.pnl <= 0]
         eq = df["pnl"].cumsum()
         dd = float((eq - eq.cummax()).min())
         streak = mx = 0
         for v in df["pnl"]:
             streak = streak + 1 if v < 0 else 0
             mx = max(mx, streak)
-        pf = w.pnl.sum() / abs(l.pnl.sum()) if len(l) and l.pnl.sum() != 0 else float("inf")
+        pf = w.pnl.sum() / abs(losses.pnl.sum()) if len(losses) and losses.pnl.sum() != 0 else float("inf")
         print(f"\nClosed trades     : {len(df)}  (stocks {sum(df.type == 'stock')}, options {sum(df.type == 'option')})")
         costs = pd.to_numeric(df.get("costs", pd.Series(dtype=float)), errors="coerce").fillna(0)
         print(f"Net P&L           : Rs {df.pnl.sum():+,.0f}  (after est. charges Rs {costs.sum():,.0f})")
@@ -376,7 +412,7 @@ def main():
             if len(v):
                 print(f"Avg {lab} slippage : {v.mean():+.3f}%")
         print(f"Win rate          : {len(w) / len(df) * 100:.1f}%")
-        print(f"Avg win / loss    : Rs {w.pnl.mean() if len(w) else 0:+,.0f} / Rs {l.pnl.mean() if len(l) else 0:+,.0f}")
+        print(f"Avg win / loss    : Rs {w.pnl.mean() if len(w) else 0:+,.0f} / Rs {losses.pnl.mean() if len(losses) else 0:+,.0f}")
         print(f"Profit factor     : {pf:.2f}   (above 1.0 = profitable)")
         print(f"Expectancy        : Rs {df.pnl.mean():+,.0f} per trade")
         print(f"Max drawdown      : Rs {dd:,.0f}")

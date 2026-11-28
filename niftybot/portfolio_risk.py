@@ -7,6 +7,7 @@ import json
 import threading
 from collections import deque
 from datetime import date, datetime
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -556,7 +557,7 @@ def s1_reconcile(day: date | None = None) -> dict:
                                 "ev_slippage_gap_pts": None, "realized_rs_sum": 0.0, "avg_slippage_pts": None}
 
     # 2) Predicted vs Observed Nifty Movement (from scalp_log.csv joined with 1m history)
-    pred_vs_obs = {"logged_bars": 0, "matched_bars": 0, "dir_hit_pct": None, "mean_pred_prob_up": None}
+    pred_vs_obs: dict[str, Any] = {"logged_bars": 0, "matched_bars": 0, "dir_hit_pct": None, "mean_pred_prob_up": None}
     if _sc.S1_LOG_FILE.exists():
         try:
             lg = pd.read_csv(_sc.S1_LOG_FILE)
@@ -634,7 +635,7 @@ def s1_reconcile(day: date | None = None) -> dict:
         p_wins = p_pts[p_pts > 0]
         p_loss = p_pts[p_pts <= 0]
         p_days = max(1, len(set(valid_exec["entry_time"].astype(str).str[:10])))
-        paper_stats = {
+        paper_stats: dict[str, Any] = {
             "trades": int(len(p_pts)),
             "win_pct": round(float((p_pts > 0).mean() * 100.0), 1),
             "avg_win_pts": round(float(p_wins.mean()), 2) if len(p_wins) else 0.0,

@@ -1,25 +1,15 @@
-"""News headlines and global market snapshot.
-
-Part of the niftybot package - every module sees every name, exactly as when this
-was one file (see niftybot/__init__.py)."""
+"""News headlines and global market snapshot."""
 from __future__ import annotations
 
-from .config import *  # noqa: F401,F403
-from .logs import *  # noqa: F401,F403
-from .indicators import *  # noqa: F401,F403
-from .data import *  # noqa: F401,F403
-from .signals import *  # noqa: F401,F403
-from .options import *  # noqa: F401,F403
-from .sizing import *  # noqa: F401,F403
-from .execdb import *  # noqa: F401,F403
-from .brokers import *  # noqa: F401,F403
-from .state import *  # noqa: F401,F403
-from .engine import *  # noqa: F401,F403
-from .backtest import *  # noqa: F401,F403
-from .intraday_model import *  # noqa: F401,F403
-from .history5m import *  # noqa: F401,F403
-from .intraday_view import *  # noqa: F401,F403
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
+import numpy as np
+import pandas as pd
+
+from .config import IST
+from .data import DataFeed
 
 # ---- news headlines (live context; cannot be back-tested, so never inside the %) ----
 NEWS_FEEDS = [
@@ -68,7 +58,7 @@ def parse_rss(xml_text: str, source: str) -> list[dict]:
     """RSS 2.0 or Atom -> [{title, time (IST), source, link}]. Bad items are skipped."""
     import xml.etree.ElementTree as ET
     from email.utils import parsedate_to_datetime
-    out = []
+    out: list[dict] = []
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError:

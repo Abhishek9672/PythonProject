@@ -1,23 +1,37 @@
-"""5-minute reading: NOW / NEXT / 30 MIN and its text and page data.
-
-Part of the niftybot package - every module sees every name, exactly as when this
-was one file (see niftybot/__init__.py)."""
+"""5-minute reading: NOW / NEXT / 30 MIN and its text and page data."""
 from __future__ import annotations
 
-from .config import *  # noqa: F401,F403
-from .logs import *  # noqa: F401,F403
-from .indicators import *  # noqa: F401,F403
-from .data import *  # noqa: F401,F403
-from .signals import *  # noqa: F401,F403
-from .options import *  # noqa: F401,F403
-from .sizing import *  # noqa: F401,F403
-from .execdb import *  # noqa: F401,F403
-from .brokers import *  # noqa: F401,F403
-from .state import *  # noqa: F401,F403
-from .engine import *  # noqa: F401,F403
-from .backtest import *  # noqa: F401,F403
-from .intraday_model import *  # noqa: F401,F403
-from .history5m import *  # noqa: F401,F403
+from datetime import datetime
+
+import numpy as np
+import pandas as pd
+
+from .advisor import M5_VOTE_RULES, m5_history_analog, m5_option_call, m5_vote_result, m5_votes
+from .config import CFG, DECISIONS_FILE, IST
+from .data import DataFeed
+from .history5m import m5_load
+from .intraday_model import (
+    M5_CORE,
+    M5_EXTERNAL,
+    M5_FEATURES,
+    M5_HEAVYWEIGHTS,
+    M5_PATTERN_FEATURES,
+    _size_fit,
+    m5_apply_cal,
+    m5_completed,
+    m5_eval_cached,
+    m5_features,
+    m5_labels,
+    m5_load_external,
+    m5_model_cached,
+    m5_pattern_summary,
+    m5_size_eval,
+    m5_size_frame,
+    m5_targets,
+    m5_verdict,
+)
+from .logs import log
+from .news import fetch_news, global_lines, global_snapshot, news_lines, news_summary
 
 
 def _phi(x: float) -> float:
@@ -47,7 +61,7 @@ def m5_report(feed: DataFeed, now: datetime | None = None, ev_cache: dict | None
         m = np.asarray(F.index >= ext_first)
         if m.sum() > 1500:
             full_mask = m
-    names, labels = list(F.columns), m5_labels()
+    labels = m5_labels()
     lines, row = [], {"time": df.index[-1].isoformat(), "close": float(df["Close"].iloc[-1])}
     p30, ev30, move5 = None, {}, None
     C = {"now": now, "hz": {}, "forming": None, "size": None, "sev": {}, "drivers": [], "glob": [],

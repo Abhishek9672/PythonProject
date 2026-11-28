@@ -1,28 +1,19 @@
-"""Live Nifty price: Angel One tick stream, else NSE, else Yahoo - pushed to the dashboard as it arrives.
-
-Part of the niftybot package - every module sees every name, exactly as when this
-was one file (see niftybot/__init__.py)."""
+"""Live Nifty price: Angel One tick stream, else NSE, else Yahoo - pushed to the dashboard as it arrives."""
 from __future__ import annotations
 
-from .config import *  # noqa: F401,F403
-from .logs import *  # noqa: F401,F403
-from .indicators import *  # noqa: F401,F403
-from .data import *  # noqa: F401,F403
-from .signals import *  # noqa: F401,F403
-from .options import *  # noqa: F401,F403
-from .sizing import *  # noqa: F401,F403
-from .execdb import *  # noqa: F401,F403
-from .brokers import *  # noqa: F401,F403
-from .state import *  # noqa: F401,F403
-from .engine import *  # noqa: F401,F403
-from .backtest import *  # noqa: F401,F403
-from .intraday_model import *  # noqa: F401,F403
-from .history5m import *  # noqa: F401,F403
-from .intraday_view import *  # noqa: F401,F403
-from .news import *  # noqa: F401,F403
-from .advisor import *  # noqa: F401,F403
-from .overnight import *  # noqa: F401,F403
+import threading
+import time
+from datetime import datetime
+from typing import TYPE_CHECKING
 
+from .config import CFG, IST, YF
+from .execdb import STOP_REQUESTED
+from .governance import LATENCY
+from .history5m import ANGEL_INDEX_TOKENS
+from .logs import log
+
+if TYPE_CHECKING:
+    from .history5m import AngelData
 
 
 def nse_index_last(js: dict, name: str = "NIFTY 50") -> float | None:
@@ -52,7 +43,10 @@ class LiveFeed:
         self.on_extra = on_extra                     # Bank Nifty + India VIX from the same NSE reply
         self.extra: dict = {}
         self.stop = stop or STOP_REQUESTED
-        self.last, self.last_t, self.source, self.stream_t = None, 0.0, None, 0.0
+        self.last: float | None = None
+        self.last_t: float = 0.0
+        self.source: str | None = None
+        self.stream_t: float = 0.0
         self.nse_fail = 0
         self.yahoo_fail = 0
         self.total_errors = 0
@@ -91,9 +85,9 @@ class LiveFeed:
             try:
                 ws = SmartWebSocketV2(a.jwt, a.api_key, a.client, a.feed_token)
 
-                def on_open(_ws):
+                def on_open(_ws, _sock=ws):
                     toks = [ANGEL_INDEX_TOKENS[k] for k in ("^NSEI", "^NSEBANK", "^INDIAVIX") if k in ANGEL_INDEX_TOKENS]
-                    ws.subscribe("nifty", 1, [{"exchangeType": 1, "tokens": toks}])
+                    _sock.subscribe("nifty", 1, [{"exchangeType": 1, "tokens": toks}])
 
                 def on_data(_ws, msg):
                     try:

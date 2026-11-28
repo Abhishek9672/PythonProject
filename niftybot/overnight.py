@@ -1,27 +1,18 @@
-"""Overnight CALL / PUT analysis.
-
-Part of the niftybot package - every module sees every name, exactly as when this
-was one file (see niftybot/__init__.py)."""
+"""Overnight CALL / PUT analysis."""
 from __future__ import annotations
 
-from .config import *  # noqa: F401,F403
-from .logs import *  # noqa: F401,F403
-from .indicators import *  # noqa: F401,F403
-from .data import *  # noqa: F401,F403
-from .signals import *  # noqa: F401,F403
-from .options import *  # noqa: F401,F403
-from .sizing import *  # noqa: F401,F403
-from .execdb import *  # noqa: F401,F403
-from .brokers import *  # noqa: F401,F403
-from .state import *  # noqa: F401,F403
-from .engine import *  # noqa: F401,F403
-from .backtest import *  # noqa: F401,F403
-from .intraday_model import *  # noqa: F401,F403
-from .history5m import *  # noqa: F401,F403
-from .intraday_view import *  # noqa: F401,F403
-from .news import *  # noqa: F401,F403
-from .advisor import *  # noqa: F401,F403
+from datetime import datetime
+from datetime import time as dtime
 
+import numpy as np
+import pandas as pd
+
+from .advisor import M5_OPTION_COST_PTS
+from .config import CFG, IST, YF
+from .indicators import bs_price, ema, rsi
+from .intraday_model import m5_apply_cal, m5_eval_cached, m5_model_cached, m5_verdict
+from .logs import log
+from .signals import _next_session, load_events
 
 # ---------------------------------------------------------------------------
 # OVERNIGHT: carry a CALL or PUT to tomorrow?  (information only - never trades)
@@ -40,13 +31,13 @@ def on_features(n: pd.DataFrame, vix: pd.Series | None = None, spx: pd.Series | 
                 crude: pd.Series | None = None, inr: pd.Series | None = None,
                 holidays: set | None = None) -> pd.DataFrame:
     """One row per Nifty trading day, using only what is known near that day's close."""
-    c, o, h, l = n["Close"], n["Open"], n["High"], n["Low"]
+    c, o, h, low = n["Close"], n["Open"], n["High"], n["Low"]
     pc = c.shift(1)
     f = pd.DataFrame(index=n.index)
     f["ret_day"] = (c / pc - 1) * 100
     f["ret_oc"] = (c / o - 1) * 100
     f["gap_t"] = (o / pc - 1) * 100
-    f["clv"] = ((c - l) / (h - l).replace(0, np.nan)).fillna(0.5)
+    f["clv"] = ((c - low) / (h - low).replace(0, np.nan)).fillna(0.5)
     f["r5"] = (c / c.shift(5) - 1) * 100
     f["r20"] = (c / c.shift(20) - 1) * 100
     f["d_ema20"] = (c / ema(c, 20) - 1) * 100
@@ -199,18 +190,18 @@ def overnight_analysis(feed, now: datetime | None = None, holidays: set | None =
             "years": round(len(n) / 248, 1)}
 
 
-def overnight_text(O: dict) -> str:
-    g, c = O["gap"], O["close"]
-    lines = [f"\nOVERNIGHT ({O['phase']}, {O['time']} IST) | Nifty {O['spot']:.0f} | next session {O['next_session']}",
-             f"BEST SIDE {O['side']} {O['prob'] * 100:.0f}% - {O['strength']}",
-             f"VERDICT  {O['verdict']}" + (": " + " | ".join(O["reasons"]) if O["reasons"] else ""),
+def overnight_text(ov: dict) -> str:
+    g, c = ov["gap"], ov["close"]
+    lines = [f"\nOVERNIGHT ({ov['phase']}, {ov['time']} IST) | Nifty {ov['spot']:.0f} | next session {ov['next_session']}",
+             f"BEST SIDE {ov['side']} {ov['prob'] * 100:.0f}% - {ov['strength']}",
+             f"VERDICT  {ov['verdict']}" + (": " + " | ".join(ov["reasons"]) if ov["reasons"] else ""),
              f"OPEN     gap DOWN {g['p_down'] * 100:.0f}% / UP {100 - g['p_down'] * 100:.0f}% | typical gap +/-{g['size_pct']:.2f}% "
              f"| 70% range {g['lo']}-{g['hi']} | skill {g['skill_pct']:+.1f}% on {g['days']} unseen days",
              f"CLOSE    DOWN {c['p_down'] * 100:.0f}% / UP {100 - c['p_down'] * 100:.0f}% | typical move +/-{c['size_pct']:.2f}% "
              f"| 70% range {c['lo']}-{c['hi']} | skill {c['skill_pct']:+.1f}% on {c['days']} unseen days",
-             f"COST     {O['cost']:.0f} pts per unit (incl. time decay {O['theta']:.0f}) vs expected gain {O['gain']:.0f}",
+             f"COST     {ov['cost']:.0f} pts per unit (incl. time decay {ov['theta']:.0f}) vs expected gain {ov['gain']:.0f}",
              "DRIVERS  " + " | ".join(f"{d['name']} {d['value']:+.2f} {d['dir']}" for d in c["drivers"])]
-    for r in O["risks"]:
+    for r in ov["risks"]:
         lines.append(f"RISK     {r}")
     lines.append("Info only. Not investment advice. Overnight positions carry gap risk you can't stop out of.")
     return "\n".join(lines)

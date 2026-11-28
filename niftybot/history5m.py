@@ -1,23 +1,18 @@
-"""5-minute history on disk; Upstox and Angel One downloads.
-
-Part of the niftybot package - every module sees every name, exactly as when this
-was one file (see niftybot/__init__.py)."""
+"""5-minute history on disk; Upstox and Angel One downloads."""
 from __future__ import annotations
 
-from .config import *  # noqa: F401,F403
-from .logs import *  # noqa: F401,F403
-from .indicators import *  # noqa: F401,F403
-from .data import *  # noqa: F401,F403
-from .signals import *  # noqa: F401,F403
-from .options import *  # noqa: F401,F403
-from .sizing import *  # noqa: F401,F403
-from .execdb import *  # noqa: F401,F403
-from .brokers import *  # noqa: F401,F403
-from .state import *  # noqa: F401,F403
-from .engine import *  # noqa: F401,F403
-from .backtest import *  # noqa: F401,F403
-from .intraday_model import *  # noqa: F401,F403
+import os
+import time
+from datetime import date, datetime, timedelta
+from pathlib import Path
 
+import numpy as np
+import pandas as pd
+
+from .config import BASE_DIR, IST, YF, today_ist
+from .data import DataFeed
+from .intraday_model import M5_GLOBAL
+from .logs import log
 
 # ---- 5-min history kept on disk: grows every day from Yahoo; Angel One can backfill 2+ years ----
 HIST5_DIR = BASE_DIR / "history_5m"
@@ -107,11 +102,11 @@ def angel_totp(secret: str | None) -> str:
     padded = raw + "=" * (-len(raw) % 8)
     try:
         base64.b32decode(padded)
-    except Exception:
+    except Exception as err:
         bad = sorted(set(ch for ch in raw if ch not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"))
         raise RuntimeError("ANGEL_TOTP_SECRET is not a valid TOTP secret"
                            + (f" (it contains {''.join(bad)!r}, but only A-Z and 2-7 are allowed)" if bad else "")
-                           + ". Copy the long secret shown when you enabled TOTP in SmartAPI, not the 6-digit code.")
+                           + ". Copy the long secret shown when you enabled TOTP in SmartAPI, not the 6-digit code.") from err
     import pyotp
     return pyotp.TOTP(padded).now()
 

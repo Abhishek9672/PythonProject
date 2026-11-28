@@ -496,14 +496,18 @@ class TestPostUpgradeRound2(Base):
             self.assertTrue(path.exists(), f"Missing {path}")
             self.assertLess(len(path.read_text().splitlines()), 1300, f"{mod_name}.py exceeds 1300 lines")
 
-        # Every module in EXPLICIT_IMPORT_MODULES has zero wildcard imports and zero injected namespace globals
+        # Every module in EXPLICIT_IMPORT_MODULES (all 37 package modules) has zero wildcard imports
+        # and zero injected namespace globals.
+        self.assertGreaterEqual(len(pkg.EXPLICIT_IMPORT_MODULES), 37)
+        init_src = (ROOT / "niftybot" / "__init__.py").read_text()
+        self.assertNotIn("_m.__dict__.setdefault", init_src)
         for mod_name in pkg.EXPLICIT_IMPORT_MODULES:
             path = ROOT / "niftybot" / f"{mod_name}.py"
             if path.exists():
                 src_txt = path.read_text()
                 self.assertNotIn("import *", src_txt, f"{mod_name}.py still uses wildcard import *")
             if mod_name in pkg.modules:
-                sentinel = "FlowTracker" if mod_name == "engine" else "Bot"
+                sentinel = "FlowTracker" if mod_name in ("engine", "cli") else "Bot"
                 self.assertNotIn(sentinel, vars(pkg.modules[mod_name]),
                                  f"{mod_name} received implicit {sentinel} global")
 

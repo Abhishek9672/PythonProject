@@ -1,21 +1,28 @@
-"""Backtests, walk-forward and strategy comparison.
-
-Part of the niftybot package - every module sees every name, exactly as when this
-was one file (see niftybot/__init__.py)."""
+"""Backtests, walk-forward and strategy comparison."""
 from __future__ import annotations
 
-from .config import *  # noqa: F401,F403
-from .logs import *  # noqa: F401,F403
-from .indicators import *  # noqa: F401,F403
-from .data import *  # noqa: F401,F403
-from .signals import *  # noqa: F401,F403
-from .options import *  # noqa: F401,F403
-from .sizing import *  # noqa: F401,F403
-from .execdb import *  # noqa: F401,F403
-from .brokers import *  # noqa: F401,F403
-from .state import *  # noqa: F401,F403
-from .engine import *  # noqa: F401,F403
+import math
+from dataclasses import dataclass, replace
+from pathlib import Path
 
+import numpy as np
+import pandas as pd
+
+from .config import (
+    BASE_DIR,
+    CFG,
+    CONFIG_DIR,
+    NIFTY50_SECTORS,
+    MarketFilters,
+    RiskConfig,
+    SafetyConfig,
+    StockFilters,
+    get_nifty50_list,
+    trade_costs,
+)
+from .indicators import add_indicators, adx, atr, ema
+from .signals import signal_mask
+from .sizing import drawdown_multiplier, position_size, vix_multiplier
 
 # ---------------------------------------------------------------------------
 # BACKTEST
@@ -419,15 +426,15 @@ def bt_metrics(trades: pd.DataFrame, eq: pd.Series, capital: float = None) -> di
                sharpe=(ret.mean() / ret.std() * np.sqrt(252)) if ret.std() > 0 else 0.0,
                sortino=(ret.mean() / ret[ret < 0].std() * np.sqrt(252)) if (ret < 0).sum() > 1 else 0.0)
     if len(closed):
-        w, l = closed[closed.pnl > 0], closed[closed.pnl <= 0]
+        w, losses = closed[closed.pnl > 0], closed[closed.pnl <= 0]
         streak = mx = 0
         for v in closed.sort_values("exit_date")["pnl"]:
             streak = streak + 1 if v < 0 else 0
             mx = max(mx, streak)
         net = closed.pnl.sum()
         out.update(net_pnl=net, win_rate=len(w) / len(closed) * 100,
-                   avg_win=w.pnl.mean() if len(w) else 0.0, avg_loss=l.pnl.mean() if len(l) else 0.0,
-                   profit_factor=(w.pnl.sum() / abs(l.pnl.sum())) if l.pnl.sum() else float("inf"),
+                   avg_win=w.pnl.mean() if len(w) else 0.0, avg_loss=losses.pnl.mean() if len(losses) else 0.0,
+                   profit_factor=(w.pnl.sum() / abs(losses.pnl.sum())) if losses.pnl.sum() else float("inf"),
                    expectancy=closed.pnl.mean(), expectancy_r=(closed.pnl / closed.risk).mean(),
                    max_losing_streak=mx, avg_bars=closed.bars.mean(), charges=closed.costs.sum(),
                    recovery_factor=net / abs(dd.min() * eq.cummax().max()) if dd.min() < 0 else float("inf"))

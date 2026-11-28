@@ -1,26 +1,18 @@
-"""CALL / PUT checks, signal checklist and paper position HOLD/EXIT.
-
-Part of the niftybot package - every module sees every name, exactly as when this
-was one file (see niftybot/__init__.py)."""
+"""CALL / PUT checks, signal checklist and paper position HOLD/EXIT."""
 from __future__ import annotations
 
-from .config import *  # noqa: F401,F403
-from .logs import *  # noqa: F401,F403
-from .indicators import *  # noqa: F401,F403
-from .data import *  # noqa: F401,F403
-from .signals import *  # noqa: F401,F403
-from .options import *  # noqa: F401,F403
-from .sizing import *  # noqa: F401,F403
-from .execdb import *  # noqa: F401,F403
-from .brokers import *  # noqa: F401,F403
-from .state import *  # noqa: F401,F403
-from .engine import *  # noqa: F401,F403
-from .backtest import *  # noqa: F401,F403
-from .intraday_model import *  # noqa: F401,F403
-from .history5m import *  # noqa: F401,F403
-from .intraday_view import *  # noqa: F401,F403
-from .news import *  # noqa: F401,F403
+import json
+import os
+from datetime import datetime
+from datetime import time as dtime
 
+import numpy as np
+import pandas as pd
+
+from .config import BASE_DIR, CFG, IST, trade_costs
+from .intraday_model import M5_LOG
+from .logs import log
+from .sizing import nifty_lot_size
 
 M5_OPTION_RULES = {"min_skill_pct": 2.0, "min_edge": 0.05, "delta": 0.5, "premium": 150.0}
 
@@ -188,8 +180,9 @@ def M5_OPTION_COST_EST() -> float:
 
 def M5_OPTION_COST_PTS() -> float:
     """Measured from recorded live option-chain spreads once there are enough, else the estimate."""
-    f = globals().get("measured_option_cost")
-    return float(f()) if f else M5_OPTION_COST_EST()
+    from .optionchain import measured_option_cost
+
+    return float(measured_option_cost())
 
 
 def m5_pos_status(pos: dict, S: dict, now: datetime | None = None) -> dict:

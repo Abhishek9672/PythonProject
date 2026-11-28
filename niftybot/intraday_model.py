@@ -1,22 +1,19 @@
-"""5-minute model: inputs, candle patterns, training and testing.
-
-Part of the niftybot package - every module sees every name, exactly as when this
-was one file (see niftybot/__init__.py)."""
+"""5-minute model: inputs, candle patterns, training and testing."""
 from __future__ import annotations
 
-from .config import *  # noqa: F401,F403
-from .logs import *  # noqa: F401,F403
-from .indicators import *  # noqa: F401,F403
-from .data import *  # noqa: F401,F403
-from .signals import *  # noqa: F401,F403
-from .options import *  # noqa: F401,F403
-from .sizing import *  # noqa: F401,F403
-from .execdb import *  # noqa: F401,F403
-from .brokers import *  # noqa: F401,F403
-from .state import *  # noqa: F401,F403
-from .engine import *  # noqa: F401,F403
-from .backtest import *  # noqa: F401,F403
+import hashlib
+import json
+import logging
+import os
+import time
+from datetime import datetime
 
+import numpy as np
+import pandas as pd
+
+from .config import BASE_DIR, IST, today_ist
+from .indicators import ema, rsi
+from .logs import log
 
 # ---------------------------------------------------------------------------
 # NIFTY 5-MINUTE DOWN-CHANCE (information only - never places trades)
@@ -123,6 +120,8 @@ def m5_load_external(feed) -> dict:
             raw = yf_.download(syms, period="60d", interval="5m", group_by="ticker", threads=True,
                                progress=False, auto_adjust=True)
             got = _split_download(raw, syms)
+            from .history5m import hist5_merge
+
             data = {}
             for sy in syms:                                   # add to / fall back on saved history
                 m = hist5_merge(sy, got.get(sy))
@@ -228,7 +227,7 @@ M5_PATTERN_FEATURES = {
 def m5_patterns_levels(df: pd.DataFrame) -> pd.DataFrame:
     """Classic candle patterns and levels traders watch, per completed 5-min candle.
     Every value uses only that candle and earlier ones."""
-    o, h, l, c = df["Open"], df["High"], df["Low"], df["Close"]
+    o, h, l, c = df["Open"], df["High"], df["Low"], df["Close"]  # noqa: E741
     day = pd.Series(df.index.date, index=df.index)
     rng = (h - l).replace(0, np.nan)
     body = (c - o)
@@ -261,7 +260,10 @@ def m5_patterns_levels(df: pd.DataFrame) -> pd.DataFrame:
     # levels from yesterday and from today so far
     dh, dl, dc = h.groupby(day).max(), l.groupby(day).min(), c.groupby(day).last()
     pdh, pdl, pdc = day.map(dh.shift(1)), day.map(dl.shift(1)), day.map(dc.shift(1))
-    pct = lambda lvl: ((c / lvl - 1) * 100).astype(float)
+
+    def pct(lvl):
+        return ((c / lvl - 1) * 100).astype(float)
+
     f["lv_pdh"], f["lv_pdl"], f["lv_pdc"] = pct(pdh), pct(pdl), pct(pdc)
     f["lv_open"] = pct(day.map(o.groupby(day).first()))
     first3 = df.groupby(day).head(3)                                  # 9:15-9:30 opening range
@@ -314,7 +316,10 @@ def m5_pattern_summary(df: pd.DataFrame, P: pd.DataFrame) -> dict:
     if r["pat_inside"]:
         names.append({"name": "Inside bar", "side": "-"})
     c = float(df["Close"].iloc[-1])
-    lv = lambda col: round(float(c / (1 + r[col] / 100)), 1)
+
+    def lv(col):
+        return round(float(c / (1 + r[col] / 100)), 1)
+
     levels = [{"name": n, "price": lv(col), "dist_pct": round(float(r[col]), 2)}
               for n, col in (("Yesterday high", "lv_pdh"), ("Yesterday low", "lv_pdl"), ("Yesterday close", "lv_pdc"),
                              ("Today open", "lv_open"), ("Pivot", "lv_pivot"), ("R1", "lv_r1"), ("S1", "lv_s1"),
@@ -573,6 +578,8 @@ def m5_signal_pnl(p_down: np.ndarray, move_pts: np.ndarray, min_edge: float = 0.
                   delta: float = 0.5, cost_pts: float | None = None) -> dict:
     """What following the CALL/PUT lean would have made on UNSEEN days: an at-the-money option
     (about half of Nifty's move) bought whenever the chance was min_edge away from 50%, held 30 min."""
+    from .advisor import M5_OPTION_COST_PTS
+
     cost = M5_OPTION_COST_PTS() if cost_pts is None else cost_pts
     ok = ~np.isnan(move_pts)
     p, mv = p_down[ok], move_pts[ok]
@@ -598,7 +605,9 @@ def _m5_key(kind: str, h: int, F: pd.DataFrame) -> str:
 
 def m5_eval_cached(kind: str, h: int, F: pd.DataFrame, y: pd.Series, moves: pd.Series | None = None) -> dict:
     """Walk-forward test, run once a day per model and saved to disk so restarts are instant."""
-    path = HIST5_DIR / "eval_cache.json"
+    from . import history5m as _h5
+
+    path = _h5.HIST5_DIR / "eval_cache.json"
     key = _m5_key(kind, h, F)
     try:
         cache = json.loads(path.read_text()) if path.exists() else {}
@@ -613,7 +622,7 @@ def m5_eval_cached(kind: str, h: int, F: pd.DataFrame, y: pd.Series, moves: pd.S
     cache = {k: v for k, v in cache.items() if k.startswith(today)}      # keep today's only
     cache[key] = {k: (list(v) if isinstance(v, tuple) else v) for k, v in ev.items()}
     try:
-        HIST5_DIR.mkdir(exist_ok=True)
+        _h5.HIST5_DIR.mkdir(exist_ok=True)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(cache, default=float))
         os.replace(tmp, path)
