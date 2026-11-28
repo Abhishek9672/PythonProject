@@ -371,7 +371,7 @@ class ScalpPaper:
         if close_tr is not None:
             return self._flush_close_transition(*close_tr)
         if self.live_adapter and self.pos is not None:
-            self.live_adapter.on_tick_ratchet(self.pos)
+            self.live_adapter.sync_live_protection(self.pos)
         if open_sync is not None:
             with self._io_lock:
                 s1_write_open_pos(open_sync[0], unrealised_rs=open_sync[1])
@@ -559,6 +559,7 @@ class ScalpEngine:
             if self.paper.pos is not None:
                 close_tr = None
                 open_sync = None
+                live_pos_ref = None
                 with self.lock:
                     if self.paper.pos is not None:
                         oc_p = self.chain.public() if self.chain is not None else None
@@ -572,13 +573,18 @@ class ScalpEngine:
                             flow_pub=fl_p,
                             vwap=cur_vwap,
                         )
+                        if close_tr is None and self.paper.live_adapter is not None:
+                            live_pos_ref = self.paper.pos
                 if close_tr is not None:
                     self.paper._flush_close_transition(*close_tr)
                     self.invalidate_today()
-                elif open_sync is not None:
-                    with self.paper._io_lock:
-                        if self.paper.pos is not None:
-                            s1_write_open_pos(open_sync[0], unrealised_rs=open_sync[1])
+                else:
+                    if live_pos_ref is not None and self.paper.live_adapter is not None:
+                        self.paper.live_adapter.sync_live_protection(live_pos_ref)
+                    if open_sync is not None:
+                        with self.paper._io_lock:
+                            if self.paper.pos is not None:
+                                s1_write_open_pos(open_sync[0], unrealised_rs=open_sync[1])
         for k, v in (extra or {}).items():
             if k in ("bank", "vix") and v:
                 self.bars.add(k, v, now_ts)
@@ -1072,6 +1078,7 @@ class ScalpEngine:
         is_open = is_nse_trading_session(now)
         close_paper = None
         sync_paper = None
+        live_pos_step = None
         close_prac = None
         with self.lock:
             if self.paper.pos and self.last_px:
@@ -1082,15 +1089,20 @@ class ScalpEngine:
                     self.last_px, now, (M or {}).get("delta", 0.5),
                     chain_pub=oc_step, flow_pub=fl_step, vwap=vw_step,
                 )
+                if close_paper is None and self.paper.live_adapter is not None:
+                    live_pos_step = self.paper.pos
             if self.practice.pos and self.last_px:
                 close_prac, _ = self.practice.step_tick_in_memory(self.last_px, now, (M or {}).get("delta", 0.5))
         if close_paper is not None:
             self.paper._flush_close_transition(*close_paper)
             self.invalidate_today()
-        elif sync_paper is not None:
-            with self.paper._io_lock:
-                if self.paper.pos is not None:
-                    s1_write_open_pos(sync_paper[0], unrealised_rs=sync_paper[1])
+        else:
+            if live_pos_step is not None and self.paper.live_adapter is not None:
+                self.paper.live_adapter.sync_live_protection(live_pos_step)
+            if sync_paper is not None:
+                with self.paper._io_lock:
+                    if self.paper.pos is not None:
+                        s1_write_open_pos(sync_paper[0], unrealised_rs=sync_paper[1])
         if close_prac is not None:
             self.practice._flush_close_transition(*close_prac)
             self.invalidate_today()

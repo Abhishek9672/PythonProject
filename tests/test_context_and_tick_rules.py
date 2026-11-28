@@ -500,3 +500,50 @@ class TestTickRulesAndClaudeContextFilter(Base):
         # Manual close cancels resting SL-L so no orphan NFO order remains
         P.close_now(25072.0, t0 + dt.timedelta(seconds=45), "manual flatten")
         self.assertEqual(events[2], ("cancel", "SL-101"))
+
+        # 3) ScalpEngine.on_tick() retries initial SL-L failure AND ratchets outside eng.lock
+        eng_events = []
+        fail_first = {"v": True}
+
+        class FlakyLiveBroker:
+            live = True
+
+            def place_option_sl_limit(self, **kw):
+                if fail_first["v"]:
+                    fail_first["v"] = False
+                    raise TimeoutError("transient broker timeout")
+                eng_events.append(("place_recovered", eng.lock.locked()))
+                return {"order_id": "SL-202", "trigger_price": 120.3, "limit_price": 116.7}
+
+            def modify_option_sl_limit(self, **kw):
+                eng_events.append(("ratchet_off_lock", eng.lock.locked(), kw["peak_net_rs"]))
+                return {"order_id": "SL-202", "trigger_price": 166.0, "limit_price": 161.0}
+
+            def _cancel(self, oid):
+                eng_events.append(("cancel", oid))
+
+        eng = b.ScalpEngine(b.DataFeed(), enforce_prod=False, clock_fn=lambda: t0)
+        eng.paper = b.ScalpPaper(
+            trail=True,
+            realistic=False,
+            live_adapter=b.LiveScalpProtectionAdapter(
+                FlakyLiveBroker(),
+                contract_resolver=lambda pos: {"tradingsymbol": "NIFTY03DEC2625000CE", "token": "45678", "lot_size": 65},
+                auth_check_fn=lambda: None,
+            ),
+        )
+        pos_e = eng.paper.open(R, t0, premium=100.0)
+        self.assertTrue(pos_e["sl_unprotected"])
+        self.assertNotIn("sl_order_id", pos_e)
+
+        # First tick recovers unprotected SL-L outside eng.lock!
+        eng.on_tick(25010.0, "nse", (t0 + dt.timedelta(seconds=5)).timestamp())
+        self.assertFalse(pos_e["sl_unprotected"])
+        self.assertEqual(pos_e["sl_order_id"], "SL-202")
+        self.assertEqual(eng_events[0], ("place_recovered", False))
+
+        # Second tick rallies past +Rs 2,150 -> ratchets SL-L outside eng.lock!
+        eng.on_tick(25072.0, "nse", (t0 + dt.timedelta(seconds=15)).timestamp())
+        self.assertEqual(eng_events[1][0], "ratchet_off_lock")
+        self.assertFalse(eng_events[1][1])
+        self.assertEqual(pos_e["sl_trigger"], 166.0)

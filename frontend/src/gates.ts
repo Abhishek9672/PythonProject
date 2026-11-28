@@ -22,6 +22,20 @@ export function isNoEdgeProbability(probPct: number, bandPct = 2): boolean {
   return Math.abs(probPct - 50) <= bandPct;
 }
 
+export function shouldIgnoreGlobalShortcut(ev: {
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+  target?: unknown;
+}): boolean {
+  if (ev.metaKey || ev.ctrlKey || ev.altKey) return true;
+  const t = ev.target as { tagName?: string; isContentEditable?: boolean } | null | undefined;
+  if (!t) return false;
+  if (t.isContentEditable) return true;
+  const tag = (t.tagName || "").toUpperCase();
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
 export interface GateCheckResult {
   list: ServerTicketGateItem[];
   canArm: boolean;

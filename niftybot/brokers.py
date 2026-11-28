@@ -950,28 +950,34 @@ class LiveScalpProtectionAdapter:
     def _audit(self, event_name: str, detail: dict) -> None:
         import json as _json
 
-        db = self.db_factory()
-        try:
+        with self.db_factory() as db:
             db.event("-", event_name, _json.dumps(detail, default=str))
-        finally:
-            db.con.close()
 
     def on_open(self, pos: dict) -> dict | None:
         contract = self.contract_resolver(pos)
         if not contract:
-            raise RuntimeError("Live scalp contract resolver returned no NFO tradingsymbol/token")
+            pos["sl_unprotected"] = True
+            log.error("[LIVE] CRITICAL: Live scalp contract resolver returned no NFO symbol/token")
+            return None
         tsym = str(contract["tradingsymbol"])
         tok = str(contract.get("token") or "")
         qty = int(pos["lots"]) * int(contract.get("lot_size") or 65)
-        res = self.broker.place_option_sl_limit(
-            tradingsymbol=tsym,
-            token=tok,
-            qty=qty,
-            entry_premium=float(pos["premium"]),
-            max_loss_rs=2000.0,
-            peak_net_rs=float(pos.get("peak_net_rs") or 0.0),
-        )
+        try:
+            res = self.broker.place_option_sl_limit(
+                tradingsymbol=tsym,
+                token=tok,
+                qty=qty,
+                entry_premium=float(pos["premium"]),
+                max_loss_rs=2000.0,
+                peak_net_rs=float(pos.get("peak_net_rs") or 0.0),
+            )
+        except Exception as exc:
+            pos["sl_unprotected"] = True
+            log.error("[LIVE] CRITICAL: NFO SL-L placement failed for %s (%s) - retrying on next tick", tsym, exc)
+            self._audit("LIVE_SCALP_SL_FAILED", {"tradingsymbol": tsym, "error": str(exc)[:160]})
+            return None
         if res:
+            pos["sl_unprotected"] = False
             pos["sl_order_id"] = res["order_id"]
             pos["sl_tradingsymbol"] = tsym
             pos["sl_token"] = tok
@@ -984,19 +990,30 @@ class LiveScalpProtectionAdapter:
         oid = pos.get("sl_order_id")
         if not oid or float(pos.get("peak_net_rs") or 0.0) < 2150.0:
             return None
-        res = self.broker.modify_option_sl_limit(
-            order_id=str(oid),
-            tradingsymbol=str(pos.get("sl_tradingsymbol") or ""),
-            token=str(pos.get("sl_token") or ""),
-            qty=int(pos.get("sl_qty") or 0),
-            entry_premium=float(pos["premium"]),
-            peak_net_rs=float(pos["peak_net_rs"]),
-            current_trigger=pos.get("sl_trigger"),
-        )
+        try:
+            res = self.broker.modify_option_sl_limit(
+                order_id=str(oid),
+                tradingsymbol=str(pos.get("sl_tradingsymbol") or ""),
+                token=str(pos.get("sl_token") or ""),
+                qty=int(pos.get("sl_qty") or 0),
+                entry_premium=float(pos["premium"]),
+                peak_net_rs=float(pos["peak_net_rs"]),
+                current_trigger=pos.get("sl_trigger"),
+            )
+        except Exception as exc:
+            log.warning("NFO SL-L ratchet modify failed for %s: %s", oid, exc)
+            return None
         if res:
             pos["sl_trigger"] = res["trigger_price"]
             self._audit("LIVE_SCALP_SL_RATCHETED", res)
         return res
+
+    def sync_live_protection(self, pos: dict) -> dict | None:
+        """Ensure live option scalp has a resting NFO SL-L (retrying if initial placement failed)
+        and ratchet it upward once peak_net_rs >= +₹2,150."""
+        if pos.get("sl_unprotected") and not pos.get("sl_order_id"):
+            return self.on_open(pos)
+        return self.on_tick_ratchet(pos)
 
     def on_close(self, pos: dict) -> None:
         oid = pos.get("sl_order_id")

@@ -10,7 +10,7 @@ import {
   postJson,
   useLiveTerminalStream,
 } from "./api";
-import { evaluateTicketGates, fmtSgn, pnlCls } from "./gates";
+import { evaluateTicketGates, fmtSgn, pnlCls, shouldIgnoreGlobalShortcut } from "./gates";
 import { RiskStrip } from "./components/RiskStrip";
 import type { ArmedOrder, WorkspaceTab } from "./types";
 import { OptionsWorkspace } from "./workspaces/OptionsWorkspace";
@@ -168,7 +168,7 @@ export function App() {
 
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLTextAreaElement) return;
+      if (shouldIgnoreGlobalShortcut(ev)) return;
       const k = ev.key.toLowerCase();
       if (k === "t") setTheme((cur) => (cur === "dark" ? "light" : "dark"));
       if (k === "1") setTab("trade");

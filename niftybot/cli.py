@@ -303,7 +303,8 @@ def main():
         print(score_check(DECISIONS_FILE, feed.history(YF["nifty"], "2y")["Close"]))
 
     elif args.cmd == "verify-audit":
-        ok, msg = ExecDB().verify_chain()
+        with ExecDB() as db_audit:
+            ok, msg = db_audit.verify_chain()
         print(("OK: " if ok else "TAMPERING OR CORRUPTION DETECTED: ") + msg)
         sys.exit(0 if ok else 2)
 
@@ -347,7 +348,8 @@ def main():
             print("KILL SWITCH:", KILL_FILE.read_text().strip())
         if input("Type RESUME to allow new trades again: ").strip() != "RESUME":
             sys.exit("Not resumed.")
-        ExecDB().event("-", "RESUMED_BY_USER", f"kill={KILL_FILE.exists()} lock={RISK_LOCK_FILE.exists()}")
+        with ExecDB() as db_res:
+            db_res.event("-", "RESUMED_BY_USER", f"kill={KILL_FILE.exists()} lock={RISK_LOCK_FILE.exists()}")
         KILL_FILE.unlink(missing_ok=True)
         RISK_LOCK_FILE.unlink(missing_ok=True)
         print("Resumed - new trades allowed again (all other limits still apply).")
@@ -388,64 +390,65 @@ def main():
             print(f"\nDecisions logged  : {len(d)} scans - see decisions.csv")
 
     elif args.cmd == "status":
-        st, db, rc = State(), ExecDB(), CFG.risk
-        mode = "LIVE" if getattr(args, "live", False) else "PAPER"
-        print(f"\n=== {mode} STATUS  {datetime.now(IST):%a %d-%b %H:%M IST} ===")
-        if KILL_FILE.exists():
-            print("  KILL SWITCH ON:", KILL_FILE.read_text().strip())
-        if RISK_LOCK_FILE.exists():
-            print("  RISK LOCK:", json.loads(RISK_LOCK_FILE.read_text())["reason"])
-        t, d = db.last_snapshot("decision")
-        if d:
-            print(f"\nMarket (last scan {t[11:16]}): {d.get('regime5')} score {d.get('score'):+d}, "
-                  f"confidence {d.get('confidence')}%, confirmed {d.get('confirmed') or '-'}")
-            print(f"  categories: {d.get('categories')}")
-            print(f"  outcome: {d.get('outcome')}")
-        print("\nPositions:")
-        for p in st.positions.values():
-            prot = "paper" if mode == "PAPER" else ("protected at broker" if p.protected else "NOT PROTECTED")
-            pend = f" | SELL PENDING {p.exit_order}" if p.exit_order else ""
-            print(f"  {p.symbol:<12} x{p.qty} @ {p.entry} | SL {p.stop_loss} | TGT {p.target} | "
-                  f"since {p.entry_date} | {prot}{pend}")
-        for o in st.options.values():
-            print(f"  {o.name:<26} x{o.qty} @ {o.entry} | SL {o.stop_loss} | TGT {o.target} | [{o.source}]")
-        if not st.positions and not st.options:
-            print("  none")
-        tp, pnl = db.last_snapshot("pnl")
-        unreal = (pnl or {}).get("unrealised_net", 0.0)
-        print(f"\nP&L (net of charges): today {st.realised_today:+,.0f} realised, {unreal:+,.0f} open "
-              f"(as of {tp[11:16] if tp else '-'}); total {st.realised_total:+,.0f}")
-        open_risk = sum(max(0.0, p.entry - p.stop_loss) * p.qty for p in st.positions.values()) + \
-            sum(max(0.0, o.entry - o.stop_loss) * o.qty for o in st.options.values())
-        used = sum(p.entry * p.qty for p in st.positions.values()) + sum(o.entry * o.qty for o in st.options.values())
-        print("\nRisk used:")
-        print(f"  daily    {st.realised_today + min(0, unreal):+9,.0f} of -{rc.capital * rc.daily_loss_limit_pct / 100:,.0f}")
-        print(f"  weekly   {weekly_pnl():+9,.0f} of -{rc.capital * CFG.safety.weekly_loss_limit_pct / 100:,.0f}")
-        print(f"  monthly  {monthly_pnl():+9,.0f} of -{rc.capital * rc.monthly_loss_limit_pct / 100:,.0f}")
-        print(f"  drawdown {equity_drawdown_pct(unreal):8.1f}% of {rc.max_drawdown_pct}%")
-        print(f"  open risk Rs {open_risk:,.0f} of {rc.capital * rc.max_open_risk_pct / 100:,.0f} | "
-              f"capital in use Rs {used:,.0f} of {rc.capital:,.0f}")
-        un = db.unresolved()
-        print(f"\nOrders with unresolved status: {len(un)}")
-        for o in un:
-            print(f"  {o['status']:<16} {o['side']} {o['symbol']} x{o['qty']} filled {o['filled_qty']} "
-                  f"(broker id {o['broker_order_id'] or '-'})")
-        tr, rec = db.last_snapshot("reconcile")
-        if rec:
-            print(f"\nBroker reconciliation ({tr[11:16]}): {'OK' if rec.get('ok') else 'MISMATCH'} "
-                  + " ".join(f"{k}={v}" for k, v in rec.items() if k != "ok" and v))
-        tf, fr = db.last_snapshot("freshness")
-        if fr:
-            print(f"\nData sources (as of {tf[11:16]}):")
-            for src, v in sorted(fr.items()):
-                print(f"  {'OK  ' if v['ok'] else 'FAIL'} {src:<28} data {v.get('data_time') or '-'}"
-                      + (f"  ({v['error']})" if v.get("error") else ""))
-        rows = db.con.execute("SELECT ts, symbol, detail FROM risk_checks WHERE ok=0 "
-                              "ORDER BY rowid DESC LIMIT 3").fetchall()
-        if rows:
-            print("\nLast refused trades:")
-            for ts_, sym, det in rows:
-                print(f"  {ts_[5:16]} {sym}: {det[:110]}")
+        st, rc = State(), CFG.risk
+        with ExecDB() as db:
+            mode = "LIVE" if getattr(args, "live", False) else "PAPER"
+            print(f"\n=== {mode} STATUS  {datetime.now(IST):%a %d-%b %H:%M IST} ===")
+            if KILL_FILE.exists():
+                print("  KILL SWITCH ON:", KILL_FILE.read_text().strip())
+            if RISK_LOCK_FILE.exists():
+                print("  RISK LOCK:", json.loads(RISK_LOCK_FILE.read_text())["reason"])
+            t, d = db.last_snapshot("decision")
+            if d:
+                print(f"\nMarket (last scan {t[11:16]}): {d.get('regime5')} score {d.get('score'):+d}, "
+                      f"confidence {d.get('confidence')}%, confirmed {d.get('confirmed') or '-'}")
+                print(f"  categories: {d.get('categories')}")
+                print(f"  outcome: {d.get('outcome')}")
+            print("\nPositions:")
+            for p in st.positions.values():
+                prot = "paper" if mode == "PAPER" else ("protected at broker" if p.protected else "NOT PROTECTED")
+                pend = f" | SELL PENDING {p.exit_order}" if p.exit_order else ""
+                print(f"  {p.symbol:<12} x{p.qty} @ {p.entry} | SL {p.stop_loss} | TGT {p.target} | "
+                      f"since {p.entry_date} | {prot}{pend}")
+            for o in st.options.values():
+                print(f"  {o.name:<26} x{o.qty} @ {o.entry} | SL {o.stop_loss} | TGT {o.target} | [{o.source}]")
+            if not st.positions and not st.options:
+                print("  none")
+            tp, pnl = db.last_snapshot("pnl")
+            unreal = (pnl or {}).get("unrealised_net", 0.0)
+            print(f"\nP&L (net of charges): today {st.realised_today:+,.0f} realised, {unreal:+,.0f} open "
+                  f"(as of {tp[11:16] if tp else '-'}); total {st.realised_total:+,.0f}")
+            open_risk = sum(max(0.0, p.entry - p.stop_loss) * p.qty for p in st.positions.values()) + \
+                sum(max(0.0, o.entry - o.stop_loss) * o.qty for o in st.options.values())
+            used = sum(p.entry * p.qty for p in st.positions.values()) + sum(o.entry * o.qty for o in st.options.values())
+            print("\nRisk used:")
+            print(f"  daily    {st.realised_today + min(0, unreal):+9,.0f} of -{rc.capital * rc.daily_loss_limit_pct / 100:,.0f}")
+            print(f"  weekly   {weekly_pnl():+9,.0f} of -{rc.capital * CFG.safety.weekly_loss_limit_pct / 100:,.0f}")
+            print(f"  monthly  {monthly_pnl():+9,.0f} of -{rc.capital * rc.monthly_loss_limit_pct / 100:,.0f}")
+            print(f"  drawdown {equity_drawdown_pct(unreal):8.1f}% of {rc.max_drawdown_pct}%")
+            print(f"  open risk Rs {open_risk:,.0f} of {rc.capital * rc.max_open_risk_pct / 100:,.0f} | "
+                  f"capital in use Rs {used:,.0f} of {rc.capital:,.0f}")
+            un = db.unresolved()
+            print(f"\nOrders with unresolved status: {len(un)}")
+            for o in un:
+                print(f"  {o['status']:<16} {o['side']} {o['symbol']} x{o['qty']} filled {o['filled_qty']} "
+                      f"(broker id {o['broker_order_id'] or '-'})")
+            tr, rec = db.last_snapshot("reconcile")
+            if rec:
+                print(f"\nBroker reconciliation ({tr[11:16]}): {'OK' if rec.get('ok') else 'MISMATCH'} "
+                      + " ".join(f"{k}={v}" for k, v in rec.items() if k != "ok" and v))
+            tf, fr = db.last_snapshot("freshness")
+            if fr:
+                print(f"\nData sources (as of {tf[11:16]}):")
+                for src, v in sorted(fr.items()):
+                    print(f"  {'OK  ' if v['ok'] else 'FAIL'} {src:<28} data {v.get('data_time') or '-'}"
+                          + (f"  ({v['error']})" if v.get("error") else ""))
+            rows = db.con.execute("SELECT ts, symbol, detail FROM risk_checks WHERE ok=0 "
+                                  "ORDER BY rowid DESC LIMIT 3").fetchall()
+            if rows:
+                print("\nLast refused trades:")
+                for ts_, sym, det in rows:
+                    print(f"  {ts_[5:16]} {sym}: {det[:110]}")
 
     elif args.cmd == "run":
         if args.live and args.auto:

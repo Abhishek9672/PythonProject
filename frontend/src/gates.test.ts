@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { evaluateTicketGates, fmtRs, fmtSgn, isNoEdgeProbability } from "./gates";
+import { evaluateTicketGates, fmtRs, fmtSgn, isNoEdgeProbability, shouldIgnoreGlobalShortcut } from "./gates";
 import type { ScalpState, ServerTicketGates } from "./types";
 
 function serverGates(overrides: Partial<ServerTicketGates> = {}): ServerTicketGates {
@@ -95,5 +95,15 @@ describe("Server-Authoritative Ticket Gate Projection & Edge Honesty", () => {
     expect(fmtRs(1250)).toBe("+₹1,250");
     expect(fmtRs(-450)).toBe("−₹450");
     expect(fmtSgn(1.37, 1)).toBe("+1.4");
+  });
+
+  it("ignores global shortcuts when Cmd/Ctrl/Alt modifiers or form controls are active", () => {
+    expect(shouldIgnoreGlobalShortcut({ metaKey: true })).toBe(true);
+    expect(shouldIgnoreGlobalShortcut({ ctrlKey: true })).toBe(true);
+    expect(shouldIgnoreGlobalShortcut({ altKey: true })).toBe(true);
+    expect(shouldIgnoreGlobalShortcut({ target: { tagName: "INPUT" } })).toBe(true);
+    expect(shouldIgnoreGlobalShortcut({ target: { tagName: "SELECT" } })).toBe(true);
+    expect(shouldIgnoreGlobalShortcut({ target: { isContentEditable: true } })).toBe(true);
+    expect(shouldIgnoreGlobalShortcut({ target: { tagName: "DIV" } })).toBe(false);
   });
 });
