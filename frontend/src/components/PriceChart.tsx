@@ -34,46 +34,46 @@ export function PriceChart({ bars, tf, theme, livePrice, openPosition }: PriceCh
     const isDark = theme === "dark";
     const chart = createChart(el, {
       width: el.clientWidth,
-      height: 310,
+      height: 320,
       layout: {
-        background: { type: ColorType.Solid, color: isDark ? "#0b101d" : "#ffffff" },
-        textColor: isDark ? "#94a3b8" : "#475569",
+        background: { type: ColorType.Solid, color: isDark ? "#111318" : "#ffffff" },
+        textColor: isDark ? "#8a94a6" : "#64748b",
         fontFamily: '"JetBrains Mono", "SF Mono", ui-monospace, monospace',
         fontSize: 11,
       },
       grid: {
-        vertLines: { color: isDark ? "rgba(148,163,184,0.08)" : "rgba(15,23,42,0.06)" },
-        horzLines: { color: isDark ? "rgba(148,163,184,0.08)" : "rgba(15,23,42,0.06)" },
+        vertLines: { color: isDark ? "rgba(255,255,255,0.04)" : "rgba(15,23,42,0.05)" },
+        horzLines: { color: isDark ? "rgba(255,255,255,0.04)" : "rgba(15,23,42,0.05)" },
       },
       crosshair: { mode: CrosshairMode.Normal },
       rightPriceScale: {
-        borderColor: isDark ? "#1b2742" : "#e2e8f0",
+        borderColor: isDark ? "#232732" : "#e2e8f0",
       },
       timeScale: {
-        borderColor: isDark ? "#1b2742" : "#e2e8f0",
+        borderColor: isDark ? "#232732" : "#e2e8f0",
         timeVisible: true,
         secondsVisible: false,
       },
     });
 
     const candles = chart.addCandlestickSeries({
-      upColor: isDark ? "#00c2a8" : "#0d9488",
-      downColor: isDark ? "#ff5a36" : "#d9480f",
-      borderUpColor: isDark ? "#2dd4bf" : "#0f766e",
-      borderDownColor: isDark ? "#ff7a5c" : "#c2410c",
-      wickUpColor: isDark ? "#2dd4bf" : "#0f766e",
-      wickDownColor: isDark ? "#ff7a5c" : "#c2410c",
+      upColor: isDark ? "#10b981" : "#059669",
+      downColor: isDark ? "#f43f5e" : "#e11d48",
+      borderUpColor: isDark ? "#10b981" : "#059669",
+      borderDownColor: isDark ? "#f43f5e" : "#e11d48",
+      wickUpColor: isDark ? "#34d399" : "#059669",
+      wickDownColor: isDark ? "#fb7185" : "#e11d48",
     });
 
     const vwapLine = chart.addLineSeries({
-      color: isDark ? "#fbbf24" : "#d97706",
+      color: isDark ? "#f59e0b" : "#d97706",
       lineWidth: 2,
       priceLineVisible: false,
       lastValueVisible: false,
     });
 
     const emaLine = chart.addLineSeries({
-      color: isDark ? "#38bdf8" : "#0284c7",
+      color: isDark ? "#60a5fa" : "#2563eb",
       lineWidth: 1,
       lineStyle: LineStyle.Solid,
       priceLineVisible: false,
@@ -158,7 +158,7 @@ export function PriceChart({ bars, tf, theme, livePrice, openPosition }: PriceCh
       linesRef.current.push(
         candles.createPriceLine({
           price: openPosition.entry,
-          color: "#38bdf8",
+          color: theme === "dark" ? "#60a5fa" : "#2563eb",
           lineWidth: 1,
           lineStyle: LineStyle.Dashed,
           axisLabelVisible: true,
@@ -166,7 +166,7 @@ export function PriceChart({ bars, tf, theme, livePrice, openPosition }: PriceCh
         }),
         candles.createPriceLine({
           price: openPosition.target,
-          color: "#00c2a8",
+          color: theme === "dark" ? "#10b981" : "#059669",
           lineWidth: 1,
           lineStyle: LineStyle.Solid,
           axisLabelVisible: true,
@@ -174,7 +174,7 @@ export function PriceChart({ bars, tf, theme, livePrice, openPosition }: PriceCh
         }),
         candles.createPriceLine({
           price: openPosition.stop,
-          color: "#ff5a36",
+          color: theme === "dark" ? "#f43f5e" : "#e11d48",
           lineWidth: 1,
           lineStyle: LineStyle.Solid,
           axisLabelVisible: true,
@@ -182,24 +182,24 @@ export function PriceChart({ bars, tf, theme, livePrice, openPosition }: PriceCh
         }),
       );
     }
-  }, [openPosition]);
+  }, [openPosition, theme]);
 
   return (
-    <div style={{ position: "relative", width: "100%" }}>
-      <div className="chart-overlay-tag mono">
-        {tf === "1m" ? "1M MICRO CANDLES · LIGHTWEIGHT CHARTS" : "5M SESSION CANDLES · LIGHTWEIGHT CHARTS"}
+    <div className="chart-wrap" style={{ position: "relative", width: "100%" }}>
+      <div className="chart-overlay-tag">
+        <span>{tf === "1m" ? "1m Micro Candles" : "5m Session Candles"}</span>
         {" · "}
-        <span style={{ color: "#fbbf24" }}>— VWAP</span>
+        <span style={{ color: "var(--warn)", fontWeight: 700 }}>— VWAP</span>
         {" · "}
-        <span style={{ color: "#38bdf8" }}>— EMA20</span>
+        <span style={{ color: "var(--accent)", fontWeight: 700 }}>— EMA 20</span>
       </div>
-      <div ref={containerRef} style={{ width: "100%", height: 310 }} />
+      <div ref={containerRef} style={{ width: "100%", height: 320 }} />
       {bars.length === 0 && (
-        <div className="chart-empty mono">
+        <div className="chart-empty">
           Waiting for {tf} Nifty candles (09:15–15:30 IST) or Parquet history…
         </div>
       )}
-      <div className="tv-attr mono">
+      <div className="tv-attr">
         Charting by{" "}
         <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">
           TradingView Lightweight Charts™

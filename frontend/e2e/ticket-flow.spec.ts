@@ -3,6 +3,14 @@ import { expect, test } from "@playwright/test";
 test("Order ticket end-to-end flow: arm -> confirm -> blocked by gate -> flatten", async ({ page, request }) => {
   await page.goto("/");
 
+  // 0. Verify dual-theme switcher toggles cleanly between Light Mode and Dark Mode
+  const lightBtn = page.getByRole("button", { name: /Light/i });
+  const darkBtn = page.getByRole("button", { name: /Dark/i });
+  await lightBtn.click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await darkBtn.click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+
   // 1. Verify server-authoritative gates load in Trade workspace and ARM CALL is enabled
   const gatesGrid = page.locator("#ticketGates");
   await expect(gatesGrid).toContainText("Session 09:20–15:10");

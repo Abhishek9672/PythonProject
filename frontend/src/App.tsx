@@ -10,18 +10,26 @@ import {
   postJson,
   useLiveTerminalStream,
 } from "./api";
-import { evaluateTicketGates, fmtRs, fmtSgn, pnlCls } from "./gates";
+import { evaluateTicketGates, fmtSgn, pnlCls } from "./gates";
+import { RiskStrip } from "./components/RiskStrip";
 import type { ArmedOrder, WorkspaceTab } from "./types";
 import { OptionsWorkspace } from "./workspaces/OptionsWorkspace";
 import { QuantWorkspace } from "./workspaces/QuantWorkspace";
 import { SwingWorkspace } from "./workspaces/SwingWorkspace";
 import { TradeWorkspace } from "./workspaces/TradeWorkspace";
 
+function initialTheme(): "dark" | "light" {
+  if (typeof window === "undefined") return "dark";
+  const saved = window.localStorage.getItem("nifty50_theme");
+  if (saved === "light" || saved === "dark") return saved;
+  return window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark";
+}
+
 export function App() {
   const qc = useQueryClient();
   const [tab, setTab] = useState<WorkspaceTab>("trade");
   const [chartTf, setChartTf] = useState<"1m" | "5m">("1m");
-  const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const [theme, setTheme] = useState<"dark" | "light">(initialTheme);
   const [armed, setArmed] = useState<ArmedOrder | null>(null);
   const [toast, setToast] = useState<string>("");
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -33,6 +41,7 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
+    window.localStorage.setItem("nifty50_theme", theme);
   }, [theme]);
 
   useEffect(() => {
@@ -166,7 +175,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [P, armManual, armed, confirmManual, gates.canArm, scalpAct, tab]);
+  }, [P, armManual, armed, confirmManual, gates.canArmCall, gates.canArmPut, scalpAct, tab]);
 
   useEffect(() => {
     if (armed && nowMs > armed.expiresAtMs) setArmed(null);
@@ -174,7 +183,6 @@ export function App() {
 
   const cap = port?.capital ?? 0;
   const sharedEq = port?.portfolio_equity_rs ?? (cap ? cap + (port?.net_today_rs || 0) : 0);
-  const lims = port?.limits;
   const edgeProven = Boolean(M?.ok && M?.gate?.ok);
   const degradedReasons = [
     ...(D?.feed_gate?.degraded ? D.feed_gate.reasons || [] : []),
@@ -188,18 +196,19 @@ export function App() {
         <div className="brand-row">
           <div className="brand-badge">N50</div>
           <div>
-            <div style={{ fontSize: 11, fontWeight: 800, color: "var(--muted)" }}>NIFTY 50 · PRO STACK</div>
-            <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
+            <div style={{ fontSize: 11.5, fontWeight: 650, color: "var(--muted)" }}>NIFTY 50 · Pro Terminal</div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <span className="spot-px mono">{spotPrice ? spotPrice.toFixed(1) : "—"}</span>
               {liveTick.chg !== 0 && (
-                <span className={`mono ${pnlCls(liveTick.chg)}`} style={{ fontSize: 12, fontWeight: 750 }}>
+                <span className={`spot-chg mono ${pnlCls(liveTick.chg)}`}>
                   {liveTick.chg > 0 ? "▲ " : "▼ "}
                   {fmtSgn(liveTick.chg, 2)}
                 </span>
               )}
             </div>
           </div>
-          <div className="hdr-kv mono">
+
+          <div className="hdr-kv tabular">
             <div>
               <span className="k">Regime</span>
               <span className={`v ${R?.regime === "UP" ? "up" : R?.regime === "DOWN" ? "down" : ""}`}>
@@ -217,132 +226,124 @@ export function App() {
               <span className="v">{R ? `${R.atr_pts}p / ${R.live_cost_pts ?? R.cost_pts}p` : "—"}</span>
             </div>
             <div>
-              <span className="k">Model Latency</span>
-              <span className="v">{R?.latency_ms !== undefined ? `model ${R.latency_ms.toFixed(1)}ms` : "—"}</span>
+              <span className="k">Inference</span>
+              <span className="v">{R?.latency_ms !== undefined ? `${R.latency_ms.toFixed(1)} ms` : "—"}</span>
             </div>
           </div>
         </div>
 
-        <nav className="ws-tabs" aria-label="4 Primary Workspaces">
-          <button className={`ws-btn ${tab === "trade" ? "on" : ""}`} onClick={() => setTab("trade")}>
-            ⚡ 1. Trade {P ? "•" : ""}
-          </button>
-          <button className={`ws-btn ${tab === "options" ? "on" : ""}`} onClick={() => setTab("options")}>
-            ⛓ 2. Options &amp; Flow
-          </button>
-          <button className={`ws-btn ${tab === "swing" ? "on" : ""}`} onClick={() => setTab("swing")}>
-            ◈ 3. Swing &amp; Portfolio
-          </button>
-          <button className={`ws-btn ${tab === "quant" ? "on" : ""}`} onClick={() => setTab("quant")}>
-            🛡 4. Quant &amp; Ops
-          </button>
-        </nav>
-
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <span className={`status-pill mono ${stateQ.data?.error ? "err" : D?.open ? "live" : ""}`}>
-            {stateQ.data?.status || "connecting…"} · {edgeProven ? "Edge proven" : "Edge unproven (shadow)"}
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <span className={`status-pill ${stateQ.data?.error ? "err" : D?.open ? "live" : ""}`}>
+            <span>●</span>
+            <span>{stateQ.data?.status || "Connecting…"}</span>
+            <span className="mut">·</span>
+            <span>{edgeProven ? "Edge proven" : "Shadow mode"}</span>
           </span>
-          <button className="btn" onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))} title="Theme [T]">
-            {theme === "dark" ? "☀" : "☾"}
-          </button>
+
+          <div className="theme-switch" role="group" aria-label="Color theme">
+            <button className={theme === "light" ? "on" : ""} onClick={() => setTheme("light")} title="Light Mode [T]">
+              ☀ Light
+            </button>
+            <button className={theme === "dark" ? "on" : ""} onClick={() => setTheme("dark")} title="Dark Mode [T]">
+              ☾ Dark
+            </button>
+          </div>
         </div>
       </header>
 
-      <div className="risk-strip mono" id="sharedRiskBar">
-        <div className="risk-cell">
-          <span className="rk">Shared Equity (1 Pool)</span>
-          <span className={`rv ${pnlCls(sharedEq - cap)}`}>₹{Math.round(sharedEq).toLocaleString("en-IN")}</span>
-        </div>
-        <div className="risk-cell">
-          <span className="rk">Day Net / Cap</span>
-          <span className={`rv ${pnlCls(port?.net_today_rs)}`}>
-            {fmtRs(port?.net_today_rs || 0)} /{" "}
-            {lims ? `−₹${Math.round(lims.daily_loss_cap_rs).toLocaleString("en-IN")}` : "—"}
-          </span>
-        </div>
-        <div className="risk-cell">
-          <span className="rk">Open Risk (incl. Resv)</span>
-          <span className="rv">
-            ₹{Math.round(port?.open_risk_rs || 0).toLocaleString("en-IN")} /{" "}
-            {lims ? `₹${Math.round(lims.max_open_risk_rs).toLocaleString("en-IN")}` : "—"}
-          </span>
-        </div>
-        <div className="risk-cell">
-          <span className="rk">Option Outlay</span>
-          <span className="rv">
-            ₹{Math.round(port?.option_prem_rs || 0).toLocaleString("en-IN")} /{" "}
-            {lims ? `₹${Math.round(lims.max_option_prem_rs).toLocaleString("en-IN")}` : "—"}
-          </span>
-        </div>
-        <div className="risk-cell">
-          <span className="rk">Net Nifty Beta</span>
-          <span className="rv">{fmtSgn(port?.net_beta_pct || 0, 0)}% β</span>
-        </div>
-        <div className="risk-cell">
-          <span className="rk">Data &amp; Ledger Gate</span>
-          <span className={`rv ${!D?.open ? "mut" : gates.feedOk && port?.ledger_ok !== false ? "up" : "down"}`}>
-            {port?.ledger_ok === false
-              ? "✗ LEDGER ERROR"
-              : !D?.open
-                ? "Closed (09:20–15:10)"
-                : gates.feedOk
-                  ? "✓ Feeds Fresh"
-                  : "✗ Feed Stale"}
-          </span>
-        </div>
+      <div className="nordic-shell">
+        <aside className="nordic-rail">
+          <nav className="ws-nav" aria-label="4 Primary Workspaces">
+            <button className={`ws-btn ${tab === "trade" ? "on" : ""}`} onClick={() => setTab("trade")}>
+              <span>⚡ Scalp &amp; Chart {P ? "•" : ""}</span>
+              <span className="ws-hk mono">1</span>
+            </button>
+            <button className={`ws-btn ${tab === "options" ? "on" : ""}`} onClick={() => setTab("options")}>
+              <span>⛓ Options &amp; Flow</span>
+              <span className="ws-hk mono">2</span>
+            </button>
+            <button className={`ws-btn ${tab === "swing" ? "on" : ""}`} onClick={() => setTab("swing")}>
+              <span>◈ Swing Portfolio</span>
+              <span className="ws-hk mono">3</span>
+            </button>
+            <button className={`ws-btn ${tab === "quant" ? "on" : ""}`} onClick={() => setTab("quant")}>
+              <span>🛡 Quant &amp; Audit</span>
+              <span className="ws-hk mono">4</span>
+            </button>
+          </nav>
+
+          <div className="rail-health tabular">
+            <div style={{ fontWeight: 750, marginBottom: 2 }}>Session &amp; Risk Gate</div>
+            <div className="rail-health-row">
+              <span className="mut">Feeds</span>
+              <span className={!D?.open ? "mut" : gates.feedOk && port?.ledger_ok !== false ? "up" : "down"}>
+                {port?.ledger_ok === false ? "✗ Ledger Err" : !D?.open ? "Closed" : gates.feedOk ? "✓ Fresh" : "✗ Stale"}
+              </span>
+            </div>
+            <div className="rail-health-row">
+              <span className="mut">Net Beta</span>
+              <span style={{ fontWeight: 700 }}>{fmtSgn(port?.net_beta_pct || 0, 0)}% β</span>
+            </div>
+            <div className="rail-health-row">
+              <span className="mut">Model Gate</span>
+              <span className={edgeProven ? "up" : "warn"}>{edgeProven ? "Live-Ready" : "Shadow"}</span>
+            </div>
+          </div>
+        </aside>
+
+        <main className="nordic-stage">
+          <RiskStrip port={port} sharedEq={sharedEq} cap={cap} />
+
+          {degradedReasons.length > 0 && (
+            <div className="degraded-banner">
+              <span>⚠ Safety Gate Active: {Array.from(new Set(degradedReasons)).slice(0, 3).join(" · ")}</span>
+              <span>New entries paused · Open stops remain active</span>
+            </div>
+          )}
+
+          {tab === "trade" && (
+            <TradeWorkspace
+              D={D}
+              S={S}
+              R={R}
+              C={C}
+              P={P}
+              M={M}
+              bars={barsQ.data || []}
+              chartTf={chartTf}
+              setChartTf={setChartTf}
+              theme={theme}
+              livePrice={liveTick.price}
+              sseConnected={liveTick.sseConnected}
+              sharedEq={sharedEq}
+              edgeProven={edgeProven}
+              gates={gates}
+              armed={armed}
+              setArmed={setArmed}
+              nowMs={nowMs}
+              armManual={armManual}
+              confirmManual={confirmManual}
+              scalpAct={scalpAct}
+            />
+          )}
+          {tab === "options" && <OptionsWorkspace D={D} S={S} gates={gates} pos30Act={pos30Act} />}
+          {tab === "swing" && <SwingWorkspace port={port} dash={stateQ.data} />}
+          {tab === "quant" && (
+            <QuantWorkspace
+              D={D}
+              M={M}
+              H={H}
+              lake={lakeQ.data}
+              reconcile={reconcileQ.data}
+              edgeProven={edgeProven}
+              resumeWatchdog={resumeWatchdog}
+              scalpAct={scalpAct}
+            />
+          )}
+        </main>
       </div>
 
-      {degradedReasons.length > 0 && (
-        <div className="degraded-banner mono">
-          <span>⚠ SAFETY GATE ACTIVE: {Array.from(new Set(degradedReasons)).slice(0, 3).join(" | ")}</span>
-          <span>New entries gated · Open stops active</span>
-        </div>
-      )}
-
-      {tab === "trade" && (
-        <TradeWorkspace
-          D={D}
-          S={S}
-          R={R}
-          C={C}
-          P={P}
-          M={M}
-          bars={barsQ.data || []}
-          chartTf={chartTf}
-          setChartTf={setChartTf}
-          theme={theme}
-          livePrice={liveTick.price}
-          sseConnected={liveTick.sseConnected}
-          sharedEq={sharedEq}
-          edgeProven={edgeProven}
-          gates={gates}
-          armed={armed}
-          setArmed={setArmed}
-          nowMs={nowMs}
-          armManual={armManual}
-          confirmManual={confirmManual}
-          scalpAct={scalpAct}
-        />
-      )}
-
-      {tab === "options" && <OptionsWorkspace D={D} S={S} gates={gates} pos30Act={pos30Act} />}
-
-      {tab === "swing" && <SwingWorkspace port={port} dash={stateQ.data} />}
-
-      {tab === "quant" && (
-        <QuantWorkspace
-          D={D}
-          M={M}
-          H={H}
-          lake={lakeQ.data}
-          reconcile={reconcileQ.data}
-          edgeProven={edgeProven}
-          resumeWatchdog={resumeWatchdog}
-          scalpAct={scalpAct}
-        />
-      )}
-
-      <footer className="app-footer mono">
+      <footer className="app-footer">
         <span>
           NIFTY 50 Pro Terminal · Capital {cap ? `₹${Math.round(cap).toLocaleString("en-IN")}` : "—"} · FastAPI + DuckDB/Parquet + React
         </span>
@@ -354,7 +355,7 @@ export function App() {
         </span>
       </footer>
 
-      {toast && <div className="toast mono">{toast}</div>}
+      {toast && <div className="toast">{toast}</div>}
     </div>
   );
 }

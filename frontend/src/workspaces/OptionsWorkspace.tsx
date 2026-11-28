@@ -14,25 +14,28 @@ export function OptionsWorkspace({ D, S, gates, pos30Act }: OptionsWorkspaceProp
 
   return (
     <div className="grid-2">
-      <div className="card">
+      <section className="card">
         <div className="sec-bar">
-          <span className="sec-title">NSE OPTION CHAIN DOM &amp; BLACK-SCHOLES GREEKS</span>
-          <span className="mono mut" style={{ fontSize: 11 }}>
+          <div>
+            <div className="sec-title">NSE Option Chain &amp; Greeks</div>
+            <div className="sec-sub">Live depth of market around ATM strike</div>
+          </div>
+          <span className="chip tabular">
             ATM {D?.chain?.atm ?? "—"} · PCR {D?.chain?.pcr ?? "—"} · IV {D?.chain?.atm_iv ?? "—"}%
           </span>
         </div>
-        <div className="card-body mono">
+        <div className="card-body tabular">
           {greeks && (
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 6, marginBottom: 10 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8, marginBottom: 14 }}>
               {[
-                ["DELTA (Δ)", greeks.signed_delta],
-                ["GAMMA (Γ)", greeks.gamma],
-                ["THETA/HR (Θ)", greeks.theta_hr],
-                ["VEGA (ν)", greeks.vega],
+                ["Delta (Δ)", greeks.signed_delta],
+                ["Gamma (Γ)", greeks.gamma],
+                ["Theta/hr (Θ)", greeks.theta_hr],
+                ["Vega (ν)", greeks.vega],
               ].map(([k, v]) => (
-                <div key={String(k)} style={{ background: "var(--bg-2)", padding: "6px 8px", borderRadius: 6, textAlign: "center" }}>
-                  <div className="mut" style={{ fontSize: 10 }}>{k}</div>
-                  <div style={{ fontWeight: 800, marginTop: 2 }}>{String(v ?? "—")}</div>
+                <div key={String(k)} className="stat-tile">
+                  <div className="mut" style={{ fontSize: 11 }}>{k}</div>
+                  <div style={{ fontWeight: 800, fontSize: 14, marginTop: 2 }}>{String(v ?? "—")}</div>
                 </div>
               ))}
             </div>
@@ -53,12 +56,12 @@ export function OptionsWorkspace({ D, S, gates, pos30Act }: OptionsWorkspaceProp
                 {D.chain.ladder.map((r: any) => (
                   <tr
                     key={r.strike}
-                    style={r.strike === D.chain?.atm ? { background: "var(--accent-dim)", fontWeight: 800 } : undefined}
+                    style={r.strike === D.chain?.atm ? { background: "var(--accent-dim)", fontWeight: 750 } : undefined}
                   >
                     <td className="r">{Math.round((r.ce_oi || 0) / 1000)}k</td>
-                    <td className="r up">{r.ce_ltp ? r.ce_ltp.toFixed(1) : "—"}</td>
-                    <td>{r.strike}</td>
-                    <td className="r down">{r.pe_ltp ? r.pe_ltp.toFixed(1) : "—"}</td>
+                    <td className="r up" style={{ fontWeight: 650 }}>{r.ce_ltp ? r.ce_ltp.toFixed(1) : "—"}</td>
+                    <td className="mono">{r.strike}</td>
+                    <td className="r down" style={{ fontWeight: 650 }}>{r.pe_ltp ? r.pe_ltp.toFixed(1) : "—"}</td>
                     <td className="r">{Math.round((r.pe_oi || 0) / 1000)}k</td>
                   </tr>
                 ))}
@@ -68,21 +71,24 @@ export function OptionsWorkspace({ D, S, gates, pos30Act }: OptionsWorkspaceProp
             <div className="mut">Live NSE option chain populates automatically during trading hours.</div>
           )}
         </div>
-      </div>
+      </section>
 
-      <div className="card">
+      <section className="card">
         <div className="sec-bar">
-          <span className="sec-title">30-MIN ADVISOR &amp; 50-STOCK ORDERFLOW</span>
-          <span className="mono mut" style={{ fontSize: 11 }}>
-            {gates.sessionOk ? "✓ 09:20–15:10 Open" : "✗ Locked outside session"}
+          <div>
+            <div className="sec-title">30-Minute Advisor &amp; Orderflow</div>
+            <div className="sec-sub">Multi-indicator checklist &amp; 50-stock cash/futures breadth</div>
+          </div>
+          <span className={`chip ${gates.sessionOk ? "ok" : ""}`}>
+            {gates.sessionOk ? "✓ 09:20–15:10 Open" : "Outside session"}
           </span>
         </div>
         <div className="card-body">
           {S?.option ? (
-            <div style={{ marginBottom: 14 }}>
+            <div style={{ marginBottom: 16 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <strong>
-                  30-Min:{" "}
+                <strong style={{ fontSize: 14 }}>
+                  30-Min View:{" "}
                   {isNoEdgeProbability(Math.round(S.option.prob * 100), 3)
                     ? `No edge (${Math.round(S.option.prob * 100)}%)`
                     : `${S.option.lean} (${Math.round(S.option.prob * 100)}%)`}
@@ -91,21 +97,21 @@ export function OptionsWorkspace({ D, S, gates, pos30Act }: OptionsWorkspaceProp
               </div>
               <div className="mut" style={{ marginTop: 4 }}>{S.option.strength}</div>
               {S.position ? (
-                <div className="pos-box mono">
+                <div className="pos-box tabular" style={{ marginTop: 10 }}>
                   <div style={{ display: "flex", justifyContent: "space-between" }}>
                     <strong>30m {S.position.side} × {S.position.lots || 1}L: {S.position.action}</strong>
                     <span>{S.position.time_left_min}m left</span>
                   </div>
                   <button
                     className="btn warn-btn"
-                    style={{ width: "100%", marginTop: 8 }}
+                    style={{ width: "100%", marginTop: 10 }}
                     onClick={() => void pos30Act({ action: "close" })}
                   >
                     Close 30m Paper Position
                   </button>
                 </div>
               ) : (
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginTop: 10 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginTop: 12 }}>
                   <button
                     className="btn call-btn"
                     disabled={!gates.sessionOk || !gates.feedOk}
@@ -127,12 +133,12 @@ export function OptionsWorkspace({ D, S, gates, pos30Act }: OptionsWorkspaceProp
             <div className="mut">Loading 30-minute view…</div>
           )}
 
-          <div className="sec-title" style={{ margin: "14px 0 6px" }}>50-STOCK CASH &amp; FUTURES FLOW</div>
-          <div className="mono mut">
-            Verdict: <strong>{D?.flow?.lean?.label || "STANDBY"}</strong> · Breadth {D?.flow?.adv ?? "—"} ▲ / {D?.flow?.dec ?? "—"} ▼
+          <div className="why-note">
+            <strong style={{ color: "var(--ink)" }}>50-Stock Cash &amp; Futures Flow:</strong>{" "}
+            {D?.flow?.lean?.label || "Standby"} · Breadth {D?.flow?.adv ?? "—"} advancing / {D?.flow?.dec ?? "—"} declining
           </div>
         </div>
-      </div>
+      </section>
     </div>
   );
 }

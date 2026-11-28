@@ -10,14 +10,17 @@ export function SwingWorkspace({ port, dash }: SwingWorkspaceProps) {
   const S = dash?.struct;
   return (
     <div className="grid-2">
-      <div className="card">
+      <section className="card">
         <div className="sec-bar">
-          <span className="sec-title">CROSS-BOOK SHARED RISK &amp; PENDING RESERVATIONS</span>
-          <span className="mono mut" style={{ fontSize: 11 }}>
+          <div>
+            <div className="sec-title">Cross-Book Shared Risk &amp; Reservations</div>
+            <div className="sec-sub">Unified capital ledger across swing, options, scalper &amp; 30m books</div>
+          </div>
+          <span className="chip tabular">
             Reservations: {port?.reservations_count || 0} (₹{Math.round(port?.reserved_risk_rs || 0).toLocaleString("en-IN")})
           </span>
         </div>
-        <div className="card-body mono">
+        <div className="card-body tabular">
           <table>
             <thead>
               <tr>
@@ -33,11 +36,13 @@ export function SwingWorkspace({ port, dash }: SwingWorkspaceProps) {
                 const net = (v.realised_today_rs || 0) + (v.unrealised_rs || 0);
                 return (
                   <tr key={k}>
-                    <td>{k}{v.stale_open_pos ? " (stale P&L zeroed)" : ""}</td>
-                    <td className={v.execution ? "up" : "mut"}>{v.execution ? "EXECUTION" : "RESEARCH"}</td>
+                    <td style={{ fontWeight: 650 }}>{k}{v.stale_open_pos ? " (stale P&L zeroed)" : ""}</td>
+                    <td className={v.execution ? "up" : "mut"} style={{ fontWeight: 650 }}>
+                      {v.execution ? "Execution" : "Research"}
+                    </td>
                     <td className="r">{v.open_count || 0}</td>
                     <td className="r">₹{Math.round(v.open_risk_rs || 0).toLocaleString("en-IN")}</td>
-                    <td className={`r ${pnlCls(net)}`}>{fmtRs(net)}</td>
+                    <td className={`r ${pnlCls(net)}`} style={{ fontWeight: 700 }}>{fmtRs(net)}</td>
                   </tr>
                 );
               })}
@@ -45,8 +50,8 @@ export function SwingWorkspace({ port, dash }: SwingWorkspaceProps) {
           </table>
 
           {(S?.global || []).length > 0 && (
-            <>
-              <div className="sec-title" style={{ margin: "14px 0 6px" }}>GLOBAL CROSS-ASSET MATRIX</div>
+            <div style={{ marginTop: 18 }}>
+              <div className="sec-title" style={{ marginBottom: 8 }}>Global Cross-Asset Matrix</div>
               <table>
                 <thead>
                   <tr><th>Asset</th><th className="r">30m</th><th className="r">24h</th><th className="r">Last</th></tr>
@@ -54,25 +59,28 @@ export function SwingWorkspace({ port, dash }: SwingWorkspaceProps) {
                 <tbody>
                   {(S?.global || []).slice(0, 6).map((g: any) => (
                     <tr key={g.name}>
-                      <td>{g.name}</td>
+                      <td style={{ fontWeight: 600 }}>{g.name}</td>
                       <td className={`r ${pnlCls(g.m30)}`}>{fmtSgn(g.m30, 1)}%</td>
                       <td className={`r ${pnlCls(g.m24)}`}>{g.m24 === null ? "—" : `${fmtSgn(g.m24, 1)}%`}</td>
-                      <td className="r mut">{g.last}</td>
+                      <td className="r mut mono">{g.last}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
-            </>
+            </div>
           )}
         </div>
-      </div>
+      </section>
 
-      <div className="card">
+      <section className="card">
         <div className="sec-bar">
-          <span className="sec-title">SWING BOT POSITIONS, TRADES &amp; WIRE</span>
-          <span className="mono mut" style={{ fontSize: 11 }}>{dash?.bot_owner || "—"}</span>
+          <div>
+            <div className="sec-title">Swing Positions &amp; Financial Wire</div>
+            <div className="sec-sub">Active Nifty 50 swing holdings &amp; curated 6-hour market headlines</div>
+          </div>
+          <span className="chip">{dash?.bot_owner || "Idle"}</span>
         </div>
-        <div className="card-body mono">
+        <div className="card-body tabular">
           {(dash?.bot?.positions || []).length === 0 && (dash?.bot?.options || []).length === 0 ? (
             <div className="mut">No open swing stock or option positions.</div>
           ) : (
@@ -89,7 +97,7 @@ export function SwingWorkspace({ port, dash }: SwingWorkspaceProps) {
               <tbody>
                 {(dash?.bot?.positions || []).map((p: any) => (
                   <tr key={p.symbol}>
-                    <td>{p.symbol}</td>
+                    <td style={{ fontWeight: 700 }}>{p.symbol}</td>
                     <td className="r">{p.qty}</td>
                     <td className="r">{p.entry}</td>
                     <td className="r">{p.stop}</td>
@@ -98,7 +106,7 @@ export function SwingWorkspace({ port, dash }: SwingWorkspaceProps) {
                 ))}
                 {(dash?.bot?.options || []).map((o: any) => (
                   <tr key={o.name}>
-                    <td>{o.name}</td>
+                    <td style={{ fontWeight: 700 }}>{o.name}</td>
                     <td className="r">{o.qty}</td>
                     <td className="r">{o.entry}</td>
                     <td className="r">{o.stop}</td>
@@ -110,20 +118,20 @@ export function SwingWorkspace({ port, dash }: SwingWorkspaceProps) {
           )}
 
           {(S?.news?.items || []).length > 0 && (
-            <>
-              <div className="sec-title" style={{ margin: "14px 0 6px" }}>UNIFIED 6-HOUR FINANCIAL WIRE</div>
+            <div style={{ marginTop: 18 }}>
+              <div className="sec-title" style={{ marginBottom: 8 }}>6-Hour Financial Wire</div>
               {(S?.news?.items || []).slice(0, 6).map((item: any, idx: number) => (
-                <div key={idx} style={{ padding: "5px 0", borderBottom: "1px solid var(--border)", fontSize: 11.5 }}>
+                <div key={idx} style={{ padding: "7px 0", borderBottom: "1px solid var(--border)", fontSize: 12.5 }}>
                   <span className={`chip ${item.side === "CALL" ? "ok" : item.side === "PUT" ? "bad" : ""}`}>
                     {item.side}
                   </span>
                   <span>{item.title}</span>
                 </div>
               ))}
-            </>
+            </div>
           )}
         </div>
-      </div>
+      </section>
     </div>
   );
 }
