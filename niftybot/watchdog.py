@@ -93,7 +93,8 @@ def resume_bot_watchdog(respawn_fn: Optional[Callable[[], Any]] = None) -> Dict[
     use_respawn = respawn_fn or spawn_bot_process
     _BOT_WATCH_STATE.update(restarts=[], halted=False)
     try:
-        ExecDB().event("-", "WATCHDOG_RESUMED", "manual watchdog resume requested")
+        with ExecDB() as db:
+            db.event("-", "WATCHDOG_RESUMED", "manual watchdog resume requested")
     except Exception as e:
         log.warning("Could not record WATCHDOG_RESUMED event: %s", e)
     spawned_pid = None
@@ -142,7 +143,8 @@ def handle_bot_watchdog_tick(
                 )
                 send_alert(msg_halt, "CRITICAL")
                 try:
-                    ExecDB().event("-", "WATCHDOG_HALTED", f"restarts={len(recent)} reason={reason_tag}")
+                    with ExecDB() as db:
+                        db.event("-", "WATCHDOG_HALTED", f"restarts={len(recent)} reason={reason_tag}")
                 except Exception as e:
                     log.warning("Could not record watchdog halt event: %s", e)
                 d_mod._dash_set(bot_owner="HALTED by watchdog (3 restarts in 5m)", stale=True)
@@ -194,7 +196,8 @@ def handle_bot_watchdog_tick(
                 msg = f"WATCHDOG CRITICAL: order bot (pid={pid}, mode={mode}) heartbeat stalled for {lag:.0f}s"
                 send_alert(msg, "CRITICAL")
                 try:
-                    ExecDB().event("-", "WATCHDOG_STALE_HEARTBEAT", f"pid={pid} mode={mode} lag={lag:.0f}s")
+                    with ExecDB() as db:
+                        db.event("-", "WATCHDOG_STALE_HEARTBEAT", f"pid={pid} mode={mode} lag={lag:.0f}s")
                 except Exception as e:
                     log.warning("Could not record watchdog audit event: %s", e)
                 d_mod._dash_set(bot_owner=f"STALLED ({lag:.0f}s lag, pid {pid}) - watchdog intervening", stale=True)

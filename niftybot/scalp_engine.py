@@ -34,6 +34,7 @@ from .context_filter import (
     manage_scalp_tick,
     persist_closed_scalp,
     resolve_context_filter_mode,
+    rotate_csv_if_oversized,
     s1_text,  # noqa: F401
 )
 from .execdb import ExecDB
@@ -486,12 +487,14 @@ class ScalpPaper:
 
 def s1_log(R: dict, model_id: str):
     """Every confirmed reading, written before its outcome is known (compare later with history_1m)."""
-    row = {"time": datetime.now(IST).strftime("%Y-%m-%d ") + R["bar"], "price": R["price"], "regime": R["regime"],
+    now_dt = datetime.now(IST)
+    row = {"time": now_dt.strftime("%Y-%m-%d ") + R["bar"], "price": R["price"], "regime": R["regime"],
            "p_up_1m": R["next1"]["p_up"], "p_call": R["sides"]["CALL"]["p_win"], "p_put": R["sides"]["PUT"]["p_win"],
            "ev_call": R["sides"]["CALL"]["ev"], "ev_put": R["sides"]["PUT"]["ev"], "signal": R["signal"],
            "target_pts": R["setup"]["target_pts"], "stop_pts": R["setup"]["stop_pts"], "hold": R["setup"]["hold"],
            "cost_pts": R["cost_pts"], "model": model_id}
     try:
+        rotate_csv_if_oversized(S1_LOG_FILE, now_dt)
         pd.DataFrame([row]).to_csv(S1_LOG_FILE, mode="a", header=not S1_LOG_FILE.exists(), index=False)
     except Exception as e:
         log.info("scalp log write failed: %s", e)

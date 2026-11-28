@@ -108,11 +108,20 @@ class ExecDB:
             self.con.execute("INSERT OR REPLACE INTO meta VALUES('schema_version', ?)", (str(SCHEMA_VERSION),))
             self.event("-", "SCHEMA_MIGRATED", f"{ver} -> {SCHEMA_VERSION}")
 
-    def __del__(self):
+    def close(self) -> None:
         try:
             self.con.close()
         except Exception as e:
-            log.debug("ExecDB close during GC failed: %s", e)
+            log.debug("ExecDB close failed: %s", e)
+
+    def __enter__(self) -> ExecDB:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def __del__(self):
+        self.close()
 
     @staticmethod
     def _now():

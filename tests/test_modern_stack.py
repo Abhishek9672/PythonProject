@@ -107,6 +107,32 @@ class TestModernStackUpgrade(unittest.TestCase):
         self.assertIn("vwap", bars[0])
         self.assertIn("ema20", bars[0])
 
+        # Verify naive IST timestamps in NSEI.csv produce identical IST chart epochs (no +5h30m double-offset)
+        idx_naive = pd.date_range("2026-11-26 09:15:00", periods=5, freq="1min")
+        pd.DataFrame({
+            "Open": 25000.0, "High": 25010.0, "Low": 24995.0, "Close": 25005.0, "Volume": 500,
+        }, index=idx_naive).to_csv(b.HIST1_DIR / "NSEI.csv")
+        lake.sync_all(force=True)
+        naive_bars = lake.query_bars(tf="1m", limit=10)
+        expected_t0 = int(datetime(2026, 11, 26, 9, 15, tzinfo=b.IST).timestamp()) + 19800
+        self.assertEqual(naive_bars[0]["label"], "09:15")
+        self.assertEqual(naive_bars[0]["time"], expected_t0)
+
+        # Verify ExecDB context manager closes SQLite connection deterministically
+        import sqlite3
+
+        with b.ExecDB(b.DB_FILE) as db:
+            db.event("-", "CTX_TEST", "ok")
+        with self.assertRaises(sqlite3.ProgrammingError):
+            db.con.execute("SELECT 1")
+
+        # Verify rotate_csv_if_oversized rotates scalp_log.csv cleanly
+        b.S1_LOG_FILE.write_text("time,price\n2026-11-26 09:16,25000\n" * 40)
+        arch = b.rotate_csv_if_oversized(b.S1_LOG_FILE, datetime(2026, 11, 26, 10, 0, tzinfo=b.IST), max_bytes=100)
+        self.assertIsNotNone(arch)
+        self.assertTrue(arch.exists())
+        self.assertFalse(b.S1_LOG_FILE.exists())
+
     def test_apscheduler_registers_and_runs_coalesced_jobs(self) -> None:
         sched = TradingScheduler()
         sched.configure_dashboard_jobs(

@@ -83,23 +83,28 @@ class ParquetLakehouse:
                 ("swing_trades", Path(nb.TRADE_LOG)),
                 ("scalp_blocked", Path(nb.S1_BLOCKED_FILE)),
             ]
-            for name, src_path in ledger_sources:
-                dst = self.root / f"{name}.parquet"
-                if src_path.exists() and (force or _needs_sync(src_path, dst)):
-                    try:
-                        df = pd.read_csv(src_path)
-                        _atomic_write_parquet(df, dst)
-                        counts[name] = len(df)
-                    except Exception as exc:
-                        log.warning("Parquet sync skipped for %s (%s): %s", name, src_path, exc)
-                elif dst.exists():
-                    try:
-                        con = duckdb.connect(":memory:")
-                        row_n = con.execute("SELECT COUNT(*) FROM read_parquet(?)", [str(dst)]).fetchone()
-                        counts[name] = int(row_n[0]) if row_n else 0
-                        con.close()
-                    except Exception as exc:
-                        log.debug("Parquet count failed for %s: %s", dst, exc)
+            con: Optional[duckdb.DuckDBPyConnection] = None
+            try:
+                for name, src_path in ledger_sources:
+                    dst = self.root / f"{name}.parquet"
+                    if src_path.exists() and (force or _needs_sync(src_path, dst)):
+                        try:
+                            df = pd.read_csv(src_path)
+                            _atomic_write_parquet(df, dst)
+                            counts[name] = len(df)
+                        except Exception as exc:
+                            log.warning("Parquet sync skipped for %s (%s): %s", name, src_path, exc)
+                    elif dst.exists():
+                        try:
+                            if con is None:
+                                con = duckdb.connect(":memory:")
+                            row_n = con.execute("SELECT COUNT(*) FROM read_parquet(?)", [str(dst)]).fetchone()
+                            counts[name] = int(row_n[0]) if row_n else 0
+                        except Exception as exc:
+                            log.debug("Parquet count failed for %s: %s", dst, exc)
+            finally:
+                if con is not None:
+                    con.close()
 
             # 2) Nifty 1m and 5m candle histories -> Parquet
             for tf_name, folder in (("nifty_1m", Path(nb.HIST1_DIR)), ("nifty_5m", Path(nb.HIST5_DIR))):
@@ -176,7 +181,8 @@ class ParquetLakehouse:
                 return out_5m
 
         # Fallback: query Parquet lakehouse directly with DuckDB
-        self.sync_all(force=False)
+        if time.time() - self._last_sync_ts > 5.0:
+            self.sync_all(force=False)
         pq_file = self.root / f"nifty_{tf_norm}.parquet"
         if not pq_file.exists():
             return []
@@ -206,10 +212,11 @@ class ParquetLakehouse:
         bars_out: List[Dict[str, Any]] = []
         for idx_i, r in q_df.iterrows():
             t_obj = ts_parsed.loc[idx_i]
-            unix_s = int(t_obj.timestamp()) + 19800
+            dt_ist = t_obj.tz_localize(_cfg.IST) if t_obj.tzinfo is None else t_obj.tz_convert(_cfg.IST)
+            unix_s = int(dt_ist.timestamp()) + 19800
             bars_out.append({
                 "time": unix_s,
-                "label": t_obj.strftime("%H:%M"),
+                "label": dt_ist.strftime("%H:%M"),
                 "open": round(float(r["open"]), 2),
                 "high": round(float(r["high"]), 2),
                 "low": round(float(r["low"]), 2),

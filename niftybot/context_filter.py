@@ -837,6 +837,31 @@ def manage_scalp_tick(
     return None, net_rs, opt_pts
 
 
+S1_LOG_MAX_BYTES = 5 * 1024 * 1024  # 5 MB cap before rotating scalp_log.csv to scalp_log_YYYY-MM.csv
+
+
+def rotate_csv_if_oversized(path: Path, now: datetime, max_bytes: int = S1_LOG_MAX_BYTES) -> Optional[Path]:
+    """Rotate `scalp_log.csv` atomically when it exceeds `max_bytes` so bar logging stays bounded."""
+    try:
+        if not path.exists() or path.stat().st_size < max_bytes:
+            return None
+        archive = path.with_name(f"{path.stem}_{now.strftime('%Y-%m')}.csv")
+        if archive.exists():
+            old_df = pd.read_csv(archive)
+            cur_df = pd.read_csv(path)
+            merged = pd.concat([old_df, cur_df], ignore_index=True)
+            tmp = archive.with_name(f".{archive.name}.{os.getpid()}.tmp")
+            merged.to_csv(tmp, index=False)
+            os.replace(tmp, archive)
+            path.unlink(missing_ok=True)
+        else:
+            os.replace(path, archive)
+        return archive
+    except Exception as exc:
+        log.debug("CSV log rotation skipped for %s: %s", path, exc)
+        return None
+
+
 def persist_closed_scalp(
     row: Dict[str, Any],
     closed_pos: Dict[str, Any],

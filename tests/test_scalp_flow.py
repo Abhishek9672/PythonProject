@@ -392,7 +392,7 @@ class TestMeasuredCost(Base):
         self.assertEqual(list(d.columns), b.OC_COLS)
         self.assertEqual(d["iv_chg"].tolist(), ["", "0.01"])
         b.oc_record({"cost_pts": 1.6, "time": "10:00:00"}, dt.date(2026, 11, 26))
-        self.assertEqual(open(p).readline().strip().split(","), b.OC_COLS)
+        self.assertEqual(p.read_text().splitlines()[0].strip().split(","), b.OC_COLS)
         self.assertEqual(len(b.oc_read(p)), 3)
 
     def test_cost_from_recorded_spreads(self):
@@ -458,7 +458,7 @@ class TestScalpAccount(Base):
         P.open({"signal": "WAIT", "shadow": True, "best": "CALL", "price": 25800.0, "cost_pts": 2.0, "regime": "UP",
                 "ev_best": 0.5, "setup": {"hold": 5, "target_pts": 30.0, "stop_pts": 20.0}}, now, premium=200.0)
         P.on_tick(25780.0, now + dt.timedelta(minutes=1))
-        self.assertEqual(open(b.S1_TRADES_FILE).readline().strip().split(","), b.ScalpPaper.COLS)
+        self.assertEqual(b.S1_TRADES_FILE.read_text().splitlines()[0].strip().split(","), b.ScalpPaper.COLS)
         self.assertEqual(b.ScalpPaper.today(now.date())["shadow"]["trades"], 3)
 
 
@@ -524,7 +524,7 @@ class TestMoneyFlow(Base):
         W.once(t0 + 5)
         self.assertIn("identifier=", calls[-1])                         # small reply after the first look
         p = b.FLOW_DIR / "2026-11-26.csv"
-        self.assertEqual(open(p).readline().strip().split(","), b.FLOW_COLS)
+        self.assertEqual(p.read_text().splitlines()[0].strip().split(","), b.FLOW_COLS)
         self.assertEqual(len(pd.read_csv(p)), 2)
         self.assertEqual(W.public()["recorded_days"], 1)
 

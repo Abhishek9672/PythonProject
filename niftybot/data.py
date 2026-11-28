@@ -102,7 +102,8 @@ class DataFeed:
                         df = self.history(f"{alt}.NS", period)
                         if len(df) > 0:
                             break
-                    except Exception:
+                    except Exception as exc_alt:
+                        log.debug("Historical alias %s.NS unavailable for %s: %s", alt, n, exc_alt)
                         continue
             if len(df) > 0:
                 df.index = pd.to_datetime(df.index).tz_localize(None)
@@ -285,7 +286,8 @@ class DataFeed:
                 S = float(str(row["Future Index Short"]).replace(",", ""))
                 self.mark("NSE participant OI", True, d)
                 return L / (L + S) * 100, d
-            except Exception:
+            except Exception as exc_oi:
+                log.debug("NSE participant OI fetch skipped for %s: %s", d, exc_oi)
                 continue
         log.warning("FII futures positioning unavailable")
         self.mark("NSE participant OI", False, err="no file in last 8 days")
@@ -337,7 +339,8 @@ class DataFeed:
                     row[f"{side}_chg_oi"] = g(x, "changeinOpenInterest", "changeInOpenInterest")
                     row[f"{side}_iv"] = g(x, "impliedVolatility", "iv")
                 rows.append(row)
-            except Exception:
+            except Exception as exc_oc:
+                log.debug("Malformed NSE option-chain row skipped: %s", exc_oc)
                 continue
         if not rows:
             return None
@@ -388,7 +391,8 @@ class DataFeed:
                     continue
                 try:
                     d = datetime.strptime(str(r.get("date")), "%d-%b-%Y").date()
-                except ValueError:
+                except ValueError as exc_dt:
+                    log.debug("Board meeting date parse skipped (%r): %s", r.get("date"), exc_dt)
                     continue
                 out.setdefault(str(r.get("symbol", "")).upper(), []).append(d)
             self.mark("NSE results calendar", True, f"{sum(len(v) for v in out.values())} meetings")
