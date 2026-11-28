@@ -37,6 +37,11 @@ jobs:
             niftybot/config.py \
             niftybot/logs.py \
             niftybot/indicators.py \
+            niftybot/signals.py \
+            niftybot/sizing.py \
+            niftybot/options.py \
+            niftybot/execdb.py \
+            niftybot/brokers.py \
             niftybot/state.py \
             niftybot/engine_ops.py \
             niftybot/engine.py \

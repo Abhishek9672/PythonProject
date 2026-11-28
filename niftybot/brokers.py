@@ -1,17 +1,21 @@
-"""Paper, Angel One and Zerodha brokers.
-
-Part of the niftybot package - every module sees every name, exactly as when this
-was one file (see niftybot/__init__.py)."""
+"""Paper, Angel One and Zerodha brokers."""
 from __future__ import annotations
 
-from .config import *  # noqa: F401,F403
-from .logs import *  # noqa: F401,F403
-from .indicators import *  # noqa: F401,F403
-from .data import *  # noqa: F401,F403
-from .signals import *  # noqa: F401,F403
-from .options import *  # noqa: F401,F403
-from .sizing import *  # noqa: F401,F403
-from .execdb import *  # noqa: F401,F403
+import os
+import sys
+import time
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING
+
+import pandas as pd
+
+from .config import CFG, IST, today_ist, trade_costs
+from .execdb import ExecDB, HoldingsUnavailable, OrderStatusUnknown, PendingExit
+from .logs import log
+from .sizing import load_instruments
+
+if TYPE_CHECKING:
+    from .state import Position
 
 
 # ---------------------------------------------------------------------------
@@ -141,7 +145,7 @@ class LiveOrders:
                 if not book_ok:   # outcome unknown -> NEVER resubmit
                     db.update(oid, status="UNKNOWN",
                               note="submit failed and order book unreachable - not resubmitted")
-                    raise OrderStatusUnknown(f"{side} {symbol}: status unknown - check the broker app")
+                    raise OrderStatusUnknown(f"{side} {symbol}: status unknown - check the broker app") from e
                 time.sleep(2 ** attempt)   # book reachable and order absent -> safe to retry
         if not boid:
             db.update(oid, status="FAILED", note="not accepted after 3 attempts (verified absent)")
@@ -159,7 +163,7 @@ class LiveOrders:
                 db.event(oid, "STATUS_ERROR", e)
                 if misses >= 5:
                     db.update(oid, status="UNKNOWN", note=f"status unreadable: {e}")
-                    raise OrderStatusUnknown(f"{side} {symbol}: status unknown - check the broker app")
+                    raise OrderStatusUnknown(f"{side} {symbol}: status unknown - check the broker app") from e
                 time.sleep(2)
                 continue
             if st == "complete":
@@ -227,8 +231,8 @@ class AngelOneBroker(LiveOrders):
 
     def __init__(self):
         try:
-            from SmartApi import SmartConnect
             import pyotp
+            from SmartApi import SmartConnect
         except ImportError:
             sys.exit("Angel One libraries missing. Run:  pip install -r requirements.txt")
         self._SmartConnect, self._pyotp = SmartConnect, pyotp
@@ -263,6 +267,8 @@ class AngelOneBroker(LiveOrders):
 
     # ---- session ------------------------------------------------------------
     def login(self):
+        from .history5m import angel_totp
+
         self.api = self._SmartConnect(api_key=self.env["ANGEL_API_KEY"])
         try:
             totp = angel_totp(self.env["ANGEL_TOTP_SECRET"])
@@ -743,9 +749,6 @@ class ZerodhaBroker(LiveOrders):
 
     def daily_candles(self, symbol: str, days: int = 450):
         raise RuntimeError("Zerodha historical data needs a separate subscription - not used")
-
-    def gtt_states(self, pos: "Position") -> list[str]:
-        return [str(self.k.get_gtt(pos.gtt_id).get("status", "")).upper()] if pos.gtt_id else []
 
     def open_orders(self) -> list[dict]:
         return [{"id": str(o["order_id"]), "symbol": o["tradingsymbol"], "side": o["transaction_type"],
