@@ -20,9 +20,9 @@ Paper trading with ₹1,00,000 by default. Live trading uses Angel One. Not inve
 
 <!-- AUTO-DOC:START -->
 ### Live Code & Validation Snapshot (Auto-Synced by `python nifty50_bot.py docs`)
-- **Scalper Version & Config Fingerprint**: `s1-v3` (`s1-v3:production:4256fc6:82ec86c231`) · Mode: `PAPER SIMULATION`
+- **Scalper Version & Config Fingerprint**: `s1-v3` (`s1-v3:production:792ed41:4deeebcc79`) · Mode: `PAPER SIMULATION`
 - **Modern Tech Stack**: `FastAPI` + `Pydantic v2` + `APScheduler` + `DuckDB/Parquet` + `React/TypeScript/Vite` (`Lightweight Charts` + `TanStack Query`) + `Docker/systemd`
-- **Causal 1m Inputs & Automated Tests**: `68` features · `288` unit & integration tests
+- **Causal 1m Inputs & Automated Tests**: `68` features · `292` unit & integration tests
 - **Purged Walk-Forward (`1209`d, Purge `30` bars, Embargo `1`d)**: Selection `328` tr (`+2.30p`, PF `1.19`) · Untouched Holdout `14` tr (`64.3%` win, **`+9.24p`**, **PF `3.73`**)
 - **Selection-Bias Audit (`49` trials)**: Deflated Sharpe `DSR = 0.424` · `PBO = 45.5%` · Holdout 95% Block-Bootstrap CI `[-4.83, 20.47]p` (`P(>0) = 0.895`)
 - **Canonical Full Specification**: [docs/SYSTEM_SPEC.md](docs/SYSTEM_SPEC.md)
@@ -122,7 +122,7 @@ python nifty50_bot.py scan                   # today's score, safety checklist, 
 | `python nifty50_bot.py history-volume --years 5` | Downloads 5-min or `--minutes 1` candles with volume for the 15 heaviest Nifty stocks into `data/history_vol/` |
 | `python nifty50_bot.py volume-test` | Tests on unseen days whether 15-stock price-volume inputs add proven edge (`--minutes 1` for 1m flow) |
 | `python nifty50_bot.py flow-test` | Tests recorded 5-second live money flow (`data/flow/`) once 15+ trading days are collected |
-| `python -m unittest discover -s tests -v` | Runs all **288** offline automated unit & integration tests |
+| `python -m unittest discover -s tests -v` | Runs all **292** offline automated unit & integration tests |
 
 ## Daily schedule (automatic on Mac)
 - **9:05 AM, Mon–Fri:** the bot starts by itself and runs the pre-market checks. On NSE holidays it exits; it uses NSE's official holiday list.
