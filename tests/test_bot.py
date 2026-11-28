@@ -874,6 +874,57 @@ class TestRound3(Base):
         self.assertFalse(b.member_on(m, set(), "BSE", dt.date(2026, 9, 1)))
         self.assertIn("UPL", b.backtest_universe(["ABC"]))
 
+    def test_nifty50_membership_exact_50_every_date_2016_to_2026(self):
+        real_csv = (ROOT / "config" / "nifty50_membership.csv").read_text()
+        self.assertEqual(real_csv.strip(), b.DEFAULT_MEMBERSHIP.strip(),
+                         "config/nifty50_membership.csv and DEFAULT_MEMBERSHIP must stay identical")
+        b.MEMBERSHIP_FILE.write_text(real_csv)
+        m = b.load_membership()
+        cur = set(b.NIFTY50_FALLBACK)
+        self.assertEqual(len(cur), 50)
+        univ = sorted(cur | set(m["symbol"]))
+        for sym in univ:
+            self.assertIn(sym, b.NIFTY50_SECTORS, f"Missing sector mapping for historical/current member {sym}")
+
+        bad_dates = []
+        d = dt.date(2016, 1, 1)
+        end_d = dt.date(2026, 12, 31)
+        while d <= end_d:
+            members = [s for s in univ if b.member_on(m, cur, s, d)]
+            if len(members) != 50:
+                bad_dates.append((d.isoformat(), len(members)))
+            d += dt.timedelta(days=1)
+        self.assertEqual(bad_dates, [], f"Expected exact 50 Nifty 50 members on every date, got: {bad_dates[:10]}")
+
+        # Spot-check key historical rebalance & corporate-action dates flagged in review
+        def members_set(iso_day: str) -> set[str]:
+            return {s for s in univ if b.member_on(m, cur, s, dt.date.fromisoformat(iso_day))}
+
+        m_2017_06 = members_set("2017-06-15")
+        self.assertIn("VEDL", m_2017_06)
+        self.assertNotIn("GRASIM", m_2017_06)
+        self.assertNotIn("TATAMTRDVR", m_2017_06)
+
+        m_2018_04 = members_set("2018-04-02")
+        self.assertIn("GRASIM", m_2018_04)
+        self.assertIn("BAJAJFINSV", m_2018_04)
+        self.assertIn("TITAN", m_2018_04)
+        self.assertNotIn("BOSCHLTD", m_2018_04)
+
+        m_2020_11 = members_set("2020-11-15")
+        self.assertEqual(len(m_2020_11), 50)
+        self.assertIn("DIVISLAB", m_2020_11)
+        self.assertIn("SBILIFE", m_2020_11)
+        self.assertNotIn("INDUSTOWER", m_2020_11)
+        self.assertNotIn("ZEEL", m_2020_11)
+
+        m_2026_10 = members_set("2026-10-01")
+        self.assertEqual(m_2026_10, cur)
+        self.assertIn("BSE", m_2026_10)
+        self.assertIn("TMPV", m_2026_10)
+        self.assertIn("ETERNAL", m_2026_10)
+        self.assertNotIn("WIPRO", m_2026_10)
+
     def test_portfolio_backtest_respects_limits(self):
         rng = np.random.default_rng(3)
         idx = pd.bdate_range("2022-01-03", periods=700)

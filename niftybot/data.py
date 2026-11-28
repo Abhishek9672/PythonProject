@@ -69,7 +69,13 @@ class DataFeed:
         return self._cache[key]
 
     def stock(self, name: str, period: str = "2y") -> pd.DataFrame:
-        return self.history(f"{name}.NS", period)
+        last_err = None
+        for cand in (name, *HISTORICAL_SYMBOL_ALIASES.get(name, ())):
+            try:
+                return self.history(f"{cand}.NS", period)
+            except Exception as e:
+                last_err = e
+        raise last_err  # type: ignore[misc]
 
     def bulk_stocks(self, names: list[str], period: str = "2y") -> dict[str, pd.DataFrame]:
         tickers = [f"{n}.NS" for n in names]
@@ -90,6 +96,14 @@ class DataFeed:
                 df = raw[t][["Open", "High", "Low", "Close", "Volume"]].dropna()
             except KeyError:
                 df = pd.DataFrame()
+            if len(df) == 0 and (name_aliases := HISTORICAL_SYMBOL_ALIASES.get(n)):
+                for alt in name_aliases:
+                    try:
+                        df = self.history(f"{alt}.NS", period)
+                        if len(df) > 0:
+                            break
+                    except Exception:
+                        continue
             if len(df) > 0:
                 df.index = pd.to_datetime(df.index).tz_localize(None)
                 out[n] = df

@@ -412,17 +412,35 @@ NIFTY50_SECTORS: dict[str, str] = {
     "HDFCBANK": "Financials", "ICICIBANK": "Financials", "SBIN": "Financials", "KOTAKBANK": "Financials",
     "AXISBANK": "Financials", "BAJFINANCE": "Financials", "BAJAJFINSV": "Financials", "HDFCLIFE": "Financials",
     "SBILIFE": "Financials", "SHRIRAMFIN": "Financials", "JIOFIN": "Financials", "BSE": "Financials",
-    "TCS": "IT", "INFY": "IT", "HCLTECH": "IT", "TECHM": "IT", "WIPRO": "IT",
+    "PNB": "Financials", "BANKBARODA": "Financials", "YESBANK": "Financials", "SAMMAANCAP": "Financials",
+    "HDFC": "Financials", "INDUSINDBK": "Financials",
+    "TCS": "IT", "INFY": "IT", "HCLTECH": "IT", "TECHM": "IT", "WIPRO": "IT", "LTM": "IT", "LTIM": "IT",
     "RELIANCE": "Energy", "ONGC": "Energy", "NTPC": "Energy", "POWERGRID": "Energy", "COALINDIA": "Energy",
+    "CAIRN": "Energy", "IOC": "Energy", "TATAPOWER": "Energy", "HINDPETRO": "Energy", "GAIL": "Energy", "BPCL": "Energy",
     "M&M": "Auto", "MARUTI": "Auto", "BAJAJ-AUTO": "Auto", "EICHERMOT": "Auto", "TMPV": "Auto", "TATAMOTORS": "Auto",
+    "BOSCHLTD": "Auto", "HEROMOTOCO": "Auto",
     "HINDUNILVR": "Consumer", "ITC": "Consumer", "NESTLEIND": "Consumer", "TATACONSUM": "Consumer",
     "TITAN": "Consumer", "TRENT": "Consumer", "ASIANPAINT": "Consumer", "ETERNAL": "Consumer",
+    "BRITANNIA": "Consumer", "ZEEL": "Consumer",
     "SUNPHARMA": "Healthcare", "CIPLA": "Healthcare", "DRREDDY": "Healthcare", "APOLLOHOSP": "Healthcare",
-    "MAXHEALTH": "Healthcare",
-    "TATASTEEL": "Metals", "JSWSTEEL": "Metals", "HINDALCO": "Metals",
+    "MAXHEALTH": "Healthcare", "AUROPHARMA": "Healthcare", "LUPIN": "Healthcare", "DIVISLAB": "Healthcare",
+    "TATASTEEL": "Metals", "JSWSTEEL": "Metals", "HINDALCO": "Metals", "VEDL": "Metals",
     "LT": "Industrials", "BEL": "Industrials", "ADANIENT": "Industrials", "ADANIPORTS": "Industrials",
-    "ULTRACEMCO": "Materials", "GRASIM": "Materials",
-    "BHARTIARTL": "Telecom", "INDIGO": "Transport",
+    "BHEL": "Industrials",
+    "ULTRACEMCO": "Materials", "GRASIM": "Materials", "ACC": "Materials", "AMBUJACEM": "Materials",
+    "SHREECEM": "Materials", "UPL": "Materials",
+    "BHARTIARTL": "Telecom", "INDUSTOWER": "Telecom", "IDEA": "Telecom",
+    "INDIGO": "Transport",
+}
+
+# Former NSE symbols mapped for historical backtest Yahoo Finance fallback when tickers rename
+HISTORICAL_SYMBOL_ALIASES: dict[str, tuple[str, ...]] = {
+    "TMPV": ("TATAMOTORS",),
+    "ETERNAL": ("ZOMATO",),
+    "LTM": ("LTIM",),
+    "SAMMAANCAP": ("IBULHSGFIN",),
+    "INDUSTOWER": ("INFRATEL",),
+    "HINDPETRO": ("HPCL",),
 }
 
 # Nifty 50 constituents. The bot downloads the live list from NSE Indices

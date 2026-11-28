@@ -1,28 +1,39 @@
 symbol,start,end
 # Official NSE Indices semi-annual & ad-hoc Nifty 50 constituent changes (2016-2026)
-# Source: NSE Indices press releases (effective end-Mar / end-Sep + merger/replacement dates).
-# A blank start = member since before 2016; blank end = still a member.
+# Sources: NSE Indices press releases (including Feb 23, 2026: no Mar-2026 changes;
+# Aug 10, 2026: BSE replaces WIPRO effective Sep 30, 2026).
+# Corporate actions & symbol renames mapped to current active NSE/Yahoo tickers:
+#   - TMPV (in NIFTY50_FALLBACK): Tata Motors Passenger Vehicles (demerged CV arm Oct 14, 2025;
+#     symbol renamed TATAMOTORS -> TMPV on Oct 24, 2025; continuous Nifty 50 constituent).
+#   - ETERNAL: entered as ZOMATO on Mar 28, 2025; symbol renamed ZOMATO -> ETERNAL on Apr 9, 2025.
+#   - LTM: entered as LTIM on Jul 13, 2023; symbol renamed LTIM -> LTM on Feb 27, 2026.
+#   - SAMMAANCAP: Indiabulls Housing Finance (IBULHSGFIN), renamed Jul 2024.
+#   - INDUSTOWER: Bharti Infratel (INFRATEL), excluded Sep 25, 2020; merged/renamed Dec 2020.
+#   - TATAMTRDVR (Apr 1, 2016 - Sep 28, 2017) was a secondary DVR share class of existing member
+#     Tata Motors (51st security across the same 50 companies) and is omitted to avoid double-counting.
+# Blank start = member since before 2016-01-01; blank end = current member.
 # Multiple rows for the same symbol represent distinct historical spells in the index.
 CAIRN,,2016-03-31
 PNB,,2016-03-31
 VEDL,,2016-03-31
 VEDL,2017-05-26,2020-07-30
-AUROPHARMA,2016-04-01,2018-03-28
+AUROPHARMA,2016-04-01,2018-04-01
 EICHERMOT,2016-04-01,
-INFRATEL,2016-04-01,2020-11-18
-TATAMTRDVR,2016-04-01,2017-09-28
+INDUSTOWER,2016-04-01,2020-09-24
 BHEL,,2017-03-30
 IDEA,,2017-03-30
-IBULHSGFIN,2017-03-31,2019-09-26
+SAMMAANCAP,2017-03-31,2019-09-26
 IOC,2017-03-31,2022-03-30
+GRASIM,,2017-05-25
+GRASIM,2018-04-02,
 ACC,,2017-09-28
 BANKBARODA,,2017-09-28
 TATAPOWER,,2017-09-28
 BAJFINANCE,2017-09-29,
-HPCL,2017-09-29,2019-03-28
+HINDPETRO,2017-09-29,2019-03-28
 UPL,2017-09-29,2024-03-27
-AMBUJACEM,,2018-03-28
-BOSCHLTD,,2018-03-28
+AMBUJACEM,,2018-04-01
+BOSCHLTD,,2018-04-01
 BAJAJFINSV,2018-04-02,
 TITAN,2018-04-02,
 LUPIN,,2018-09-27
@@ -34,13 +45,13 @@ SHREECEM,2020-03-19,2022-09-29
 HDFCLIFE,2020-07-31,
 ZEEL,,2020-09-24
 SBILIFE,2020-09-25,
-DIVISLAB,2020-09-25,2024-09-27
+DIVISLAB,2020-09-25,2024-09-29
 GAIL,,2021-03-30
 TATACONSUM,2021-03-31,
 APOLLOHOSP,2022-03-31,
 ADANIENT,2022-09-30,
 HDFC,,2023-07-12
-LTIM,2023-07-13,2024-09-27
+LTM,2023-07-13,2024-09-29
 SHRIRAMFIN,2024-03-28,
 BEL,2024-09-30,
 TRENT,2024-09-30,
