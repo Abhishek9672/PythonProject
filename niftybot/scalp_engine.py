@@ -53,7 +53,7 @@ from .governance import (
 )
 from .history5m import HIST1_DIR, hist5_merge
 from .logs import log
-from .optionchain import oc_premium_at
+from .optionchain import oc_last_recorded, oc_premium_at
 from .portfolio_risk import (
     RISK_BUDGET,
     evaluate_strategy_kill_rules,
@@ -83,7 +83,11 @@ from .scalp import (
     s1_reading,
 )
 from .scalp_v4 import (
+    apply_open_position_action,
+    archive_invalid_manual_rows,
+    build_daily_and_recent_summary,
     build_live_related_factor_row,
+    enrich_open_position_status,
     rescore_open_position,
     s1_write_bar_log,
     scalp_trade_breakdown,
@@ -289,26 +293,29 @@ class ScalpPaper:
         self._sync_open_disk(0.0)
 
     def status(self, price: float | None, delta: float = 0.5, now: datetime | None = None,
-               chain_pub: dict | None = None, persist_disk: bool = True) -> dict | None:
+               chain_pub: dict | None = None, persist_disk: bool = True,
+               flow_pub: dict | None = None, vwap: float | None = None) -> dict | None:
         P = self.pos
         if not P:
             return None
+        now_dt = now or datetime.now(IST)
         px = float(price or P["entry"])
         pts = P["sg"] * (px - P["entry"])
         if self.realistic:
-            sim = s1_sim_option_pnl(P, px, now or datetime.now(IST), None, chain_pub)
+            sim = s1_sim_option_pnl(P, px, now_dt, None, chain_pub)
             opt = sim["option_pts"]
         else:
             use_d = float(P.get("delta", delta))
             opt = use_d * pts - P["cost"]
         mfe = max(float(P.get("mfe_pts", 0.0)), pts)
         mae = min(float(P.get("mae_pts", 0.0)), pts)
-        rs_now = round(opt * s1_account()["lot"] * P["lots"], 0)
+        lot_sz = s1_account()["lot"]
+        rs_now = round(opt * lot_sz * P["lots"], 0)
         if persist_disk:
             self._sync_open_disk(rs_now)
         peak_rs = max(float(P.get("peak_net_rs", rs_now)), rs_now)
-        return {k: P[k] for k in ("kind", "side", "entry_time", "entry", "target", "stop", "exit_by",
-                                  "lots", "premium", "used", "risk_rs")} | {
+        base_st = {k: P[k] for k in ("kind", "side", "entry_time", "entry", "target", "stop", "exit_by",
+                                     "lots", "premium", "used", "risk_rs")} | {
             "init_stop": P.get("init_stop", P["stop"]), "trailed": bool(P.get("trailed", False)),
             "rupee_trailed": bool(P.get("rupee_trailed", False)), "peak_net_rs": round(peak_rs, 0),
             "fill_ratio": P.get("fill_ratio", 1.0), "fill_status": P.get("fill_status", "FILLED"),
@@ -317,6 +324,7 @@ class ScalpPaper:
             "mfe_pts": round(mfe, 1), "mae_pts": round(mae, 1),
             "nifty_pts": round(pts, 1), "option_pts": round(opt, 1),
             "rs": rs_now}
+        return enrich_open_position_status(base_st, P, px, now_dt, lot_sz, chain_pub=chain_pub, flow_pub=flow_pub, vwap=vwap)
 
     def _pop_close_transition(
         self, price: float, now: datetime, reason: str = "manual exit",
@@ -499,6 +507,7 @@ class ScalpPaper:
                          "last": rows.iloc[::-1][["side", "entry_time", "exit_time", "reason", "lots", "option_pts",
                                                   "rs", "balance"]].head(15).to_dict("records")}
         out["breakdown"] = scalp_trade_breakdown(exec_valid)
+        out.update(build_daily_and_recent_summary(t, day))
         return out
 
 
@@ -575,23 +584,15 @@ class ScalpEngine:
                     cur_vwap = (self.live_R or self.conf_R or {}).get("vwap")
                     if self.paper.pos is not None:
                         close_tr, open_sync = self.paper.step_tick_in_memory(
-                            float(price),
-                            now_dt_tick,
-                            self._live_delta(self.paper.pos["side"]),
-                            chain_pub=oc_p,
-                            flow_pub=fl_p,
-                            vwap=cur_vwap,
+                            float(price), now_dt_tick, self._live_delta(self.paper.pos["side"]),
+                            chain_pub=oc_p, flow_pub=fl_p, vwap=cur_vwap,
                         )
                         if close_tr is None and self.paper.live_adapter is not None:
                             live_pos_ref = self.paper.pos
                     if self.practice.pos is not None:
                         close_prac_tick, _ = self.practice.step_tick_in_memory(
-                            float(price),
-                            now_dt_tick,
-                            self._live_delta(self.practice.pos["side"]),
-                            chain_pub=oc_p,
-                            flow_pub=fl_p,
-                            vwap=cur_vwap,
+                            float(price), now_dt_tick, self._live_delta(self.practice.pos["side"]),
+                            chain_pub=oc_p, flow_pub=fl_p, vwap=cur_vwap,
                         )
                 if close_tr is not None:
                     self.paper._flush_close_transition(*close_tr)
@@ -709,22 +710,26 @@ class ScalpEngine:
             day_df = d[d.index.date == use_day]
         if not len(day_df):
             return
+        prev_df = d[d.index.date < use_day]
+        prev_close = round(float(prev_df["Close"].iloc[-1]), 2) if len(prev_df) else None
+        day_open = round(float(day_df["Open"].iloc[0]), 2)
         c = day_df["Close"].to_numpy(float)
         h = day_df["High"].to_numpy(float)
         lo = day_df["Low"].to_numpy(float)
         tp = (h + lo + c) / 3.0
         vwap = np.cumsum(tp) / (np.arange(len(tp)) + 1.0)
         e20 = pd.Series(c).ewm(span=20, adjust=False).mean().to_numpy()
+        e50 = pd.Series(c).ewm(span=50, adjust=False).mean().to_numpy()
         n_keep = min(len(day_df), 180)
         td = day_df.iloc[-n_keep:]
-        vwap_tail = vwap[-n_keep:]
-        e20_tail = e20[-n_keep:]
         self.bars_1m_date = str(use_day)
         self.bars_1m = [
             {"t": idx.strftime("%H:%M"), "o": round(float(r.Open), 2), "h": round(float(r.High), 2),
              "l": round(float(r.Low), 2), "c": round(float(r.Close), 2),
-             "vwap": round(float(v), 2), "e20": round(float(e), 2)}
-            for (idx, r), v, e in zip(td.iterrows(), vwap_tail, e20_tail)
+             "vwap": round(float(v), 2), "e20": round(float(e), 2),
+             "regime": "UP" if (float(r.Close) > v and e >= e5) else ("DOWN" if (float(r.Close) < v and e <= e5) else "RANGE"),
+             "day_open": day_open, "prev_close": prev_close}
+            for (idx, r), v, e, e5 in zip(td.iterrows(), vwap[-n_keep:], e20[-n_keep:], e50[-n_keep:])
         ]
 
     def _seed_closed_snapshot(self, now: datetime | None = None):
@@ -986,51 +991,49 @@ class ScalpEngine:
             try:
                 with cross_process_risk_lock():
                     with self.lock:
-                        archived_n = 0
-                        kept_n = 0
-                        arch_path = (
-                            S1_ARCHIVE_FILE
-                            if S1_ARCHIVE_FILE.parent == S1_TRADES_FILE.parent
-                            else S1_TRADES_FILE.with_name(f"{S1_TRADES_FILE.stem}_archive.csv")
+                        archived_n, kept_n, arch_path = archive_invalid_manual_rows(
+                            ScalpPaper.trades, _atomic_write_csv, S1_TRADES_FILE, S1_ARCHIVE_FILE, now
                         )
-                        if S1_TRADES_FILE.exists():
-                            t = ScalpPaper.trades(strict=True)
-                            v_col = pd.to_numeric(t["valid"], errors="coerce").fillna(1).astype(int)
-                            invalid_manual = (t["kind"] == "manual") & (v_col == 0)
-                            to_archive = t[invalid_manual].copy()
-                            kept = t[~invalid_manual].copy()
-                            archived_n = int(len(to_archive))
-                            kept_n = int(len(kept))
-                            if archived_n > 0:
-                                to_archive["archived_at"] = now.isoformat(timespec="seconds")
-                                if arch_path.exists():
-                                    prev_arch = pd.read_csv(arch_path)
-                                    arch_df = pd.concat([prev_arch, to_archive], ignore_index=True)
-                                else:
-                                    arch_df = to_archive
-                                _atomic_write_csv(arch_df, arch_path)
-                                _atomic_write_csv(kept, S1_TRADES_FILE)
                         open_untouched = self.paper.pos is not None
                         self.invalidate_today()
                     with ExecDB(DB_FILE) as db:
-                        db.event(
-                            "-",
-                            "ARCHIVE_INVALID_MANUAL_TRADES",
-                            json.dumps({
-                                "archived_rows": archived_n,
-                                "kept_rows": kept_n,
-                                "archive_file": str(arch_path),
-                                "open_position_untouched": open_untouched,
-                            }),
-                        )
-                    return 200, {
-                        "ok": True,
-                        "archived_rows": archived_n,
-                        "kept_rows": kept_n,
-                        "open_position_untouched": open_untouched,
-                    }
+                        db.event("-", "ARCHIVE_INVALID_MANUAL_TRADES", json.dumps({
+                            "archived_rows": archived_n, "kept_rows": kept_n,
+                            "archive_file": str(arch_path), "open_position_untouched": open_untouched,
+                        }))
+                    return 200, {"ok": True, "archived_rows": archived_n, "kept_rows": kept_n,
+                                 "open_position_untouched": open_untouched}
             except RiskLockTimeoutError as exc:
                 return 409, {"error": str(exc)}
+        if act in ("book_half", "tighten_trail"):
+            partial_row = None
+            pos_ref = None
+            resp: dict = {}
+            with self.lock:
+                if self.paper.pos is None:
+                    return 409, {"error": "no open scalp position"}
+                px = float(self.last_px or self.paper.pos["entry"])
+                oc_pub = self.chain.public() if self.chain is not None else None
+                d_val = self._live_delta(self.paper.pos["side"])
+                if self.paper.realistic:
+                    sim = s1_sim_option_pnl(self.paper.pos, px, now, "book_50pct" if act == "book_half" else None, oc_pub)
+                    opt_p, slip_p = float(sim["option_pts"]), float(sim["slippage_pts"])
+                else:
+                    opt_p = d_val * self.paper.pos["sg"] * (px - self.paper.pos["entry"]) - self.paper.pos["cost"]
+                    slip_p = 0.0
+                partial_row, resp = apply_open_position_action(
+                    act, self.paper.pos, px, now, s1_account()["lot"], opt_p, slip_p
+                )
+                pos_ref = self.paper.pos
+                self.invalidate_today()
+            if partial_row is not None:
+                with self.paper._io_lock:
+                    persist_closed_scalp(partial_row, pos_ref or {}, self.paper.COLS, trades_file=S1_TRADES_FILE)
+            if pos_ref is not None:
+                if self.paper.live_adapter is not None:
+                    self.paper.live_adapter.sync_live_protection(pos_ref)
+                self.paper._sync_open_disk(0.0, force=True)
+            return 200, resp
         if act == "close":
             target_book = str(req.get("book") or "paper")
             close_tr = None
@@ -1259,6 +1262,7 @@ class ScalpEngine:
     def state(self, now: datetime | None = None) -> dict:
         now = now or self.clock_fn()
         oc = self.chain.public() if self.chain is not None else None
+        oc_ui = oc or oc_last_recorded(now)
         fl = self.flow.public() if self.flow is not None else None
         need_chain = bool(self.chain is not None or self.enforce_prod)
         feed_g = s1_feed_gate(now, self.last_tick_ts or None, self.last_tick_src, oc, fl, enforce_chain=need_chain)
@@ -1266,8 +1270,10 @@ class ScalpEngine:
             if self.last_manual_ts > 0 else 0
         port_exp = portfolio_exposure(self, day=now.date())
         ticket_gates = self.build_ticket_gates(now, feed_g=feed_g, port_exp=port_exp, oc_pub=oc)
+        vw_now = (self.live_R or self.conf_R or {}).get("vwap")
+        last_tick_iso = datetime.fromtimestamp(self.last_tick_ts, IST).strftime("%a %H:%M") if self.last_tick_ts > 0 else None
         return {"status": self.status, "model": s1_public(self.M), "signal": self.conf_R, "live": self.live_R,
-                "position": self.paper.status(self.last_px, (self.M or {}).get("delta", 0.5), now, oc),
+                "position": self.paper.status(self.last_px, (self.M or {}).get("delta", 0.5), now, oc, flow_pub=fl, vwap=vw_now),
                 "trail": self.paper.trail, "manual_cooldown_s": cooldown_left,
                 "feed_gate": feed_g, "drift": self.drift.last_eval,
                 "context": self.context_filter.current(now_ts=now.timestamp()),
@@ -1276,13 +1282,14 @@ class ScalpEngine:
                 "ticket_gates": ticket_gates,
                 "config_id": s1_config_fingerprint(self.M),
                 "sent_ms": round(time.time() * 1000.0, 2),
-                "today": self._today_cached(day=now.date()), "skipped": self.paper.last_skip, "chain": oc,
+                "last_tick_label": last_tick_iso,
+                "today": self._today_cached(day=now.date()), "skipped": self.paper.last_skip, "chain": oc_ui,
                 "history_days": s1_days(), "bars_1m": self.bars_1m, "bars_1m_date": self.bars_1m_date,
                 "tape": list(self.tape),
                 "flow": fl,
                 "practice": {"on": S1_PRACTICE["on"], "research_only": True,
                              "check": self.practice_check, "mode": S1_PRACTICE["mode"],
                              "tested": S1_PRACTICE["tested"].get(S1_PRACTICE["mode"], ""),
-                             "position": self.practice.status(self.last_px, (self.M or {}).get("delta", 0.5)),
+                             "position": self.practice.status(self.last_px, (self.M or {}).get("delta", 0.5), now, oc, flow_pub=fl, vwap=vw_now),
                              "skipped": self.practice.last_skip},
                 "open": is_nse_trading_session(now)}

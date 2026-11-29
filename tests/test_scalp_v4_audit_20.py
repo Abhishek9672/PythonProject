@@ -232,3 +232,60 @@ class TestScalpV4TwentyPointFixes(Base):
         self.assertEqual(brk["by_side"]["PUT"]["trades"], 2)
         self.assertEqual(brk["by_regime"]["DOWN"]["net_rs"], 1040.0)
         self.assertEqual(brk["by_exit_reason"]["profit_trail"]["trades"], 1)
+
+    def test_ui_upgrade_news_filter_after_hours_ladder_book_half_and_tighten_trail(self):
+        # 1) News relevance filter rejects non-market human-interest / FDA peptide noise and stays Neutral unless confident
+        self.assertFalse(b.is_market_relevant_headline(
+            "Odisha worker allegedly forced into Russia-Ukraine war, family seeks rescue - The Hindu"
+        ))
+        self.assertEqual(b.news_score(
+            "Odisha worker allegedly forced into Russia-Ukraine war, family seeks rescue - The Hindu"
+        )[0], 0)
+        self.assertFalse(b.is_market_relevant_headline("FDA reviews peptide compounding rules in New York"))
+        self.assertEqual(b.news_score("Sebi weighs separate trading platform for shares of companies eyeing IPOs")[0], 0)
+        self.assertEqual(b.news_score("Sensex, Nifty tumble as crude oil spikes on Iran tension")[0], -1)
+
+        # 2) After-hours recorded option chain builds a 7-strike closing ladder & walls
+        b.oc_record({
+            "expiry": "02-Dec-2026", "expiry_today": False, "spot": 25607.2, "atm": 25600,
+            "ce": 148.5, "pe": 139.0, "atm_iv": 13.4, "straddle": 287.5, "implied_move_pct": 1.12,
+            "pcr": 1.18, "near_call_oi_chg": 95000, "near_put_oi_chg": 210000,
+            "call_wall": 25800, "put_wall": 25400, "spread_pts": 0.6, "time": "15:29:00", "cost_pts": 1.4,
+        })
+        snap = b.oc_last_recorded()
+        self.assertIsNotNone(snap)
+        self.assertEqual(len(snap["ladder"]), 7)
+        self.assertEqual(snap["call_wall"], 25800)
+        self.assertEqual(snap["put_wall"], 25400)
+
+        # 3) Live position enrichment (3-signal reversal meter) + book_half + tighten_trail actions
+        t0 = dt.datetime(2026, 11, 26, 10, 30, 0, tzinfo=IST)
+        eng = b.ScalpEngine(b.DataFeed(), enforce_prod=False, clock_fn=lambda: t0)
+        eng.on_tick(25000.0, "nse", t0.timestamp())
+        eng.paper.pos = {
+            "kind": "manual", "side": "CALL", "sg": 1, "entry_time": "2026-11-26 10:25:00",
+            "entry": 25000.0, "target": 25040.0, "stop": 24980.0, "init_stop": 24980.0,
+            "target_pts": 40.0, "stop_pts": 20.0, "atr_pts": 10.0, "exit_by": "2026-11-26 10:40:00",
+            "hard_exit_by": "2026-11-26 10:48:00", "cost": 1.5, "regime": "UP", "delta": 0.5, "ev": 1.2,
+            "lots": 2, "premium": 120.0, "used": 15600.0, "risk_rs": 1500.0, "valid": 1,
+            "mfe_pts": 18.0, "mae_pts": 0.0, "peak_net_rs": 975.0, "trailed": False, "rupee_trailed": False,
+            "gamma": 0.001, "theta_hr": -4.0, "entry_half_cost_pts": 0.75, "spread_pts": 0.6, "fill_ratio": 1.0,
+        }
+        eng.last_px = 25018.0
+        st_open = eng.state(t0)["position"]
+        self.assertEqual(len(st_open["reversal"]["signals"]), 3)
+        self.assertGreater(st_open["live_bid"], 120.0)
+
+        code_bh, res_bh = eng.action({"action": "book_half"}, now=t0)
+        self.assertEqual(code_bh, 200)
+        self.assertEqual(res_bh["booked_lots"], 1)
+        self.assertEqual(eng.paper.pos["lots"], 1)
+
+        code_tt, res_tt = eng.action({"action": "tighten_trail"}, now=t0)
+        self.assertEqual(code_tt, 200)
+        self.assertGreater(res_tt["stop"], 25000.0)
+        self.assertTrue(eng.paper.pos["scaled_trailed"])
+
+        today_rep = b.ScalpPaper.today(day=t0.date())
+        self.assertEqual(len(today_rep["recent_all"]), 1)
+        self.assertEqual(today_rep["summary_card"]["total_trades"], 1)

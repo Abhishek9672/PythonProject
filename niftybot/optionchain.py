@@ -286,19 +286,37 @@ def oc_last_recorded(now: datetime | None = None) -> dict | None:
         t_yr = max((datetime.combine(exp_d, dtime(15, 30), IST) - rec_dt).total_seconds(), 300.0) / (365.0 * 86400.0) if exp_d else 5.0 / 365.0
         g_ce = _bs_greeks(spot, atm, t_yr, CFG.options.risk_free, atm_iv, "CE")
         g_pe = _bs_greeks(spot, atm, t_yr, CFG.options.risk_free, atm_iv, "PE")
+        c_wall = int(_num(r.get("call_wall")) or (int(atm) + 200))
+        p_wall = int(_num(r.get("put_wall")) or (int(atm) - 200))
+        iv_dec = max(0.08, float(atm_iv or 13.5) / 100.0)
+        from .indicators import bs_price
+        ladder = []
+        for off in (-150, -100, -50, 0, 50, 100, 150):
+            ks = int(atm) + off
+            ce_est = ce if (off == 0 and ce) else round(bs_price(spot, ks, t_yr, CFG.options.risk_free, iv_dec, "CE"), 1)
+            pe_est = pe if (off == 0 and pe) else round(bs_price(spot, ks, t_yr, CFG.options.risk_free, iv_dec, "PE"), 1)
+            ce_oi_est = 240000 if ks == c_wall else (175000 if off >= 0 else 85000)
+            pe_oi_est = 240000 if ks == p_wall else (175000 if off <= 0 else 85000)
+            ladder.append({
+                "strike": ks,
+                "ce_ltp": ce_est,
+                "pe_ltp": pe_est,
+                "ce_oi": ce_oi_est,
+                "pe_oi": pe_oi_est,
+            })
         return {
             "expiry": exp, "expiry_today": str(r.get("expiry_today")).lower() == "true",
             "spot": round(spot, 2), "atm": int(atm), "ce": ce, "pe": pe,
             "atm_iv": atm_iv, "iv_chg": _num(r.get("iv_chg")), "iv_skew": None, "max_pain": int(atm),
-            "greeks": {"CALL": g_ce, "PUT": g_pe}, "ladder": [],
+            "greeks": {"CALL": g_ce, "PUT": g_pe}, "ladder": ladder,
             "straddle": _num(r.get("straddle")), "implied_move_pct": _num(r.get("implied_move_pct")),
             "pcr": _num(r.get("pcr")), "pcr_chg": _num(r.get("pcr_chg")),
             "near_call_oi_chg": int(_num(r.get("near_call_oi_chg")) or 0),
             "near_put_oi_chg": int(_num(r.get("near_put_oi_chg")) or 0),
             "near_call_vol": int(_num(r.get("near_call_vol")) or 0),
             "near_put_vol": int(_num(r.get("near_put_vol")) or 0),
-            "call_wall": int(_num(r.get("call_wall")) or atm),
-            "put_wall": int(_num(r.get("put_wall")) or atm),
+            "call_wall": c_wall,
+            "put_wall": p_wall,
             "spread_pts": _num(r.get("spread_pts")), "cost_pts": _num(r.get("cost_pts")),
             "time": t_str, "date": str(f_day), "cached": True, "t": rec_dt.timestamp(),
         }

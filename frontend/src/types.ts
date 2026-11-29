@@ -3,12 +3,16 @@ export type WorkspaceTab = "trade" | "options" | "swing" | "quant";
 export interface BarPoint {
   time: number;
   label: string;
+  session_date?: string | null;
   open: number;
   high: number;
   low: number;
   close: number;
   vwap?: number | null;
   ema20?: number | null;
+  regime?: string | null;
+  day_open?: number | null;
+  prev_close?: number | null;
 }
 
 export interface BookExposure {
@@ -66,6 +70,9 @@ export interface ScalpReading {
   session_date?: string;
   price: number;
   vwap?: number;
+  orh?: number | null;
+  orl?: number | null;
+  thr?: number;
   atr_pts: number;
   regime: string;
   signal: string;
@@ -111,6 +118,19 @@ export interface ScalpReading {
   drivers?: Array<{ name: string; impact: number }>;
 }
 
+export interface ReversalSignalItem {
+  id: string;
+  label: string;
+  flipped: boolean;
+  detail: string;
+}
+
+export interface ReversalMeter {
+  flipped_count: number;
+  needed: number;
+  signals: ReversalSignalItem[];
+}
+
 export interface ScalpPosition {
   kind: string;
   side: "CALL" | "PUT";
@@ -122,13 +142,23 @@ export interface ScalpPosition {
   exit_by: string;
   lots: number;
   premium: number;
+  live_bid?: number;
   used: number;
   risk_rs: number;
   trailed?: boolean;
   scaled_trailed?: boolean;
   target_runner?: boolean;
+  time_extended?: boolean;
   rupee_trailed?: boolean;
   profit_floor_opt?: number;
+  trail_arm_rs?: number;
+  giveback_pct?: number;
+  locked_rs?: number;
+  giveback_from_peak_rs?: number;
+  target_dist_pts?: number;
+  stop_dist_pts?: number;
+  remaining_sec?: number;
+  reversal?: ReversalMeter;
   atr_pts?: number;
   delta?: number;
   peak_net_rs?: number;
@@ -200,14 +230,34 @@ export interface OptionChainLadderRow {
 }
 
 export interface ScalpClosedTradeRow {
+  kind?: string;
   side: "CALL" | "PUT";
+  date?: string;
   entry_time: string;
   exit_time: string;
+  entry?: number | null;
+  exit?: number | null;
   reason: string;
   lots: number;
   option_pts: number;
   rs: number;
-  balance: number;
+  balance?: number;
+}
+
+export interface DailySummaryCardData {
+  session_date: string;
+  is_today: boolean;
+  scope: string;
+  total_trades: number;
+  calls: number;
+  puts: number;
+  win_pct: number;
+  net_rs: number;
+  captured_rs: number;
+  peak_available_rs: number;
+  left_behind_rs: number;
+  capture_pct: number;
+  top_exits: Array<{ reason: string; count: number }>;
 }
 
 export interface HorizonForecast {
@@ -260,6 +310,8 @@ export interface ScalpState {
   config_id: string;
   history_days: number;
   sent_ms?: number;
+  last_tick_label?: string | null;
+  bars_1m_date?: string | null;
   signal: ScalpReading | null;
   live: ScalpReading | null;
   position: ScalpPosition | null;

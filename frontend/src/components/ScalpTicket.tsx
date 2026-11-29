@@ -35,22 +35,35 @@ export function ScalpTicket({
 }: ScalpTicketProps) {
   const peakRs = P ? (P.peak_net_rs ?? P.rs) : 0;
   const stopCapRs = P ? Math.round(Math.max(2000, (P.risk_rs || 0) * 1.15)) : 2000;
-  const armRs = P
-    ? Math.round(Math.max(400, (P.atr_pts ?? 10) * (P.delta ?? 0.5) * 65 * Math.max(1, P.lots || 1)))
+  const defaultArmRs = R
+    ? Math.round(Math.max(400, (R.atr_pts || 10) * (R.delta || 0.5) * 65))
     : 650;
+  const armRs = P
+    ? (P.trail_arm_rs ??
+      Math.round(Math.max(400, (P.atr_pts ?? 10) * (P.delta ?? 0.5) * 65 * Math.max(1, P.lots || 1))))
+    : defaultArmRs;
   const trailArmed = Boolean(P && (P.scaled_trailed || P.rupee_trailed || peakRs >= armRs));
   const givebackRatio = peakRs >= armRs * 3 ? 0.2 : peakRs >= armRs * 2 ? 0.3 : 0.4;
+  const givebackPct = P?.giveback_pct ?? Math.round(givebackRatio * 100);
   const lockedFloorRs = P
-    ? P.profit_floor_opt != null
-      ? Math.round(P.profit_floor_opt * 65 * Math.max(1, P.lots || 1))
-      : trailArmed
-        ? Math.round(P.scaled_trailed || !P.rupee_trailed ? peakRs * (1 - givebackRatio) : peakRs - 2000)
-        : -stopCapRs
+    ? P.locked_rs != null && trailArmed
+      ? Math.round(P.locked_rs)
+      : P.profit_floor_opt != null
+        ? Math.round(P.profit_floor_opt * 65 * Math.max(1, P.lots || 1))
+        : trailArmed
+          ? Math.round(P.scaled_trailed || !P.rupee_trailed ? peakRs * (1 - givebackRatio) : peakRs - 2000)
+          : -stopCapRs
     : -2000;
   const gaugeSpan = Math.max(1000, stopCapRs + Math.max(armRs * 2, peakRs));
   const trailGaugePct = P
     ? Math.min(100, Math.max(4, Math.round(((P.rs + stopCapRs) / gaugeSpan) * 100)))
     : 0;
+
+  const sigLabel = !M?.ok
+    ? "Calibrating…"
+    : D?.drift?.shadow_active
+      ? "Shadow Wait"
+      : C?.signal || "WAIT";
 
   return (
     <section className="card">
@@ -65,14 +78,14 @@ export function ScalpTicket({
         <div className="sig-box">
           <div>
             <div className="mut" style={{ fontSize: 11.5, fontWeight: 600 }}>
-              {D?.open ? `Live Bar · ${C?.bar || "—"}` : `Last Session Close · ${C?.bar || "—"}`}
+              {D?.open ? `Live Bar · ${C?.bar || R?.bar || "—"}` : `Last Session Close · ${C?.bar || R?.bar || "—"}`}
             </div>
             <div
               className={`sig-big ${
                 C?.signal === "BUY CALL" ? "up" : C?.signal === "BUY PUT" ? "down" : ""
               }`}
             >
-              {!M?.ok ? "Calibrating…" : D?.drift?.shadow_active ? "Shadow Wait" : C?.signal || "Wait"}
+              {sigLabel}
             </div>
             <div className="mut tabular" style={{ fontSize: 12 }}>
               {R
@@ -80,42 +93,102 @@ export function ScalpTicket({
                 : M?.reason || "Training…"}
             </div>
           </div>
-          <div className="conv-badge tabular">
-            <div className="mut" style={{ fontSize: 10.5, fontWeight: 600 }}>Conviction</div>
+          <div className="conv-badge tabular" title="Single calibrated setup win probability for the preferred side">
+            <div className="mut" style={{ fontSize: 10.5, fontWeight: 600 }}>Setup Win</div>
             <div style={{ fontSize: 18, fontWeight: 850 }}>{R?.conviction ?? 50}%</div>
           </div>
         </div>
 
-        {R?.quality && (
-          <div className="tabular" style={{ fontSize: 12 }}>
-            <div style={{ display: "flex", justifyContent: "space-between" }}>
-              <span className="mut">Entry Quality (min {R.quality.min_score})</span>
-              <span className={R.quality.ok ? "up" : "warn"} style={{ fontWeight: 700 }}>{R.quality.score} / 100</span>
-            </div>
-            {R.quote?.bid && (
-              <div className="mut" style={{ fontSize: 11.5, marginTop: 3 }}>
-                ATM {R.quote.strike} {R.quote.leg} · Bid ₹{R.quote.bid} / Ask ₹{R.quote.ask} · Spread {R.quote.spread_pts}p
+        {/* Secondary probabilities tucked into one clean details popover instead of competing on screen */}
+        {R && (
+          <details className="details-popover tabular">
+            <summary>
+              <span>Side EV &amp; Quote Details</span>
+              <span className="mut">
+                CALL {fmtSgn(R.sides.CALL.ev, 2)}p · PUT {fmtSgn(R.sides.PUT.ev, 2)}p
+              </span>
+            </summary>
+            <div className="details-popover-body">
+              <div className="popover-row">
+                <span>▲ CALL Win / EV</span>
+                <span>
+                  {Math.round(R.sides.CALL.p_win * 100)}% · {fmtSgn(R.sides.CALL.ev, 2)}p
+                  {R.sides.CALL.blocked_wrong_way ? " (Blocked against trend)" : ""}
+                </span>
               </div>
-            )}
-          </div>
+              <div className="popover-row">
+                <span>▼ PUT Win / EV</span>
+                <span>
+                  {Math.round(R.sides.PUT.p_win * 100)}% · {fmtSgn(R.sides.PUT.ev, 2)}p
+                  {R.sides.PUT.blocked_wrong_way ? " (Blocked against trend)" : ""}
+                </span>
+              </div>
+              <div className="popover-row">
+                <span>1-Min Next Candle Up</span>
+                <span>
+                  {Math.round(R.next1.p_up * 100)}% (±{R.next1.move_pts}p typical)
+                </span>
+              </div>
+              {R.quality && (
+                <div className="popover-row">
+                  <span>Entry Quality (min {R.quality.min_score})</span>
+                  <span className={R.quality.ok ? "up" : "warn"} style={{ fontWeight: 700 }}>
+                    {R.quality.score} / 100
+                  </span>
+                </div>
+              )}
+              {R.quote?.bid && (
+                <div className="popover-row">
+                  <span>ATM {R.quote.strike} {R.quote.leg}</span>
+                  <span>
+                    Bid ₹{R.quote.bid} / Ask ₹{R.quote.ask} (Spread {R.quote.spread_pts}p)
+                  </span>
+                </div>
+              )}
+            </div>
+          </details>
         )}
 
         <ContextFilterCard context={D?.context} />
 
-        <div className="gate-grid" id="ticketGates">
-          {gates.list.map((g) => (
-            <span
-              key={g.id}
-              title={g.reason}
-              className={`gate-pill ${g.ok ? "ok" : g.blocks_manual === false ? "warn" : "bad"}`}
-            >
-              {g.ok ? "✓ " : g.blocks_manual === false ? "⚡ " : "✗ "}
-              {g.label}
-            </span>
-          ))}
-        </div>
+        {/* Collapse noisy red ✗ gate chips when market is closed; show full grid during market hours */}
+        {gates.sessionOk ? (
+          <div className="gate-grid" id="ticketGates">
+            {gates.list.map((g) => (
+              <span
+                key={g.id}
+                title={g.reason}
+                className={`gate-pill ${g.ok ? "ok" : g.blocks_manual === false ? "warn" : "bad"}`}
+              >
+                {g.ok ? "✓ " : g.blocks_manual === false ? "⚡ " : "✗ "}
+                {g.label}
+              </span>
+            ))}
+          </div>
+        ) : (
+          <details className="closed-gates-box" id="ticketGates">
+            <summary>
+              <span>⏸ Market closed – next session 09:15 IST</span>
+              <span className="mut" style={{ fontSize: 11 }}>Inspect {gates.list.length || 8} gates</span>
+            </summary>
+            {gates.list.length > 0 && (
+              <div className="gate-grid" style={{ marginTop: 8 }}>
+                {gates.list.map((g) => (
+                  <span
+                    key={g.id}
+                    title={g.reason}
+                    className={`gate-pill ${g.ok ? "ok" : g.blocks_manual === false ? "warn" : "bad"}`}
+                  >
+                    {g.ok ? "✓ " : g.blocks_manual === false ? "⚡ " : "✗ "}
+                    {g.label}
+                  </span>
+                ))}
+              </div>
+            )}
+          </details>
+        )}
 
-        {!gates.canArm && gates.blockReason && (
+        {gates.sessionOk && !gates.canArm && gates.blockReason && (
           <div className="why-note" data-testid="ticket-block-reason">
             <strong style={{ color: "var(--ink-2)" }}>Gate:</strong> {gates.blockReason}
           </div>
@@ -130,7 +203,7 @@ export function ScalpTicket({
           >
             <span>{!gates.sessionOk ? "Market Closed" : gates.cd > 0 ? `Wait ${gates.cd}s` : "▲ Arm Call"}</span>
             <span className="tabular" style={{ fontSize: 11, opacity: 0.9 }}>
-              {R ? `Win ${Math.round(R.sides.CALL.p_win * 100)}% · [C]` : "[C]"}
+              {R ? `EV ${fmtSgn(R.sides.CALL.ev, 2)}p · [C]` : "[C]"}
             </span>
           </button>
           <button
@@ -141,7 +214,7 @@ export function ScalpTicket({
           >
             <span>{!gates.sessionOk ? "Market Closed" : gates.cd > 0 ? `Wait ${gates.cd}s` : "▼ Arm Put"}</span>
             <span className="tabular" style={{ fontSize: 11, opacity: 0.9 }}>
-              {R ? `Win ${Math.round(R.sides.PUT.p_win * 100)}% · [P]` : "[P]"}
+              {R ? `EV ${fmtSgn(R.sides.PUT.ev, 2)}p · [P]` : "[P]"}
             </span>
           </button>
         </div>
@@ -174,8 +247,14 @@ export function ScalpTicket({
           >
             ✕ FLATTEN [X]
           </button>
-          <button className="btn" onClick={() => void scalpAct({ action: "toggle_trail" })}>
-            {D?.trail ? "🔒 Trail Lock ON" : "🔓 Trail OFF"}
+          <button
+            className="btn"
+            onClick={() => void scalpAct({ action: "toggle_trail" })}
+            title="Scaled 1×ATR profit trail: arms at ~1×ATR net move and tightens giveback from 40% → 30% → 20%"
+          >
+            {D?.trail
+              ? `🔒 Trail ON (+₹${armRs.toLocaleString("en-IN")} · ${givebackPct}% giveback)`
+              : "🔓 Trail OFF"}
           </button>
         </div>
 

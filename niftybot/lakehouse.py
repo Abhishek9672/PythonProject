@@ -145,12 +145,16 @@ class ParquetLakehouse:
                     out_live.append({
                         "time": ts_chart,
                         "label": str(b["t"]),
+                        "session_date": day_str,
                         "open": float(b["o"]),
                         "high": float(b["h"]),
                         "low": float(b["l"]),
                         "close": float(b["c"]),
                         "vwap": float(b["vwap"]) if b.get("vwap") is not None else None,
                         "ema20": float(b["e20"]) if b.get("e20") is not None else None,
+                        "regime": str(b.get("regime") or "RANGE"),
+                        "day_open": float(b["day_open"]) if b.get("day_open") is not None else None,
+                        "prev_close": float(b["prev_close"]) if b.get("prev_close") is not None else None,
                     })
                 return out_live
 
@@ -158,29 +162,40 @@ class ParquetLakehouse:
             S = (nb._DASH or {}).get("struct")
             today_bars = (S or {}).get("today") or []
             if today_bars:
-                day_s = str((S or {}).get("date") or nb.today_ist())
+                raw_date = str((S or {}).get("date") or "")
+                try:
+                    day_s = datetime.strptime(raw_date, "%a %d %b %Y").strftime("%Y-%m-%d")
+                except ValueError:
+                    day_s = str(nb.today_ist())
                 closes = np.array([float(x["c"]) for x in today_bars], dtype=float)
                 highs = np.array([float(x["h"]) for x in today_bars], dtype=float)
                 lows = np.array([float(x["l"]) for x in today_bars], dtype=float)
                 tp = (highs + lows + closes) / 3.0
                 vwap_arr = np.cumsum(tp) / (np.arange(len(tp)) + 1.0)
                 ema_arr = pd.Series(closes).ewm(span=20, adjust=False).mean().to_numpy()
+                ema50_arr = pd.Series(closes).ewm(span=50, adjust=False).mean().to_numpy()
+                day_open_5m = round(float(today_bars[0]["o"]), 2)
                 out_5m: List[Dict[str, Any]] = []
-                for b, vw, em in list(zip(today_bars, vwap_arr, ema_arr))[-lim:]:
+                for b, vw, em, em50 in list(zip(today_bars, vwap_arr, ema_arr, ema50_arr))[-lim:]:
                     dt_ist = datetime.strptime(f"{day_s} {b['t']}", "%Y-%m-%d %H:%M").replace(tzinfo=_cfg.IST)
+                    px_c = float(b["c"])
+                    reg_b = "UP" if (px_c > vw and em >= em50) else ("DOWN" if (px_c < vw and em <= em50) else "RANGE")
                     out_5m.append({
                         "time": int(dt_ist.timestamp()) + 19800,
                         "label": str(b["t"]),
+                        "session_date": day_s,
                         "open": float(b["o"]),
                         "high": float(b["h"]),
                         "low": float(b["l"]),
-                        "close": float(b["c"]),
+                        "close": px_c,
                         "vwap": round(float(vw), 2),
                         "ema20": round(float(em), 2),
+                        "regime": reg_b,
+                        "day_open": day_open_5m,
                     })
                 return out_5m
 
-        # Fallback: query Parquet lakehouse directly with DuckDB
+        # Fallback: query Parquet lakehouse directly with DuckDB (single latest session so VWAP & time axis stay contiguous)
         if time.time() - self._last_sync_ts > 5.0:
             self.sync_all(force=False)
         pq_file = self.root / f"nifty_{tf_norm}.parquet"
@@ -198,31 +213,51 @@ class ParquetLakehouse:
                 )
                 ORDER BY ts ASC
                 """,
-                [str(pq_file), lim],
+                [str(pq_file), max(lim, 420)],
             ).df()
         finally:
             con.close()
         if q_df.empty:
             return []
-        ts_parsed = pd.to_datetime(q_df["ts"])
-        closes = q_df["close"].to_numpy(float)
-        tp = (q_df["high"].to_numpy(float) + q_df["low"].to_numpy(float) + closes) / 3.0
+        ts_parsed = pd.to_datetime(q_df["ts"]).map(
+            lambda t_obj: t_obj.tz_localize(_cfg.IST) if t_obj.tzinfo is None else t_obj.tz_convert(_cfg.IST)
+        )
+        q_df = q_df.assign(dt_ist=ts_parsed, day_str=ts_parsed.map(lambda x: str(x.date())))
+        latest_day = str(q_df["day_str"].iloc[-1])
+        prev_rows = q_df[q_df["day_str"] < latest_day]
+        prev_close_val = round(float(prev_rows["close"].iloc[-1]), 2) if len(prev_rows) else None
+        day_df = q_df[q_df["day_str"] == latest_day].reset_index(drop=True)
+        closes = day_df["close"].to_numpy(float)
+        tp = (day_df["high"].to_numpy(float) + day_df["low"].to_numpy(float) + closes) / 3.0
         vwap = np.cumsum(tp) / (np.arange(len(tp)) + 1.0)
         e20 = pd.Series(closes).ewm(span=20, adjust=False).mean().to_numpy()
+        e50 = pd.Series(closes).ewm(span=50, adjust=False).mean().to_numpy()
+        day_open_val = round(float(day_df["open"].iloc[0]), 2) if len(day_df) else None
         bars_out: List[Dict[str, Any]] = []
-        for idx_i, r in q_df.iterrows():
-            t_obj = ts_parsed.loc[idx_i]
-            dt_ist = t_obj.tz_localize(_cfg.IST) if t_obj.tzinfo is None else t_obj.tz_convert(_cfg.IST)
+        start_i = max(0, len(day_df) - lim)
+        for idx_i in range(start_i, len(day_df)):
+            r = day_df.iloc[idx_i]
+            dt_ist = r["dt_ist"]
             unix_s = int(dt_ist.timestamp()) + 19800
+            px_c = round(float(r["close"]), 2)
+            vw_i = round(float(vwap[idx_i]), 2)
+            em_i = round(float(e20[idx_i]), 2)
+            reg_i = "UP" if (px_c > vw_i and em_i >= float(e50[idx_i])) else (
+                "DOWN" if (px_c < vw_i and em_i <= float(e50[idx_i])) else "RANGE"
+            )
             bars_out.append({
                 "time": unix_s,
                 "label": dt_ist.strftime("%H:%M"),
+                "session_date": latest_day,
                 "open": round(float(r["open"]), 2),
                 "high": round(float(r["high"]), 2),
                 "low": round(float(r["low"]), 2),
-                "close": round(float(r["close"]), 2),
-                "vwap": round(float(vwap[int(idx_i)]), 2),
-                "ema20": round(float(e20[int(idx_i)]), 2),
+                "close": px_c,
+                "vwap": vw_i,
+                "ema20": em_i,
+                "regime": reg_i,
+                "day_open": day_open_val,
+                "prev_close": prev_close_val,
             })
         return bars_out
 

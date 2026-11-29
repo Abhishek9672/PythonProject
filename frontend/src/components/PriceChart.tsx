@@ -7,9 +7,12 @@ import {
   type IChartApi,
   type IPriceLine,
   type ISeriesApi,
+  type SeriesMarker,
+  type Time,
   type UTCTimestamp,
 } from "lightweight-charts";
-import type { BarPoint, ScalpPosition } from "../types";
+import { fmtRs } from "../gates";
+import type { BarPoint, ScalpClosedTradeRow, ScalpPosition } from "../types";
 
 interface PriceChartProps {
   bars: BarPoint[];
@@ -17,15 +20,26 @@ interface PriceChartProps {
   theme: "dark" | "light";
   livePrice: number | null;
   openPosition: ScalpPosition | null;
+  recentTrades?: ScalpClosedTradeRow[];
 }
 
-export function PriceChart({ bars, tf, theme, livePrice, openPosition }: PriceChartProps) {
+export function PriceChart({
+  bars,
+  tf,
+  theme,
+  livePrice,
+  openPosition,
+  recentTrades = [],
+}: PriceChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
+  const regimeBgRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const vwapRef = useRef<ISeriesApi<"Line"> | null>(null);
   const emaRef = useRef<ISeriesApi<"Line"> | null>(null);
   const linesRef = useRef<IPriceLine[]>([]);
+  const refLineRef = useRef<IPriceLine | null>(null);
+  const fittedKeyRef = useRef<string>("");
 
   useEffect(() => {
     const el = containerRef.current;
@@ -34,7 +48,7 @@ export function PriceChart({ bars, tf, theme, livePrice, openPosition }: PriceCh
     const isDark = theme === "dark";
     const chart = createChart(el, {
       width: el.clientWidth,
-      height: 320,
+      height: 330,
       layout: {
         background: { type: ColorType.Solid, color: isDark ? "#111318" : "#ffffff" },
         textColor: isDark ? "#8a94a6" : "#64748b",
@@ -48,12 +62,29 @@ export function PriceChart({ bars, tf, theme, livePrice, openPosition }: PriceCh
       crosshair: { mode: CrosshairMode.Normal },
       rightPriceScale: {
         borderColor: isDark ? "#232732" : "#e2e8f0",
+        scaleMargins: { top: 0.13, bottom: 0.11 },
       },
       timeScale: {
         borderColor: isDark ? "#232732" : "#e2e8f0",
         timeVisible: true,
         secondsVisible: false,
+        rightOffset: 2,
+        fixLeftEdge: true,
+        fixRightEdge: true,
+        lockVisibleTimeRangeOnResize: true,
       },
+    });
+
+    // Subtle full-height regime background shading (Green = UP, Red = DOWN, transparent = RANGE)
+    const regimeBg = chart.addHistogramSeries({
+      priceScaleId: "regime_bg",
+      priceLineVisible: false,
+      lastValueVisible: false,
+      base: 0,
+    });
+    chart.priceScale("regime_bg").applyOptions({
+      scaleMargins: { top: 0, bottom: 0 },
+      visible: false,
     });
 
     const candles = chart.addCandlestickSeries({
@@ -63,6 +94,8 @@ export function PriceChart({ bars, tf, theme, livePrice, openPosition }: PriceCh
       borderDownColor: isDark ? "#f43f5e" : "#e11d48",
       wickUpColor: isDark ? "#34d399" : "#059669",
       wickDownColor: isDark ? "#fb7185" : "#e11d48",
+      priceLineVisible: true,
+      lastValueVisible: true,
     });
 
     const vwapLine = chart.addLineSeries({
@@ -82,8 +115,10 @@ export function PriceChart({ bars, tf, theme, livePrice, openPosition }: PriceCh
 
     chartRef.current = chart;
     candleRef.current = candles;
+    regimeBgRef.current = regimeBg;
     vwapRef.current = vwapLine;
     emaRef.current = emaLine;
+    fittedKeyRef.current = "";
 
     const ro = new ResizeObserver((entries) => {
       const w = entries[0]?.contentRect.width;
@@ -98,23 +133,28 @@ export function PriceChart({ bars, tf, theme, livePrice, openPosition }: PriceCh
       chart.remove();
       chartRef.current = null;
       candleRef.current = null;
+      regimeBgRef.current = null;
       vwapRef.current = null;
       emaRef.current = null;
       linesRef.current = [];
+      refLineRef.current = null;
     };
   }, [theme]);
 
   useEffect(() => {
+    const chart = chartRef.current;
     const candles = candleRef.current;
+    const regimeBg = regimeBgRef.current;
     const vwap = vwapRef.current;
     const ema = emaRef.current;
-    if (!candles || !vwap || !ema) return;
+    if (!chart || !candles || !regimeBg || !vwap || !ema) return;
 
     const dedup = new Map<number, BarPoint>();
     for (const b of bars) {
       dedup.set(b.time, b);
     }
     const sorted = Array.from(dedup.values()).sort((a, b) => a.time - b.time);
+    const isDark = theme === "dark";
 
     candles.setData(
       sorted.map((b) => ({
@@ -123,6 +163,22 @@ export function PriceChart({ bars, tf, theme, livePrice, openPosition }: PriceCh
         high: b.high,
         low: b.low,
         close: b.close,
+      })),
+    );
+    regimeBg.setData(
+      sorted.map((b) => ({
+        time: b.time as UTCTimestamp,
+        value: 1,
+        color:
+          b.regime === "UP"
+            ? isDark
+              ? "rgba(16, 185, 129, 0.065)"
+              : "rgba(5, 150, 105, 0.06)"
+            : b.regime === "DOWN"
+              ? isDark
+                ? "rgba(244, 63, 94, 0.065)"
+                : "rgba(225, 29, 72, 0.06)"
+              : "rgba(0, 0, 0, 0)",
       })),
     );
     vwap.setData(
@@ -135,6 +191,7 @@ export function PriceChart({ bars, tf, theme, livePrice, openPosition }: PriceCh
         .filter((b) => b.ema20 !== null && b.ema20 !== undefined)
         .map((b) => ({ time: b.time as UTCTimestamp, value: Number(b.ema20) })),
     );
+
     if (sorted.length > 0 && livePrice && livePrice > 0) {
       const last = sorted[sorted.length - 1];
       candles.update({
@@ -145,7 +202,82 @@ export function PriceChart({ bars, tf, theme, livePrice, openPosition }: PriceCh
         close: livePrice,
       });
     }
-  }, [bars, livePrice, tf]);
+
+    // Labelled reference dashed line (Prev Close or Day Open) so dashed levels are never unlabelled
+    if (refLineRef.current) {
+      candles.removePriceLine(refLineRef.current);
+      refLineRef.current = null;
+    }
+    if (sorted.length > 0) {
+      const lastBar = sorted[sorted.length - 1];
+      const refPx = lastBar.prev_close ?? sorted[0].day_open ?? sorted[0].open;
+      const refTitle = lastBar.prev_close ? "Prev Close" : "Day Open";
+      if (refPx && refPx > 0) {
+        refLineRef.current = candles.createPriceLine({
+          price: refPx,
+          color: isDark ? "rgba(148, 163, 184, 0.45)" : "rgba(100, 116, 139, 0.45)",
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: refTitle,
+        });
+      }
+    }
+
+    // Entry & exit markers from session trades + active open position
+    const labelToTime = new Map<string, UTCTimestamp>();
+    for (const b of sorted) {
+      labelToTime.set(b.label.slice(0, 5), b.time as UTCTimestamp);
+    }
+    const sessionDate = sorted[sorted.length - 1]?.session_date || null;
+    const markers: SeriesMarker<Time>[] = [];
+
+    for (const tr of recentTrades) {
+      if (sessionDate && tr.date && tr.date !== sessionDate) continue;
+      const inT = labelToTime.get((tr.entry_time || "").slice(0, 5));
+      if (inT) {
+        markers.push({
+          time: inT,
+          position: tr.side === "CALL" ? "belowBar" : "aboveBar",
+          color: tr.side === "CALL" ? "#10b981" : "#f43f5e",
+          shape: tr.side === "CALL" ? "arrowUp" : "arrowDown",
+          text: `IN ${tr.side}`,
+        });
+      }
+      const outT = labelToTime.get((tr.exit_time || "").slice(0, 5));
+      if (outT) {
+        markers.push({
+          time: outT,
+          position: tr.side === "CALL" ? "aboveBar" : "belowBar",
+          color: tr.rs >= 0 ? "#34d399" : "#fb7185",
+          shape: "circle",
+          text: `${tr.reason} ${fmtRs(tr.rs)}`,
+        });
+      }
+    }
+    if (openPosition) {
+      const openHm = openPosition.entry_time.slice(11, 16);
+      const openT = labelToTime.get(openHm);
+      if (openT) {
+        markers.push({
+          time: openT,
+          position: openPosition.side === "CALL" ? "belowBar" : "aboveBar",
+          color: "#60a5fa",
+          shape: openPosition.side === "CALL" ? "arrowUp" : "arrowDown",
+          text: `OPEN ${openPosition.side}`,
+        });
+      }
+    }
+    markers.sort((a, b) => Number(a.time) - Number(b.time));
+    candles.setMarkers(markers);
+
+    // Fit content cleanly so there is never an empty right half on load or timeframe switch
+    const fitKey = `${tf}:${sorted[0]?.time || 0}:${sorted.length > 0 ? 1 : 0}`;
+    if (sorted.length > 0 && fittedKeyRef.current !== fitKey) {
+      fittedKeyRef.current = fitKey;
+      chart.timeScale().fitContent();
+    }
+  }, [bars, livePrice, openPosition, recentTrades, tf, theme]);
 
   useEffect(() => {
     const candles = candleRef.current;
@@ -170,30 +302,40 @@ export function PriceChart({ bars, tf, theme, livePrice, openPosition }: PriceCh
           lineWidth: 1,
           lineStyle: LineStyle.Solid,
           axisLabelVisible: true,
-          title: "TGT",
+          title: openPosition.target_runner ? "RUNNER TGT" : "TARGET",
         }),
         candles.createPriceLine({
           price: openPosition.stop,
           color: theme === "dark" ? "#f43f5e" : "#e11d48",
-          lineWidth: 1,
+          lineWidth: 2,
           lineStyle: LineStyle.Solid,
           axisLabelVisible: true,
-          title: openPosition.trailed ? "TRAIL SL" : "STOP",
+          title: openPosition.trailed ? "TRAIL STOP 🔒" : "STOP",
         }),
       );
     }
   }, [openPosition, theme]);
 
+  const lastRegime = bars.length > 0 ? bars[bars.length - 1]?.regime || "RANGE" : null;
+
   return (
     <div className="chart-wrap" style={{ position: "relative", width: "100%" }}>
       <div className="chart-overlay-tag">
-        <span>{tf === "1m" ? "1m Micro Candles" : "5m Session Candles"}</span>
+        <span>{tf === "1m" ? "1m Micro" : "5m Session"}</span>
         {" · "}
         <span style={{ color: "var(--warn)", fontWeight: 700 }}>— VWAP</span>
         {" · "}
         <span style={{ color: "var(--accent)", fontWeight: 700 }}>— EMA 20</span>
+        {lastRegime && (
+          <>
+            {" · "}
+            <span className={lastRegime === "UP" ? "up" : lastRegime === "DOWN" ? "down" : "mut"} style={{ fontWeight: 700 }}>
+              Bg: {lastRegime}
+            </span>
+          </>
+        )}
       </div>
-      <div ref={containerRef} style={{ width: "100%", height: 320 }} />
+      <div ref={containerRef} style={{ width: "100%", height: 330 }} />
       {bars.length === 0 && (
         <div className="chart-empty">
           Waiting for {tf} Nifty candles (09:15–15:30 IST) or Parquet history…

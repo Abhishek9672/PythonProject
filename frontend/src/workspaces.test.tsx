@@ -58,32 +58,34 @@ const samplePortfolio: PortfolioExposure = {
 };
 
 describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
-  it("renders RiskStrip progress meters and flags >75% daily loss cap usage", () => {
+  it("renders RiskStrip unified equity (vs initial & vs today) and flags >75% daily loss cap usage", () => {
     const html = renderToStaticMarkup(
       <RiskStrip port={samplePortfolio} sharedEq={101850} cap={100000} />,
     );
     expect(html).toContain("Portfolio Equity");
     expect(html).toContain("₹1,01,850");
+    expect(html).toContain("vs ₹1,00,000: +₹1,850");
+    expect(html).toContain("Today: −₹1,700");
     expect(html).toContain("85% used");
     expect(html).toContain("background:var(--down)");
     expect(html).toContain("30% reserved");
     expect(html).toContain("34% of cap");
   });
 
-  it("renders OptionsWorkspace Greeks, ATM option ladder, and 30m No-edge honesty", () => {
+  it("renders OptionsWorkspace after-hours snapshot, Max Pain, OI walls, Greeks, and 30m No-edge honesty", () => {
     const scalp: ScalpState = {
       status: "ready",
-      open: true,
+      open: false,
       trail: true,
       manual_cooldown_s: 0,
       config_id: "s1-test",
       history_days: 900,
       signal: null,
       live: {
-        bar: "10:15",
+        bar: "15:29",
         price: 25110,
         atr_pts: 10.5,
-        signal: "BUY CALL",
+        signal: "WAIT",
         best: "CALL",
         ev_best: 1.5,
         ev_rs_lot: 98,
@@ -103,8 +105,17 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
       position: null,
       chain: {
         atm: 25100,
+        max_pain: 25100,
+        straddle: 260,
+        call_wall: 25300,
+        put_wall: 24900,
+        near_call_oi_chg: 120000,
+        near_put_oi_chg: 280000,
         pcr: 1.24,
         atm_iv: 13.2,
+        date: "2026-11-27",
+        time: "15:29:00",
+        cached: true,
         greeks: {
           CALL: { signed_delta: "+0.52", gamma: "0.0018", theta_hr: "-4.2", vega: "9.1" },
         },
@@ -123,6 +134,8 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
         pos30Act={async () => {}}
       />,
     );
+    expect(html).toContain("Last Session Option-Chain Snapshot");
+    expect(html).toContain("Put writers building support");
     expect(html).toContain("ATM 25100 · PCR 1.24 · IV 13.2%");
     expect(html).toContain("Delta (Δ)");
     expect(html).toContain("+0.52");
@@ -130,7 +143,7 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
     expect(html).toContain("No edge (51%)");
   });
 
-  it("renders SwingWorkspace cross-book risk scopes, global matrix, and active holdings", () => {
+  it("renders SwingWorkspace cross-book risk scopes, global matrix, and Neutral wire badge", () => {
     const dash: DashState = {
       version: 3,
       status: "ok",
@@ -142,6 +155,7 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
       },
       struct: {
         global: [{ name: "S&P 500 Fut", m30: 0.3, m24: 0.8, last: "6012" }],
+        news: { items: [{ side: "-", title: "Sebi weighs separate trading platform for IPO shares" }] },
       },
     };
     const html = renderToStaticMarkup(<SwingWorkspace port={samplePortfolio} dash={dash} />);
@@ -149,10 +163,11 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
     expect(html).toContain("Research");
     expect(html).toContain("HDFCBANK");
     expect(html).toContain("S&amp;P 500 Fut");
+    expect(html).toContain("Neutral");
     expect(html).toContain("isolated subprocess (pid 4321)");
   });
 
-  it("renders QuantWorkspace DSR audit, Context Filter A/B Lift, and DuckDB Parquet rollup", () => {
+  it("renders QuantWorkspace DSR tooltips, Sniper practice default, clear Watchdog state, and Paper-vs-Holdout", () => {
     const scalp: ScalpState = {
       status: "ready",
       open: true,
@@ -163,12 +178,13 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
       signal: null,
       live: null,
       position: null,
+      practice: { on: true, research_only: true, mode: "sniper" },
       model: {
         ok: true,
         gate: { ok: true, why: "Holdout positive after realistic spread & slippage" },
         report: {
-          bias_audit: { n_trials: 48, dsr_prob: 0.972, pbo_pct: 8.3, holdout_ci95_pts: [0.42, 1.88] },
-          holdout: { profit_factor: 1.46 },
+          bias_audit: { n_trials: 96, dsr_prob: 0.972, pbo_pct: 8.3, holdout_ci95_pts: [0.42, 1.88] },
+          holdout: { profit_factor: 1.46, win_pct: 58.0 },
         },
       },
       context_audit: {
@@ -191,7 +207,7 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
       mode: "paper",
       uptime_s: 3600,
       connections: { sse_clients: 1, client_resets: 0 },
-      workers: { bot_worker: { alive: true } },
+      workers: { order_bot_pid: 4321, watchdog_halted: false },
       feed_errors: {},
       latency_ms: {
         inference: { p50_ms: 4.1, p95_ms: 8.9 },
@@ -215,7 +231,10 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
         M={scalp.model}
         H={health}
         lake={lake}
-        reconcile={{ ok: true, checked: 3 }}
+        reconcile={{
+          paper_vs_backtest: { paper: { trades: 0, win_pct: null }, shadow_practice: { trades: 26, win_pct: 42.3 }, backtest_holdout: { win_pct: 58.0 } },
+          blocked_trades: { total: 0, all_time_total: 14, all_time_by_reason: { cost_eroded_edge: 9 } },
+        }}
         edgeProven={true}
         resumeWatchdog={async () => {}}
         scalpAct={async () => {}}
@@ -226,11 +245,13 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
     expect(html).toContain("Context Filter A/B Lift");
     expect(html).toContain("Approved Trades (12)");
     expect(html).toContain("+₹2,150");
+    expect(html).toContain("Monitoring PID 4321");
+    expect(html).toContain("Shadow 42.3% on 26 tr");
+    expect(html).toContain("14 all-time · cost_eroded_edge");
     expect(html).toContain("scalp_trades.parquet");
-    expect(html).toContain("+₹18,450");
   });
 
-  it("renders TradeWorkspace, ContextFilterCard shadow/enforce badge, and scaled 1×ATR trail gauge", () => {
+  it("renders DecisionBar, LivePositionPanel (3-light reversal meter & Book 50%), collapsed closed-market gates, and DailySummaryCard", () => {
     const posUnarmed: ScalpPosition = {
       kind: "signal",
       side: "CALL",
@@ -239,29 +260,60 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
       target: 25140,
       stop: 25080,
       exit_by: "2026-11-26 10:20:00",
-      lots: 1,
+      lots: 2,
       premium: 145,
-      used: 9425,
+      live_bid: 149.0,
+      used: 18850,
       risk_rs: 1400,
       atr_pts: 12,
       delta: 0.5,
-      peak_net_rs: 260,
+      peak_net_rs: 520,
       scaled_trailed: false,
       rupee_trailed: false,
+      reversal: {
+        flipped_count: 1,
+        needed: 2,
+        signals: [
+          { id: "depth", label: "Order-book depth", flipped: true, detail: "OBI -0.22" },
+          { id: "flow", label: "1m Buying share", flipped: false, detail: "58% buy" },
+          { id: "vwap", label: "Session VWAP", flipped: false, detail: "+14.0p vs VWAP" },
+        ],
+      },
       nifty_pts: 8,
       option_pts: 4.0,
-      rs: 260,
+      rs: 520,
     };
-    const scalp: ScalpState = {
+    const scalpClosed: ScalpState = {
       status: "ready",
-      open: true,
+      open: false,
       trail: true,
       manual_cooldown_s: 0,
       config_id: "s1-test",
       history_days: 1200,
+      last_tick_label: "Fri 15:29",
       signal: null,
       live: null,
       position: posUnarmed,
+      today: {
+        summary_card: {
+          session_date: "2026-11-27",
+          is_today: false,
+          scope: "Shadow & Practice",
+          total_trades: 20,
+          calls: 12,
+          puts: 8,
+          win_pct: 45.0,
+          net_rs: 1240,
+          captured_rs: 3200,
+          peak_available_rs: 4400,
+          left_behind_rs: 1200,
+          capture_pct: 73,
+          top_exits: [{ reason: "profit_trail", count: 9 }, { reason: "stop", count: 5 }],
+        },
+        recent_all: [
+          { kind: "practice", side: "PUT", date: "2026-11-27", entry_time: "14:10", exit_time: "14:18", reason: "profit_trail", lots: 1, option_pts: 6.2, rs: 403 },
+        ],
+      },
       context: {
         decision: "BUY_CE",
         confidence: 81,
@@ -273,12 +325,12 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
         source: "claude_code",
         mode: "shadow",
       },
-      tape: [{ t: "10:05:12", p: 25120, d: 4.5, src: "nse" }],
+      tape: [{ t: "15:29:12", p: 25120, d: 4.5, src: "nse" }],
     };
-    const gates = evaluateTicketGates(scalp);
+    const gates = evaluateTicketGates(scalpClosed);
     const wsHtml = renderToStaticMarkup(
       <TradeWorkspace
-        D={scalp}
+        D={scalpClosed}
         S={{ horizons: [] }}
         R={null}
         C={null}
@@ -295,23 +347,28 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
         gates={gates}
         armed={null}
         cancelArm={() => {}}
-        nowMs={1000}
+        nowMs={Date.parse("2026-11-26T10:10:00+05:30")}
         armManual={async () => {}}
         confirmManual={async () => {}}
         scalpAct={async () => {}}
       />,
     );
+    expect(wsHtml).toContain("What changes it:");
+    expect(wsHtml).toContain("1 of 3 flipped");
+    expect(wsHtml).toContain("Book 50%");
+    expect(wsHtml).toContain("Tighten Trail");
+    expect(wsHtml).toContain("Market closed – next session 09:15 IST");
+    expect(wsHtml).toContain("Last tick Fri 15:29 · Feed idle");
+    expect(wsHtml).not.toContain("SSE Live");
+    expect(wsHtml).toContain("Latest Session Summary (2026-11-27)");
+    expect(wsHtml).toContain("Recent Closed Scalps (All Books)");
     expect(wsHtml).toContain("Claude Code (Pro)");
-    expect(wsHtml).toContain("Shadow A/B");
-    expect(wsHtml).toContain("Stop −₹2,000");
-    expect(wsHtml).toContain("1×ATR Trail +₹400");
-    expect(wsHtml).toContain("25120.00");
 
-    // Once scaled 1xATR profit trail arms at +₹1,000 (>2x arm -> 30% giveback), gauge locks >= +₹700 floor!
-    const posArmed: ScalpPosition = { ...posUnarmed, peak_net_rs: 1000, scaled_trailed: true, rs: 880 };
+    // Once scaled 1xATR profit trail arms at +₹2,400 (>3x arm -> 20% giveback), gauge locks >= +₹1,920 floor!
+    const posArmed: ScalpPosition = { ...posUnarmed, peak_net_rs: 2400, scaled_trailed: true, rs: 2100 };
     const ticketArmedHtml = renderToStaticMarkup(
       <ScalpTicket
-        D={scalp}
+        D={scalpClosed}
         R={null}
         C={null}
         P={posArmed}
@@ -326,10 +383,10 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
         scalpAct={async () => {}}
       />,
     );
-    expect(ticketArmedHtml).toContain("Locked ≥ +₹700");
+    expect(ticketArmedHtml).toContain("Locked ≥ +₹1,920");
 
     const enforceCard = renderToStaticMarkup(
-      <ContextFilterCard context={{ ...scalp.context!, mode: "enforce" }} />,
+      <ContextFilterCard context={{ ...scalpClosed.context!, mode: "enforce" }} />,
     );
     expect(enforceCard).toContain("Enforcing");
   });

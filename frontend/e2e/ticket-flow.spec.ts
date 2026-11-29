@@ -3,7 +3,10 @@ import { expect, test } from "@playwright/test";
 test("Order ticket end-to-end flow: arm -> confirm -> blocked by gate -> flatten", async ({ page, request }) => {
   await page.goto("/");
 
-  // 0. Verify dual-theme switcher toggles cleanly between Light Mode and Dark Mode
+  // 0. Verify DecisionBar, SHADOW mode badge, and dual-theme switcher
+  await expect(page.getByTestId("decision-bar")).toBeVisible();
+  await expect(page.getByTestId("decision-bar")).toContainText("What changes it:");
+  await expect(page.getByTestId("execution-mode-badge")).toContainText("SHADOW");
   const lightBtn = page.getByRole("button", { name: /Light/i });
   const darkBtn = page.getByRole("button", { name: /Dark/i });
   await lightBtn.click();
@@ -31,9 +34,11 @@ test("Order ticket end-to-end flow: arm -> confirm -> blocked by gate -> flatten
   await expect(confirmBox).toContainText("CONFIRM CALL");
   await expect(confirmBox).toContainText("Strike 25000 CE");
 
-  // 3. CONFIRM -> position opens, FLATTEN enables, and re-arming is immediately gated by open position
+  // 3. CONFIRM -> LivePositionPanel + pos-box open, Reversal-Risk Meter renders, FLATTEN enables, and re-arming is gated
   await confirmBox.getByRole("button", { name: /CONFIRM/i }).click();
   await expect(confirmBox).toBeHidden();
+  await expect(page.getByTestId("live-position-panel")).toBeVisible();
+  await expect(page.getByTestId("reversal-risk-meter")).toContainText("of 3 flipped");
   await expect(page.locator(".pos-box")).toContainText("MANUAL CALL");
   await expect(flattenBtn).toBeEnabled();
   await expect(armCallBtn).toBeDisabled();

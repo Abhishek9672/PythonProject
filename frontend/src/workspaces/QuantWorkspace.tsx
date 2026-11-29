@@ -1,3 +1,4 @@
+import { InfoTip } from "../components/InfoTip";
 import { fmtRs, fmtSgn, pnlCls } from "../gates";
 import type { HealthData, LakehouseData, ScalpState } from "../types";
 
@@ -26,6 +27,41 @@ export function QuantWorkspace({
   const t2s = H?.latency_ms?.tick_to_server || {};
   const sse = H?.latency_ms?.sse_delivery || {};
 
+  const watchdogHalted = Boolean(H?.workers?.watchdog_halted);
+  const botPid = H?.workers?.order_bot_pid;
+  const botStatus = H?.workers?.order_bot_status || "standby";
+  const watchdogLabel = watchdogHalted
+    ? "✗ HALTED (3 restarts — click Resume)"
+    : botPid
+      ? `✓ Active · Monitoring PID ${botPid}`
+      : `✓ Active · ${botStatus === "unstarted" ? "Embedded / Idle" : botStatus}`;
+
+  const pvb = reconcile?.paper_vs_backtest;
+  const paperWin = pvb?.paper?.win_pct;
+  const paperN = Number(pvb?.paper?.trades || 0);
+  const spWin = pvb?.shadow_practice?.win_pct;
+  const spN = Number(pvb?.shadow_practice?.trades || 0);
+  const holdWin = pvb?.backtest_holdout?.win_pct ?? M?.report?.holdout?.win_pct;
+  const paperVsHoldText =
+    paperN > 0
+      ? `${paperWin}% (${paperN} tr) vs ${holdWin ?? "—"}%`
+      : spN > 0
+        ? `0 exec (Shadow ${spWin}% on ${spN} tr) vs ${holdWin ?? "—"}%`
+        : `0 paper tr yet vs ${holdWin ?? "—"}% holdout`;
+
+  const blkToday = Number(reconcile?.blocked_trades?.total ?? 0);
+  const blkAll = Number(reconcile?.blocked_trades?.all_time_total ?? 0);
+  const topReasons = reconcile?.blocked_trades?.by_reason || reconcile?.blocked_trades?.all_time_by_reason || {};
+  const topReasonKey = Object.keys(topReasons)[0];
+  const blockedText =
+    blkToday > 0
+      ? `${blkToday} today${topReasonKey ? ` (${topReasonKey})` : ""}`
+      : blkAll > 0
+        ? `0 today (${blkAll} all-time · ${topReasonKey || "gated"})`
+        : "0 blocked";
+
+  const curPracticeMode = D?.practice ? (D.practice.on ? D.practice.mode || "sniper" : "off") : "sniper";
+
   return (
     <div className="grid-3">
       <section className="card">
@@ -41,18 +77,45 @@ export function QuantWorkspace({
         <div className="card-body tabular">
           <div className="why-note" style={{ marginBottom: 12 }}>{M?.gate?.why || "Model not trained"}</div>
           {M?.report?.bias_audit && (
-            <table>
+            <table className="wrap-table">
               <tbody>
-                <tr><td>Trials Audited</td><td className="r">{M.report.bias_audit.n_trials}</td></tr>
-                <tr><td>Deflated Sharpe (DSR)</td><td className="r" style={{ fontWeight: 700 }}>{M.report.bias_audit.dsr_prob}</td></tr>
-                <tr><td>PBO Overfitting</td><td className="r">{M.report.bias_audit.pbo_pct}%</td></tr>
                 <tr>
-                  <td>Holdout 95% CI</td>
+                  <td>
+                    Trials Audited{" "}
+                    <InfoTip text="Total setup × threshold combinations + retrain peeks penalized for multiple testing." />
+                  </td>
+                  <td className="r">{M.report.bias_audit.n_trials}</td>
+                </tr>
+                <tr>
+                  <td>
+                    Deflated Sharpe (DSR){" "}
+                    <InfoTip text="Chance the edge is genuine skill rather than luck across tested setups — needs ≥ 0.95 (95%) to unlock live auto-trading." />
+                  </td>
+                  <td className="r" style={{ fontWeight: 700 }}>
+                    {M.report.bias_audit.dsr_prob}{" "}
+                    <span className="mut" style={{ fontSize: 11 }}>(needs 0.95)</span>
+                  </td>
+                </tr>
+                <tr>
+                  <td>
+                    PBO Overfitting{" "}
+                    <InfoTip text="Probability of Backtest Overfitting: how often the best in-sample setup loses out-of-sample. Lower (< 25%) is better." />
+                  </td>
+                  <td className="r">{M.report.bias_audit.pbo_pct}%</td>
+                </tr>
+                <tr>
+                  <td>
+                    Holdout 95% CI{" "}
+                    <InfoTip text="95% range of average option points per trade on untouched holdout days — both numbers must be > 0." />
+                  </td>
                   <td className="r mono">
                     [{fmtSgn(M.report.bias_audit.holdout_ci95_pts?.[0], 2)}p, {fmtSgn(M.report.bias_audit.holdout_ci95_pts?.[1], 2)}p]
                   </td>
                 </tr>
-                <tr><td>Holdout Profit Factor</td><td className="r">{M.report.holdout?.profit_factor ?? "—"}</td></tr>
+                <tr>
+                  <td>Holdout Profit Factor</td>
+                  <td className="r">{M.report.holdout?.profit_factor ?? "—"}</td>
+                </tr>
               </tbody>
             </table>
           )}
@@ -60,7 +123,7 @@ export function QuantWorkspace({
           {D?.context_audit && D.context_audit.trades > 0 && (
             <div style={{ marginTop: 14 }}>
               <div className="sec-title" style={{ marginBottom: 6 }}>Context Filter A/B Lift</div>
-              <table>
+              <table className="wrap-table">
                 <tbody>
                   <tr><td>Approved Trades ({D.context_audit.approved_trades})</td><td className={`r ${pnlCls(D.context_audit.approved_net_rs)}`}>{fmtRs(D.context_audit.approved_net_rs)}</td></tr>
                   <tr><td>Blocked Trades ({D.context_audit.blocked_trades})</td><td className={`r ${pnlCls(D.context_audit.blocked_net_rs)}`}>{fmtRs(D.context_audit.blocked_net_rs)}</td></tr>
@@ -71,22 +134,25 @@ export function QuantWorkspace({
           )}
 
           <div style={{ marginTop: 16 }}>
-            <div className="sec-title" style={{ marginBottom: 6 }}>Practice Stream (Research Only)</div>
-            <div className="seg" style={{ marginBottom: 8 }}>
-              {["sniper", "trend", "model", "off"].map((pm) => {
-                const active = pm === "off" ? !D?.practice?.on : Boolean(D?.practice?.on && D.practice.mode === pm);
+            <div className="sec-title" style={{ marginBottom: 6 }}>Practice Stream (Research Only · Default Sniper)</div>
+            <div className="seg" style={{ marginBottom: 8, flexWrap: "wrap" }}>
+              {["sniper", "model", "trend", "off"].map((pm) => {
+                const active = curPracticeMode === pm;
                 return (
                   <button
                     key={pm}
                     className={active ? "on" : ""}
+                    title={pm === "trend" ? "High-frequency trend stream (−1.65p/tr historical — keep off or use Sniper)" : undefined}
                     onClick={() => void scalpAct({ action: "practice_mode", mode: pm }, `Practice: ${pm}`)}
                   >
-                    {pm.charAt(0).toUpperCase() + pm.slice(1)}
+                    {pm === "trend" ? "Trend ⚠" : pm.charAt(0).toUpperCase() + pm.slice(1)}
                   </button>
                 );
               })}
             </div>
-            <div className="mut" style={{ fontSize: 11.5 }}>{D?.practice?.tested || "Strictly isolated from execution books."}</div>
+            <div className="mut" style={{ fontSize: 11.5 }}>
+              {D?.practice?.tested || "Positive-EV calibrated setups with realistic bid/ask/slippage parity (zero capital impact)."}
+            </div>
           </div>
         </div>
       </section>
@@ -145,21 +211,28 @@ export function QuantWorkspace({
         <div className="sec-bar">
           <div>
             <div className="sec-title">Watchdog, Latency &amp; Reconcile</div>
-            <div className="sec-sub">Supervisor state &amp; wire percentiles</div>
+            <div className="sec-sub">Supervisor status &amp; paper-vs-holdout audit</div>
           </div>
-          <button className="btn warn-btn" onClick={() => void resumeWatchdog()}>
-            ↻ Resume Watchdog
+          <button
+            className={`btn ${watchdogHalted ? "warn-btn" : ""}`}
+            onClick={() => void resumeWatchdog()}
+            title={watchdogHalted ? "Watchdog halted after 3 crashes — click to reset and resume" : "Watchdog is healthy (click only to clear restart counter)"}
+          >
+            {watchdogHalted ? "↻ Resume Watchdog" : "✓ Watchdog Healthy"}
           </button>
         </div>
         <div className="card-body tabular">
-          <table>
+          <table className="wrap-table">
             <tbody>
-              <tr><td>Runtime Stack</td><td className="r mono">{H?.stack || "FastAPI"}</td></tr>
               <tr>
-                <td>Watchdog State</td>
-                <td className={`r ${H?.workers?.watchdog_halted ? "down" : "up"}`} style={{ fontWeight: 700 }}>
-                  {H?.workers?.watchdog_halted ? "HALTED (3 restarts)" : `OK (pid ${H?.workers?.order_bot_pid ?? "—"})`}
+                <td>Watchdog Status</td>
+                <td className={`r ${watchdogHalted ? "down" : "up"}`} style={{ fontWeight: 700 }}>
+                  {watchdogLabel}
                 </td>
+              </tr>
+              <tr>
+                <td>Runtime Stack</td>
+                <td className="r mono">FastAPI + DuckDB</td>
               </tr>
               <tr>
                 <td>APScheduler Jobs</td>
@@ -179,14 +252,11 @@ export function QuantWorkspace({
               </tr>
               <tr>
                 <td>Paper vs Holdout Win%</td>
-                <td className="r">
-                  {reconcile?.paper_vs_backtest?.paper?.win_pct ?? "—"}% vs{" "}
-                  {reconcile?.paper_vs_backtest?.backtest_holdout?.win_pct ?? "—"}%
-                </td>
+                <td className="r">{paperVsHoldText}</td>
               </tr>
               <tr>
                 <td>Blocked Signals Today</td>
-                <td className="r">{reconcile?.blocked_trades?.total ?? 0}</td>
+                <td className="r">{blockedText}</td>
               </tr>
             </tbody>
           </table>

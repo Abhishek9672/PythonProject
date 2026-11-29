@@ -609,12 +609,18 @@ def s1_reconcile(day: date | None = None) -> dict:
     else:
         out["cost_reconcile"] = {"quotes_recorded": 0, "modelled_cost_pts": model_cost}
 
-    # 4) Blocked-Trade Reasons Breakdown
+    # 4) Blocked-Trade Reasons Breakdown (today + all-time so after-hours/weekend views aren't blank)
     blocked_summary: dict[str, int] = {}
+    all_blocked_summary: dict[str, int] = {}
     total_blocked = 0
+    all_blocked_total = 0
     if S1_BLOCKED_FILE.exists():
         try:
             bl = pd.read_csv(S1_BLOCKED_FILE)
+            all_blocked_total = int(len(bl))
+            if all_blocked_total and "primary_reason" in bl.columns:
+                vc_all = bl["primary_reason"].astype(str).value_counts().head(5)
+                all_blocked_summary = {str(k): int(v) for k, v in vc_all.items()}
             bl_d = bl[bl["time"].astype(str).str[:10] == day_str]
             total_blocked = int(len(bl_d))
             if total_blocked:
@@ -622,15 +628,22 @@ def s1_reconcile(day: date | None = None) -> dict:
                 blocked_summary = {str(k): int(v) for k, v in vc.items()}
         except Exception as e:
             log.warning("Blocked-trade reconciliation failed: %s", e)
-    out["blocked_trades"] = {"total": total_blocked, "by_reason": blocked_summary}
+    out["blocked_trades"] = {
+        "total": total_blocked,
+        "by_reason": blocked_summary,
+        "all_time_total": all_blocked_total,
+        "all_time_by_reason": all_blocked_summary,
+    }
 
-    # 5) Paper vs Backtest Holdout Comparison (all-time valid execution scalps vs untouched holdout)
+    # 5) Paper vs Backtest Holdout Comparison (all-time valid execution scalps + shadow/practice fallback)
     M_saved = _sc.s1_load_saved() or {}
     bt_hold = ((M_saved.get("report") or {}).get("holdout")) or {}
     valid_exec = pd.DataFrame()
+    shadow_prac = pd.DataFrame()
     if len(t_all):
         vmask = pd.to_numeric(t_all.get("valid", pd.Series(1, index=t_all.index)), errors="coerce").fillna(1).astype(int) == 1
         valid_exec = t_all[t_all["kind"].isin(["signal", "manual"]) & vmask]
+        shadow_prac = t_all[t_all["kind"].isin(["shadow", "practice"]) & vmask]
     if len(valid_exec):
         p_pts = pd.to_numeric(valid_exec["option_pts"], errors="coerce").fillna(0.0)
         p_wins = p_pts[p_pts > 0]
@@ -645,8 +658,13 @@ def s1_reconcile(day: date | None = None) -> dict:
         }
     else:
         paper_stats = {"trades": 0, "win_pct": None, "avg_win_pts": None, "avg_loss_pts": None, "trades_per_day": 0.0}
+    sp_pts = pd.to_numeric(shadow_prac["option_pts"], errors="coerce").fillna(0.0) if len(shadow_prac) else pd.Series(dtype=float)
     out["paper_vs_backtest"] = {
         "paper": paper_stats,
+        "shadow_practice": {
+            "trades": int(len(sp_pts)),
+            "win_pct": round(float((sp_pts > 0).mean() * 100.0), 1) if len(sp_pts) else None,
+        },
         "paper_breakdown": scalp_trade_breakdown(valid_exec),
         "backtest_holdout": {
             "trades": int(bt_hold.get("trades") or 0),

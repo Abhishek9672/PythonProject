@@ -75,8 +75,8 @@ export function SwingWorkspace({ port, dash }: SwingWorkspaceProps) {
       <section className="card">
         <div className="sec-bar">
           <div>
-            <div className="sec-title">Swing Positions &amp; Financial Wire</div>
-            <div className="sec-sub">Active Nifty 50 swing holdings &amp; curated 6-hour market headlines</div>
+            <div className="sec-title">Swing Positions &amp; India/Macro Financial Wire</div>
+            <div className="sec-sub">Market-filtered headlines · Tagged Neutral unless high-confidence directional</div>
           </div>
           <span className="chip">{dash?.bot_owner || "Idle"}</span>
         </div>
@@ -119,15 +119,17 @@ export function SwingWorkspace({ port, dash }: SwingWorkspaceProps) {
 
           {(S?.news?.items || []).length > 0 && (
             <div style={{ marginTop: 18 }}>
-              <div className="sec-title" style={{ marginBottom: 8 }}>6-Hour Financial Wire</div>
-              {((S?.news?.items || []) as NewsWireItem[]).slice(0, 6).map((item, idx: number) => (
-                <div key={idx} style={{ padding: "7px 0", borderBottom: "1px solid var(--border)", fontSize: 12.5 }}>
-                  <span className={`chip ${item.side === "CALL" ? "ok" : item.side === "PUT" ? "bad" : ""}`}>
-                    {item.side}
-                  </span>
-                  <span>{item.title}</span>
-                </div>
-              ))}
+              <div className="sec-title" style={{ marginBottom: 8 }}>6-Hour Market-Relevant Wire</div>
+              {((S?.news?.items || []) as NewsWireItem[]).slice(0, 6).map((item, idx: number) => {
+                const badge = item.side === "CALL" ? "CALL" : item.side === "PUT" ? "PUT" : "Neutral";
+                const cls = item.side === "CALL" ? "ok" : item.side === "PUT" ? "bad" : "";
+                return (
+                  <div key={idx} style={{ padding: "7px 0", borderBottom: "1px solid var(--border)", fontSize: 12.5 }}>
+                    <span className={`chip ${cls}`}>{badge}</span>
+                    <span>{item.title}</span>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>

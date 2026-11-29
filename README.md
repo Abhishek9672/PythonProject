@@ -20,9 +20,9 @@ Paper trading with ₹1,00,000 by default. Live trading uses Angel One. Not inve
 
 <!-- AUTO-DOC:START -->
 ### Live Code & Validation Snapshot (Auto-Synced by `python nifty50_bot.py docs`)
-- **Scalper Version & Config Fingerprint**: `s1-v4` (`s1-v4:production:3f6dea9:7bc9433c1b`) · Mode: `PAPER SIMULATION`
+- **Scalper Version & Config Fingerprint**: `s1-v4` (`s1-v4:production:d9e4bb0:d2caece484`) · Mode: `PAPER SIMULATION`
 - **Modern Tech Stack**: `FastAPI` + `Pydantic v2` + `APScheduler` + `DuckDB/Parquet` + `React/TypeScript/Vite` (`Lightweight Charts` + `TanStack Query`) + `Docker/systemd`
-- **Causal 1m Inputs & Automated Tests**: `76` features · `299` unit & integration tests
+- **Causal 1m Inputs & Automated Tests**: `76` features · `300` unit & integration tests
 - **Purged Walk-Forward (`1209`d, Purge `45` bars, Embargo `1`d)**: Selection `180` tr (`+2.44p`, PF `1.46`) · Untouched Holdout `8` tr (`50.0%` win, **`-5.72p`**, **PF `0.29`**)
 - **Selection-Bias Audit (`193` trials)**: Deflated Sharpe `DSR = 0.0` · `PBO = 36.4%` · Holdout 95% Block-Bootstrap CI `[-14.04, 4.07]p` (`P(>0) = 0.155`)
 - **Canonical Full Specification**: [docs/SYSTEM_SPEC.md](docs/SYSTEM_SPEC.md)
@@ -132,7 +132,7 @@ To run the live pre-trade **Claude Context Analyst** on your **Claude Pro / Max 
 | `python nifty50_bot.py history-volume --years 5` | Downloads 5-min or `--minutes 1` candles with volume for the 15 heaviest Nifty stocks into `data/history_vol/` |
 | `python nifty50_bot.py volume-test` | Tests on unseen days whether 15-stock price-volume inputs add proven edge (`--minutes 1` for 1m flow) |
 | `python nifty50_bot.py flow-test` | Tests recorded 5-second live money flow (`data/flow/`) once 15+ trading days are collected |
-| `python -m unittest discover -s tests -v` | Runs all **299** offline automated unit & integration tests |
+| `python -m unittest discover -s tests -v` | Runs all **300** offline automated unit & integration tests |
 
 ## Daily schedule (automatic on Mac)
 - **9:05 AM, Mon–Fri:** the bot starts by itself and runs the pre-market checks. On NSE holidays it exits; it uses NSE's official holiday list.

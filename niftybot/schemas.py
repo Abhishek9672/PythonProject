@@ -15,6 +15,8 @@ class ScalpActionRequest(BaseModel):
         "open",
         "cancel_arm",
         "close",
+        "book_half",
+        "tighten_trail",
         "toggle_trail",
         "practice_mode",
         "clear_manual",
@@ -113,15 +115,19 @@ class HealthResponse(BaseModel):
 
 
 class BarPointSchema(BaseModel):
-    """Lightweight Charts compatible OHLC + VWAP/EMA bar."""
+    """Lightweight Charts compatible OHLC + VWAP/EMA/Regime bar."""
     time: int
     label: str
+    session_date: Optional[str] = None
     open: float
     high: float
     low: float
     close: float
     vwap: Optional[float] = None
     ema20: Optional[float] = None
+    regime: Optional[str] = None
+    day_open: Optional[float] = None
+    prev_close: Optional[float] = None
 
 
 class LakehouseTableStat(BaseModel):

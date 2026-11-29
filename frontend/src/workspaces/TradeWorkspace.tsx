@@ -1,9 +1,12 @@
+import { DecisionBar } from "../components/DecisionBar";
+import { LivePositionPanel } from "../components/LivePositionPanel";
 import { PriceChart } from "../components/PriceChart";
 import { ScalpTicket } from "../components/ScalpTicket";
 import { fmtRs, fmtSgn, isNoEdgeProbability, pnlCls, type GateCheckResult } from "../gates";
 import type {
   ArmedOrder,
   BarPoint,
+  DailySummaryCardData,
   HorizonForecast,
   ScalpClosedTradeRow,
   ScalpPosition,
@@ -13,7 +16,7 @@ import type {
 
 interface TradeWorkspaceProps {
   D: ScalpState | null | undefined;
-  S: Record<string, any> | null | undefined;
+  S: Record<string, unknown> | null | undefined;
   R: ScalpReading | null;
   C: ScalpReading | null;
   P: ScalpPosition | null;
@@ -58,228 +61,334 @@ export function TradeWorkspace({
   confirmManual,
   scalpAct,
 }: TradeWorkspaceProps) {
+  const recentAll = ((D?.today?.recent_all || []) as ScalpClosedTradeRow[]);
+  const summaryCard = (D?.today?.summary_card || null) as DailySummaryCardData | null;
+  const horizons = ((S?.horizons || []) as HorizonForecast[]).slice(0, 3);
+
+  const isFeedLive = Boolean(D?.open && gates.feedOk && sseConnected);
+  const lastBarTime = R?.bar || C?.bar || (bars.length > 0 ? bars[bars.length - 1].label : null);
+  const lastSessDate = D?.last_tick_label || (D?.bars_1m_date ? `${D.bars_1m_date.slice(5)} ${lastBarTime || "15:29"}` : lastBarTime || "15:29");
+  const tapeBadgeText = isFeedLive
+    ? "● Live Feed"
+    : D?.open
+      ? sseConnected
+        ? "Feed Delayed"
+        : "Polling"
+      : `Last tick ${lastSessDate} · Feed idle`;
+
   return (
-    <div className="trade-layout">
-      <div className="trade-main">
-        {/* CHART + MULTI-HORIZON FORECAST CARD */}
-        <section className="card">
-          <div className="sec-bar">
-            <div>
-              <div className="sec-title">Price Action &amp; Session VWAP</div>
-              <div className="sec-sub">{D?.history_days || 0} days 1m history · Real-time VWAP &amp; EMA 20 structure</div>
-            </div>
-            <div className="seg">
-              <button className={chartTf === "1m" ? "on" : ""} onClick={() => setChartTf("1m")}>
-                1m Micro
-              </button>
-              <button className={chartTf === "5m" ? "on" : ""} onClick={() => setChartTf("5m")}>
-                5m Session
-              </button>
-            </div>
-          </div>
+    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      {/* 1. PUT THE DECISION FIRST */}
+      <DecisionBar D={D} R={R} C={C} P={P} M={M} edgeProven={edgeProven} gates={gates} />
 
-          <PriceChart
-            bars={bars}
-            tf={chartTf}
-            theme={theme}
-            livePrice={livePrice}
-            openPosition={P}
-          />
+      {/* 2. PROMINENT LIVE POSITION PANEL WHILE A TRADE IS OPEN */}
+      {P && <LivePositionPanel P={P} nowMs={nowMs} scalpAct={scalpAct} />}
 
-          {/* 4-Horizon Forecast Cards */}
-          <div className="hz-strip tabular">
-            <div className="hz-cell">
-              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5 }}>
-                <span style={{ fontWeight: 700 }}>1m Micro</span>
-                <span className="mut mono">{R?.bar || "—"}</span>
+      <div className="trade-layout">
+        <div className="trade-main">
+          {/* 3. CHART + OPTIONAL MULTI-HORIZON POPOVER */}
+          <section className="card">
+            <div className="sec-bar">
+              <div>
+                <div className="sec-title">Price Action, Regime Shading &amp; Trade Markers</div>
+                <div className="sec-sub">
+                  {D?.history_days || 0}d 1m history · Session VWAP, EMA 20, Prev Close &amp; Entry/Exit markers
+                </div>
               </div>
-              {R ? (
-                (() => {
-                  const up = Math.round(R.next1.p_up * 100);
-                  const dn = 100 - up;
-                  const noEdge = isNoEdgeProbability(up, 2);
-                  return (
-                    <>
-                      <div className="prob-bar">
-                        {noEdge ? (
-                          <div className="n">No edge ({dn}% / {up}%)</div>
-                        ) : (
-                          <>
-                            <div className="d" style={{ width: `${Math.min(74, Math.max(26, dn))}%` }}>▼ {dn}%</div>
-                            <div className="u" style={{ width: `${100 - Math.min(74, Math.max(26, dn))}%` }}>▲ {up}%</div>
-                          </>
-                        )}
-                      </div>
-                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5 }}>
-                        <span className="mut">±{R.next1.move_pts}p typ</span>
-                        <span className={pnlCls(R.ev_best)} style={{ fontWeight: 700 }}>
-                          {R.best} {fmtSgn(R.ev_best, 2)}p
-                        </span>
-                      </div>
-                    </>
-                  );
-                })()
-              ) : (
-                <div className="prob-bar"><div className="n">Calibrating…</div></div>
-              )}
+              <div className="seg">
+                <button className={chartTf === "1m" ? "on" : ""} onClick={() => setChartTf("1m")}>
+                  1m Micro
+                </button>
+                <button className={chartTf === "5m" ? "on" : ""} onClick={() => setChartTf("5m")}>
+                  5m Session
+                </button>
+              </div>
             </div>
 
-            {((S?.horizons || []) as HorizonForecast[]).slice(0, 3).map((h) => {
-              const dn = Math.round((h.p_down ?? 0.5) * 100);
-              const up = 100 - dn;
-              const noEdge = h.key !== "NOW" && isNoEdgeProbability(up, 2);
-              return (
-                <div className="hz-cell" key={h.key}>
-                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5 }}>
-                    <span style={{ fontWeight: 700 }}>5m · {h.key}</span>
-                    <span className="mut mono">{h.window}</span>
+            <PriceChart
+              bars={bars}
+              tf={chartTf}
+              theme={theme}
+              livePrice={livePrice}
+              openPosition={P}
+              recentTrades={recentAll}
+            />
+
+            {horizons.length > 0 && (
+              <details className="hz-details tabular">
+                <summary>
+                  <span>Multi-Horizon Context (5m · 10m · 30m Cones)</span>
+                  <span className="mut">Click to inspect secondary horizon probabilities</span>
+                </summary>
+                <div className="hz-strip">
+                  {horizons.map((h) => {
+                    const dn = Math.round((h.p_down ?? 0.5) * 100);
+                    const up = 100 - dn;
+                    const noEdge = h.key !== "NOW" && isNoEdgeProbability(up, 2);
+                    return (
+                      <div className="hz-cell" key={h.key}>
+                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5 }}>
+                          <span style={{ fontWeight: 700 }}>5m · {h.key}</span>
+                          <span className="mut mono">{h.window}</span>
+                        </div>
+                        {h.late ? (
+                          <div className="prob-bar">
+                            <div className="n">Closed · 09:15 AM</div>
+                          </div>
+                        ) : (
+                          <div className="prob-bar">
+                            {noEdge ? (
+                              <div className="n">No edge ({dn}% / {up}%)</div>
+                            ) : (
+                              <>
+                                <div className="d" style={{ width: `${Math.min(74, Math.max(26, dn))}%` }}>
+                                  ▼ {dn}%
+                                </div>
+                                <div className="u" style={{ width: `${100 - Math.min(74, Math.max(26, dn))}%` }}>
+                                  ▲ {up}%
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        )}
+                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5 }} className="mut">
+                          <span>Exp {fmtSgn(h.exp_pts || 0, 0)}p</span>
+                          <span>{h.lo && h.hi ? `${Math.round(h.lo)}–${Math.round(h.hi)}` : "—"}</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </details>
+            )}
+          </section>
+
+          {/* 6.3 DAILY / SESSION PROFIT-CAPTURE SUMMARY CARD */}
+          {summaryCard && (
+            <section className="card tabular" data-testid="daily-summary-card">
+              <div className="sec-bar">
+                <div>
+                  <div className="sec-title">
+                    {summaryCard.is_today ? "Today's Profit-Capture Summary" : `Latest Session Summary (${summaryCard.session_date})`}
                   </div>
-                  {h.late ? (
-                    <div className="prob-bar"><div className="n">Closed · 09:15 AM</div></div>
-                  ) : (
-                    <div className="prob-bar">
-                      {noEdge ? (
-                        <div className="n">No edge ({dn}% / {up}%)</div>
-                      ) : (
-                        <>
-                          <div className="d" style={{ width: `${Math.min(74, Math.max(26, dn))}%` }}>▼ {dn}%</div>
-                          <div className="u" style={{ width: `${100 - Math.min(74, Math.max(26, dn))}%` }}>▲ {up}%</div>
-                        </>
-                      )}
-                    </div>
-                  )}
-                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5 }} className="mut">
-                    <span>Exp {fmtSgn(h.exp_pts || 0, 0)}p</span>
-                        <span>{h.lo && h.hi ? `${Math.round(h.lo)}–${Math.round(h.hi)}` : "—"}</span>
+                  <div className="sec-sub">
+                    {summaryCard.scope} · CALL vs PUT mix, ₹ captured vs peak available &amp; exit reasons
                   </div>
                 </div>
-              );
-            })}
-          </div>
-        </section>
-
-        {/* UNIFIED EXECUTION & SHADOW LEDGER CARD */}
-        <section className="card">
-          <div className="sec-bar">
-            <span className="sec-title">Paper Scalps &amp; Shadow Telemetry</span>
-            <span className="sec-sub tabular">
-              Shared Portfolio Equity ₹{Math.round(sharedEq).toLocaleString("en-IN")} (1 Pool)
-            </span>
-          </div>
-          <div className="card-body">
-            {["signal", "manual", "shadow"].map((bk) => {
-              const t = D?.today?.[bk];
-              if (!t) return null;
-              const title =
-                bk === "signal"
-                  ? "Verified Signals (Execution)"
-                  : bk === "manual"
-                    ? "Confirmed Manual (Execution)"
-                    : "Shadow Telemetry (Zero Capital)";
-              return (
-                <div key={bk} style={{ marginBottom: 14 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-                    <span style={{ fontWeight: 700 }}>
-                      {title}{" "}
-                      <span className="mut" style={{ fontWeight: 500 }}>
-                        · {t.trades} tr ({t.wins}W, PF {t.profit_factor ?? "—"})
-                      </span>
-                    </span>
-                    <span className={`tabular ${pnlCls(t.rs)}`} style={{ fontWeight: 700 }}>
-                      Today {fmtRs(t.rs)} · Pool ₹{Math.round(t.balance).toLocaleString("en-IN")}
-                    </span>
+                <span className={`chip ${pnlCls(summaryCard.net_rs)}`} style={{ fontWeight: 750 }}>
+                  Net {fmtRs(summaryCard.net_rs)}
+                </span>
+              </div>
+              <div className="card-body">
+                <div className="live-pos-grid" style={{ marginBottom: 10 }}>
+                  <div className="stat-tile">
+                    <div className="mut" style={{ fontSize: 11 }}>Trades (CALL / PUT)</div>
+                    <div style={{ fontWeight: 800, fontSize: 15 }}>
+                      {summaryCard.total_trades} ({summaryCard.calls}C / {summaryCard.puts}P)
+                    </div>
                   </div>
-                  {t.last?.length > 0 && (
-                    <table className="tabular">
-                      <thead>
-                        <tr>
-                          <th>Side</th>
-                          <th>In</th>
-                          <th>Out</th>
-                          <th>Exit</th>
-                          <th className="r">Lots</th>
-                          <th className="r">Opt Pts</th>
-                          <th className="r">P&amp;L ₹</th>
-                          <th className="r">Pool Balance ₹</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {(t.last as ScalpClosedTradeRow[]).slice(0, 8).map((r, idx: number) => (
+                  <div className="stat-tile">
+                    <div className="mut" style={{ fontSize: 11 }}>Win Rate</div>
+                    <div style={{ fontWeight: 800, fontSize: 15 }}>{summaryCard.win_pct}%</div>
+                  </div>
+                  <div className="stat-tile">
+                    <div className="mut" style={{ fontSize: 11 }}>₹ Captured vs Peak</div>
+                    <div className="up" style={{ fontWeight: 800, fontSize: 15 }}>
+                      {fmtRs(summaryCard.captured_rs)} / {fmtRs(summaryCard.peak_available_rs)} ({summaryCard.capture_pct}%)
+                    </div>
+                  </div>
+                  <div className="stat-tile">
+                    <div className="mut" style={{ fontSize: 11 }}>Left Behind From Peak</div>
+                    <div className="warn" style={{ fontWeight: 800, fontSize: 15 }}>
+                      ₹{Math.round(summaryCard.left_behind_rs).toLocaleString("en-IN")}
+                    </div>
+                  </div>
+                </div>
+                {summaryCard.top_exits.length > 0 && (
+                  <div style={{ fontSize: 12 }} className="mut">
+                    <strong style={{ color: "var(--ink-2)" }}>Most common exits:</strong>{" "}
+                    {summaryCard.top_exits.map((e) => `${e.reason} (${e.count})`).join(" · ")}
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+
+          {/* 4. UNIFIED LEDGER + RECENT TRADES ON MAIN TAB (NO FAKE SHADOW POOL BALANCE) */}
+          <section className="card">
+            <div className="sec-bar">
+              <span className="sec-title">Paper Scalps &amp; Recent Trade Tape</span>
+              <span className="sec-sub tabular">
+                Unified Portfolio Equity ₹{Math.round(sharedEq).toLocaleString("en-IN")} (1 Shared Pool)
+              </span>
+            </div>
+            <div className="card-body">
+              {["signal", "manual", "shadow"].map((bk) => {
+                const t = D?.today?.[bk];
+                if (!t || !t.trades) return null;
+                const isExec = bk === "signal" || bk === "manual";
+                const title =
+                  bk === "signal"
+                    ? "Verified Signals (Execution)"
+                    : bk === "manual"
+                      ? "Confirmed Manual (Execution)"
+                      : "Shadow Telemetry (Zero Capital · Hypothetical)";
+                return (
+                  <div key={bk} style={{ marginBottom: 14 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                      <span style={{ fontWeight: 700 }}>
+                        {title}{" "}
+                        <span className="mut" style={{ fontWeight: 500 }}>
+                          · {t.trades} tr ({t.wins}W, PF {t.profit_factor ?? "—"})
+                        </span>
+                      </span>
+                      <span className={`tabular ${pnlCls(t.rs)}`} style={{ fontWeight: 700 }}>
+                        {isExec ? `Today ${fmtRs(t.rs)}` : `Hypothetical ${fmtRs(t.rs)}`}
+                      </span>
+                    </div>
+                    {t.last?.length > 0 && (
+                      <table className="tabular">
+                        <thead>
+                          <tr>
+                            <th>Side</th>
+                            <th>In</th>
+                            <th>Out</th>
+                            <th>Exit Reason</th>
+                            <th className="r">Lots</th>
+                            <th className="r">Opt Pts</th>
+                            <th className="r">P&amp;L ₹</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {(t.last as ScalpClosedTradeRow[]).slice(0, 6).map((r, idx: number) => (
+                            <tr key={idx}>
+                              <td className={r.side === "CALL" ? "up" : "down"} style={{ fontWeight: 700 }}>
+                                {r.side === "CALL" ? "▲ CALL" : "▼ PUT"}
+                              </td>
+                              <td className="mono">{r.entry_time}</td>
+                              <td className="mono">{r.exit_time}</td>
+                              <td>{r.reason}</td>
+                              <td className="r">{r.lots}</td>
+                              <td className={`r ${pnlCls(r.option_pts)}`}>{fmtSgn(r.option_pts, 1)}</td>
+                              <td className={`r ${pnlCls(r.rs)}`} style={{ fontWeight: 700 }}>{fmtRs(r.rs)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                );
+              })}
+
+              {/* Compact Recent Trades list across books so main tab is never blank when today == 0 */}
+              {recentAll.length > 0 ? (
+                <div>
+                  <div className="sec-title" style={{ fontSize: 12.5, marginBottom: 8 }}>
+                    Recent Closed Scalps (All Books)
+                  </div>
+                  <table className="tabular">
+                    <thead>
+                      <tr>
+                        <th>Book</th>
+                        <th>Side</th>
+                        <th>Session</th>
+                        <th>Exit Reason</th>
+                        <th className="r">Opt Pts</th>
+                        <th className="r">P&amp;L ₹</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {recentAll.slice(0, 8).map((r, idx) => {
+                        const isExec = r.kind === "signal" || r.kind === "manual";
+                        return (
                           <tr key={idx}>
+                            <td>
+                              <span className={`chip ${isExec ? "ok" : ""}`} style={{ fontSize: 10.5, padding: "1px 7px" }}>
+                                {r.kind || "signal"}
+                              </span>
+                            </td>
                             <td className={r.side === "CALL" ? "up" : "down"} style={{ fontWeight: 700 }}>
                               {r.side === "CALL" ? "▲ CALL" : "▼ PUT"}
                             </td>
-                            <td className="mono">{r.entry_time}</td>
-                            <td className="mono">{r.exit_time}</td>
+                            <td className="mono mut">
+                              {r.date ? `${r.date.slice(5)} ` : ""}
+                              {r.entry_time}→{r.exit_time}
+                            </td>
                             <td>{r.reason}</td>
-                            <td className="r">{r.lots}</td>
                             <td className={`r ${pnlCls(r.option_pts)}`}>{fmtSgn(r.option_pts, 1)}</td>
                             <td className={`r ${pnlCls(r.rs)}`} style={{ fontWeight: 700 }}>{fmtRs(r.rs)}</td>
-                            <td className="r">₹{Math.round(r.balance).toLocaleString("en-IN")}</td>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  )}
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
-              );
-            })}
-            {!D?.today?.signal && !D?.today?.manual && !D?.today?.shadow && (
-              <div className="mut">No valid-session paper scalps closed yet today.</div>
-            )}
-          </div>
-        </section>
+              ) : (
+                !D?.today?.signal?.trades &&
+                !D?.today?.manual?.trades && (
+                  <div className="mut">No closed paper or shadow scalps recorded yet.</div>
+                )
+              )}
+            </div>
+          </section>
+        </div>
+
+        {/* RIGHT COLUMN: ORDER TICKET + HONEST INDEX TAPE */}
+        <aside className="trade-ticket" id="scalpTop">
+          <ScalpTicket
+            D={D}
+            R={R}
+            C={C}
+            P={P}
+            M={M}
+            edgeProven={edgeProven}
+            gates={gates}
+            armed={armed}
+            cancelArm={cancelArm}
+            nowMs={nowMs}
+            armManual={armManual}
+            confirmManual={confirmManual}
+            scalpAct={scalpAct}
+          />
+
+          <section className="card">
+            <div className="sec-bar">
+              <span className="sec-title">Index Tick Tape</span>
+              <span className={`chip ${isFeedLive ? "ok" : ""}`} data-testid="tape-status-chip">
+                {tapeBadgeText}
+              </span>
+            </div>
+            <div className="card-body mono">
+              {(D?.tape || []).length === 0 ? (
+                <div className="mut" style={{ fontFamily: "inherit" }}>
+                  {D?.open
+                    ? "Waiting for live NSE ticks…"
+                    : `Market closed · Last session close ${R?.price ? R.price.toFixed(2) : "—"} (${lastSessDate})`}
+                </div>
+              ) : (
+                (D?.tape || []).slice(0, 10).map((tk, i) => (
+                  <div
+                    key={i}
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "68px 1fr auto",
+                      padding: "4px 0",
+                      borderBottom: i === Math.min((D?.tape?.length || 1) - 1, 9) ? 0 : "1px solid var(--border)",
+                      fontSize: 12,
+                    }}
+                  >
+                    <span className="mut">{tk.t}</span>
+                    <span className={pnlCls(tk.d)} style={{ fontWeight: 650 }}>{tk.p.toFixed(2)}</span>
+                    <span className={pnlCls(tk.d)}>
+                      {tk.d ? `${tk.d > 0 ? "▲ " : "▼ "}${fmtSgn(tk.d, 2)}` : "·"}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+          </section>
+        </aside>
       </div>
-
-      {/* RIGHT COLUMN: ORDER TICKET CARD + LIVE TAPE CARD */}
-      <aside className="trade-ticket" id="scalpTop">
-        <ScalpTicket
-          D={D}
-          R={R}
-          C={C}
-          P={P}
-          M={M}
-          edgeProven={edgeProven}
-          gates={gates}
-          armed={armed}
-          cancelArm={cancelArm}
-          nowMs={nowMs}
-          armManual={armManual}
-          confirmManual={confirmManual}
-          scalpAct={scalpAct}
-        />
-
-        <section className="card">
-          <div className="sec-bar">
-            <span className="sec-title">Live Index Tape</span>
-            <span className={`chip ${sseConnected ? "ok" : ""}`}>{sseConnected ? "SSE Live" : "Polling"}</span>
-          </div>
-          <div className="card-body mono">
-            {(D?.tape || []).length === 0 ? (
-              <div className="mut" style={{ fontFamily: "inherit" }}>Waiting for live NSE ticks…</div>
-            ) : (
-              (D?.tape || []).slice(0, 10).map((tk, i) => (
-                <div
-                  key={i}
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "68px 1fr auto",
-                    padding: "4px 0",
-                    borderBottom: i === Math.min((D?.tape?.length || 1) - 1, 9) ? 0 : "1px solid var(--border)",
-                    fontSize: 12,
-                  }}
-                >
-                  <span className="mut">{tk.t}</span>
-                  <span className={pnlCls(tk.d)} style={{ fontWeight: 650 }}>{tk.p.toFixed(2)}</span>
-                  <span className={pnlCls(tk.d)}>
-                    {tk.d ? `${tk.d > 0 ? "▲ " : "▼ "}${fmtSgn(tk.d, 2)}` : "·"}
-                  </span>
-                </div>
-              ))
-            )}
-          </div>
-        </section>
-      </aside>
     </div>
   );
 }

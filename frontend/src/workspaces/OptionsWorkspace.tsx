@@ -1,4 +1,5 @@
-import { isNoEdgeProbability, type GateCheckResult } from "../gates";
+import { InfoTip } from "../components/InfoTip";
+import { fmtSgn, isNoEdgeProbability, type GateCheckResult } from "../gates";
 import type { OptionChainLadderRow, ScalpState } from "../types";
 
 interface OptionsWorkspaceProps {
@@ -10,21 +11,76 @@ interface OptionsWorkspaceProps {
 
 export function OptionsWorkspace({ D, S, gates, pos30Act }: OptionsWorkspaceProps) {
   const bestSide = (D?.live || D?.signal)?.best || "CALL";
-  const greeks = D?.chain?.greeks?.[bestSide] || D?.chain?.greeks?.CALL;
+  const ch = D?.chain;
+  const greeks = ch?.greeks?.[bestSide] || ch?.greeks?.CALL;
+  const isSnapshot = Boolean(!D?.open || ch?.cached);
+  const callOiChg = Number(ch?.near_call_oi_chg || 0);
+  const putOiChg = Number(ch?.near_put_oi_chg || 0);
+  const oiBias =
+    putOiChg > callOiChg * 1.15
+      ? "Put writers building support (Bullish OI)"
+      : callOiChg > putOiChg * 1.15
+        ? "Call writers building resistance (Bearish OI)"
+        : "Balanced near-ATM OI build-up";
 
   return (
     <div className="grid-2">
       <section className="card">
         <div className="sec-bar">
           <div>
-            <div className="sec-title">NSE Option Chain &amp; Greeks</div>
-            <div className="sec-sub">Live depth of market around ATM strike</div>
+            <div className="sec-title">
+              {isSnapshot ? "Last Session Option-Chain Snapshot" : "NSE Option Chain & Greeks"}
+            </div>
+            <div className="sec-sub">
+              {isSnapshot && ch?.date
+                ? `Recorded close ${ch.date} ${ch.time || "15:29"} · Next-session planning levels`
+                : "Live depth of market, OI walls, Max Pain & ATM Greeks"}
+            </div>
           </div>
-          <span className="chip tabular">
-            ATM {D?.chain?.atm ?? "—"} · PCR {D?.chain?.pcr ?? "—"} · IV {D?.chain?.atm_iv ?? "—"}%
+          <span className={`chip tabular ${isSnapshot ? "warn" : "ok"}`}>
+            ATM {ch?.atm ?? "—"} · PCR {ch?.pcr ?? "—"} · IV {ch?.atm_iv ?? "—"}%
           </span>
         </div>
         <div className="card-body tabular">
+          {ch && (
+            <div className="live-pos-grid" style={{ marginBottom: 12 }}>
+              <div className="stat-tile">
+                <div className="mut" style={{ fontSize: 11 }}>
+                  Max Pain / Straddle{" "}
+                  <InfoTip text="Max Pain is the strike where option buyers lose the most at expiry; Straddle is ATM CE + PE combined premium." />
+                </div>
+                <div style={{ fontWeight: 800, fontSize: 14 }}>
+                  {ch.max_pain ?? ch.atm ?? "—"} · {ch.straddle ? `₹${Number(ch.straddle).toFixed(0)}` : "—"}
+                </div>
+              </div>
+              <div className="stat-tile">
+                <div className="mut" style={{ fontSize: 11 }}>Call Wall / Put Wall</div>
+                <div style={{ fontWeight: 800, fontSize: 14 }}>
+                  <span className="down">{ch.call_wall ?? "—"}</span> / <span className="up">{ch.put_wall ?? "—"}</span>
+                </div>
+              </div>
+              <div className="stat-tile">
+                <div className="mut" style={{ fontSize: 11 }}>Near Call ΔOI</div>
+                <div style={{ fontWeight: 800, fontSize: 14 }}>
+                  {callOiChg ? `${fmtSgn(callOiChg / 1000, 0)}k` : "0k"}
+                </div>
+              </div>
+              <div className="stat-tile">
+                <div className="mut" style={{ fontSize: 11 }}>Near Put ΔOI</div>
+                <div style={{ fontWeight: 800, fontSize: 14 }}>
+                  {putOiChg ? `${fmtSgn(putOiChg / 1000, 0)}k` : "0k"}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {ch && (
+            <div className="why-note" style={{ marginBottom: 12 }}>
+              <strong style={{ color: "var(--ink)" }}>OI Build-Up Read:</strong> {oiBias}
+              {ch.expiry ? ` · Expiry ${ch.expiry}` : ""}
+            </div>
+          )}
+
           {greeks && (
             <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8, marginBottom: 14 }}>
               {[
@@ -41,7 +97,7 @@ export function OptionsWorkspace({ D, S, gates, pos30Act }: OptionsWorkspaceProp
             </div>
           )}
 
-          {D?.chain?.ladder?.length ? (
+          {ch?.ladder?.length ? (
             <table>
               <thead>
                 <tr>
@@ -53,10 +109,10 @@ export function OptionsWorkspace({ D, S, gates, pos30Act }: OptionsWorkspaceProp
                 </tr>
               </thead>
               <tbody>
-                {(D.chain.ladder as OptionChainLadderRow[]).map((r) => (
+                {(ch.ladder as OptionChainLadderRow[]).map((r) => (
                   <tr
                     key={r.strike}
-                    style={r.strike === D.chain?.atm ? { background: "var(--accent-dim)", fontWeight: 750 } : undefined}
+                    style={r.strike === ch?.atm ? { background: "var(--accent-dim)", fontWeight: 750 } : undefined}
                   >
                     <td className="r">{Math.round((r.ce_oi || 0) / 1000)}k</td>
                     <td className="r up" style={{ fontWeight: 650 }}>{r.ce_ltp ? r.ce_ltp.toFixed(1) : "—"}</td>
@@ -68,7 +124,7 @@ export function OptionsWorkspace({ D, S, gates, pos30Act }: OptionsWorkspaceProp
               </tbody>
             </table>
           ) : (
-            <div className="mut">Live NSE option chain populates automatically during trading hours.</div>
+            <div className="mut">No recorded NSE option-chain CSV on disk yet — populates automatically on next session open.</div>
           )}
         </div>
       </section>
@@ -80,7 +136,7 @@ export function OptionsWorkspace({ D, S, gates, pos30Act }: OptionsWorkspaceProp
             <div className="sec-sub">Multi-indicator checklist &amp; 50-stock cash/futures breadth</div>
           </div>
           <span className={`chip ${gates.sessionOk ? "ok" : ""}`}>
-            {gates.sessionOk ? "✓ 09:20–15:10 Open" : "Outside session"}
+            {gates.sessionOk ? "✓ 09:20–15:10 Open" : "Last Session Snapshot"}
           </span>
         </div>
         <div className="card-body">
@@ -135,7 +191,8 @@ export function OptionsWorkspace({ D, S, gates, pos30Act }: OptionsWorkspaceProp
 
           <div className="why-note">
             <strong style={{ color: "var(--ink)" }}>50-Stock Cash &amp; Futures Flow:</strong>{" "}
-            {D?.flow?.lean?.label || "Standby"} · Breadth {D?.flow?.adv ?? "—"} advancing / {D?.flow?.dec ?? "—"} declining
+            {D?.flow?.lean?.label || (D?.open ? "Standby" : "Market closed — resumes 09:15 IST")} · Breadth{" "}
+            {D?.flow?.adv ?? "—"} advancing / {D?.flow?.dec ?? "—"} declining
           </div>
         </div>
       </section>

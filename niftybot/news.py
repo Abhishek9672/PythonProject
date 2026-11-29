@@ -45,13 +45,62 @@ NEWS_HIGH_IMPACT = {
 }
 
 
-def news_score(title: str) -> tuple[int, list[str]]:
-    """Keyword mood of one headline (+1 / 0 / -1) and its high-impact topics."""
+NEWS_MARKET_ANCHORS = (
+    "nifty", "sensex", "nse", "bse", "dalal street", "indian stock", "indian market",
+    "rbi", "sebi", "rupee", "inr", "fii", "fpi", "dii", "gift nifty", "bank nifty",
+    "market", "stocks", "shares", "equit", "index", "indices", "futures", "options",
+    "yield", "bond", "treasury", "crude", "brent", "opec", "oil price", "oil supply",
+    "oil flows", "hormuz", "gold", "fed ", "fomc", "powell", "ecb", "boj",
+    "repo rate", "rate cut", "rate hike", "cuts rate", "hikes rate", "monetary policy",
+    "inflation", "cpi", "gdp", "jobs data", "jobs report", "payroll", "pmi", "iip",
+    "tariff", "trade deal", "import duty", "export ban", "sanctions on", "oil sanctions",
+    "earnings", "profit", "revenue", "ipo", "wall street", "nasdaq", "s&p", "dow",
+    "nikkei", "hang seng", "kospi", "it stocks", "banking stocks", "psu", "budget", "gst",
+)
+NEWS_NON_MARKET_NOISE = (
+    "family seeks rescue", "worker allegedly", "forced into", "fda", "peptide",
+    "celebrity", "bollywood", "cricket", "ipl ", "murder", "kidnap", "horoscope",
+    "recipe", "dating", "swimming the", "environmental toll", "fashion", "movie review",
+)
+NEWS_DIRECT_TRANSMISSION = (
+    "nifty", "sensex", "stocks", "shares", "market", "equit", "rbi", "sebi", "fed ",
+    "fomc", "rate", "crude", "brent", "oil", "opec", "tariff", "fii", "fpi", "rupee",
+    "inflation", "cpi", "gdp", "jobs", "yield", "rally", "rallies", "tumble", "plunge",
+    "crash", "sell-off", "selloff", "surge", "soar", "slump",
+)
+
+
+def is_market_relevant_headline(title: str) -> bool:
+    """True only when a headline has a genuine India/global macro or financial-market link,
+    filtering out human-interest, medical, entertainment, or non-market wire noise."""
     t = " " + title.lower() + " "
+    has_anchor = any(a in t for a in NEWS_MARKET_ANCHORS)
+    if not has_anchor:
+        return False
+    if any(noise in t for noise in NEWS_NON_MARKET_NOISE):
+        # Reject human-interest / medical noise unless explicitly tied to Nifty/Sensex/crude/RBI/stocks
+        hard_fin = ("nifty", "sensex", "stocks", "shares", "rbi", "sebi", "crude price", "brent")
+        if not any(hf in t for hf in hard_fin):
+            return False
+    return True
+
+
+def news_score(title: str) -> tuple[int, list[str]]:
+    """Conservative market mood (+1 CALL / 0 Neutral / -1 PUT) and high-impact topics.
+    Returns 0 (Neutral) unless the headline is market-relevant AND shows confident directional transmission."""
+    t = " " + title.lower() + " "
+    topics = [k for k, words in NEWS_HIGH_IMPACT.items() if any(w in t for w in words)]
+    if not is_market_relevant_headline(title):
+        return 0, []
     pos = sum(w in t for w in NEWS_POS)
     neg = sum(w in t for w in NEWS_NEG)
-    topics = [k for k, words in NEWS_HIGH_IMPACT.items() if any(w in t for w in words)]
-    return (1 if pos > neg else -1 if neg > pos else 0), topics
+    diff = pos - neg
+    if diff == 0:
+        return 0, topics
+    has_direct = any(d in t for d in NEWS_DIRECT_TRANSMISSION)
+    if abs(diff) >= 2 or (abs(diff) >= 1 and has_direct):
+        return (1 if diff > 0 else -1), topics
+    return 0, topics
 
 
 def parse_rss(xml_text: str, source: str) -> list[dict]:
@@ -122,6 +171,8 @@ def fetch_news(feeds: list = NEWS_FEEDS, max_age_h: float = 6.0, now: datetime |
         key = " ".join(sorted(set(words)))            # same story reworded by two feeds -> once
         age_h = (now - it["time"]).total_seconds() / 3600
         if key in seen or age_h > max_age_h or age_h < -0.5:
+            continue
+        if not is_market_relevant_headline(it["title"]):
             continue
         seen.add(key)
         it["mood"], it["topics"] = news_score(it["title"])

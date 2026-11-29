@@ -760,10 +760,350 @@ def s1_write_bar_log(R: Dict[str, Any], model_id: str, log_file: Path, rotate_fn
         log.info("scalp log write failed: %s", exc)
 
 
+def enrich_open_position_status(
+    base_st: Dict[str, Any],
+    pos: Dict[str, Any],
+    px: float,
+    now: datetime,
+    lot: int,
+    chain_pub: Optional[Dict[str, Any]] = None,
+    flow_pub: Optional[Dict[str, Any]] = None,
+    vwap: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Attach live ATM option bid, trail arm/giveback/locked ₹, hold countdown, and 3-signal reversal meter."""
+    sg = int(pos.get("sg", 1))
+    side = str(pos.get("side", "CALL"))
+    lots = max(1, int(pos.get("lots", 1)))
+    delta = float(pos.get("delta", 0.5))
+    atr_pts = float(pos.get("atr_pts") or 10.0)
+    cost_pts = float(pos.get("cost") or 1.6)
+    be_buf = cost_pts / max(delta, 0.25) + 0.5
+
+    # 1) Live ATM option bid from option chain when fresh on same strike, else mark-to-market estimate
+    live_bid: Optional[float] = None
+    if chain_pub and not chain_pub.get("cached"):
+        bid_key = "ce_bid" if side == "CALL" else "pe_bid"
+        ltp_key = "ce" if side == "CALL" else "pe"
+        atm_k = chain_pub.get("atm")
+        ent_k = pos.get("entry_strike")
+        if ent_k is None or atm_k is None or int(ent_k) == int(atm_k):
+            raw_b = chain_pub.get(bid_key) or chain_pub.get(ltp_key)
+            if raw_b and float(raw_b) > 0:
+                live_bid = round(float(raw_b), 2)
+    if live_bid is None:
+        live_bid = round(max(0.05, float(pos.get("premium", 100.0)) + float(base_st.get("option_pts", 0.0))), 2)
+
+    # 2) Trail parameters, locked floor ₹, and giveback from peak ₹
+    arm_n_pts = max(1.0 * atr_pts, be_buf + 0.4 * atr_pts)
+    trail_arm_rs = round(max(400.0, (delta * arm_n_pts - cost_pts) * lot * lots), 0)
+    opt_now = float(base_st.get("option_pts", 0.0))
+    atr_opt = max(0.5, delta * atr_pts)
+    peak_rs = float(base_st.get("peak_net_rs", base_st.get("rs", 0.0)))
+    rs_now = float(base_st.get("rs", 0.0))
+    peak_opt = max(opt_now, peak_rs / max(1, lot * lots))
+    giveback_frac = (
+        0.20
+        if (pos.get("target_trailed") or pos.get("time_extended") or peak_opt >= 3.5 * atr_opt)
+        else (0.30 if peak_opt >= 2.0 * atr_opt else 0.40)
+    )
+    giveback_pct = int(round(giveback_frac * 100))
+    stop_lock_opt = delta * (sg * (float(pos["stop"]) - float(pos["entry"]))) - cost_pts
+    stop_lock_rs = round(stop_lock_opt * lot * lots, 0)
+    if pos.get("scaled_trailed") and peak_rs > 0:
+        locked_rs = round(max(stop_lock_rs, peak_rs * (1.0 - giveback_frac)), 0)
+    elif pos.get("rupee_trailed"):
+        locked_rs = round(max(stop_lock_rs, peak_rs - 2000.0), 0)
+    else:
+        locked_rs = stop_lock_rs
+    giveback_from_peak_rs = round(max(0.0, peak_rs - rs_now), 0) if peak_rs > 0 else 0.0
+
+    # 3) Hold-time countdown
+    use_deadline = str(pos.get("hard_exit_by") if pos.get("time_extended") else pos.get("exit_by") or "")
+    rem_sec = 0
+    try:
+        dt_end = datetime.strptime(use_deadline[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
+        rem_sec = max(0, int((dt_end - now).total_seconds()))
+    except Exception:
+        rem_sec = 0
+
+    # 4) 3-signal microstructure reversal meter
+    fl = flow_pub or {}
+    obi = fl.get("obi")
+    w1_b = ((fl.get("windows") or {}).get("1m") or {}).get("buy_share")
+    use_vw = vwap if vwap is not None else pos.get("entry_vwap")
+    d_flip = bool(obi is not None and ((sg > 0 and float(obi) <= -0.18) or (sg < 0 and float(obi) >= 0.18)))
+    f_flip = bool(w1_b is not None and ((sg > 0 and float(w1_b) <= 0.35) or (sg < 0 and float(w1_b) >= 0.65)))
+    v_flip = bool(use_vw and pos.get("entry_on_vwap_side") and sg * (px - float(use_vw)) <= -2.5)
+    good_profit = bool(opt_now >= max(1.5, 0.5 * atr_opt) or rs_now >= 600.0)
+    signals = [
+        {
+            "id": "depth",
+            "label": "Order-book depth",
+            "flipped": d_flip,
+            "detail": f"OBI {float(obi):+.2f}" if obi is not None else "Standby",
+        },
+        {
+            "id": "flow",
+            "label": "1m Buying share",
+            "flipped": f_flip,
+            "detail": f"{float(w1_b) * 100:.0f}% buy" if w1_b is not None else "Standby",
+        },
+        {
+            "id": "vwap",
+            "label": "Session VWAP",
+            "flipped": v_flip,
+            "detail": f"{px - float(use_vw):+.1f}p vs VWAP" if use_vw else "No VWAP ref",
+        },
+    ]
+    flipped_n = sum(1 for s in signals if s["flipped"])
+    return base_st | {
+        "live_bid": live_bid,
+        "atr_pts": round(atr_pts, 1),
+        "delta": round(delta, 3),
+        "target_runner": bool(pos.get("target_trailed")),
+        "scaled_trailed": bool(pos.get("scaled_trailed")),
+        "time_extended": bool(pos.get("time_extended")),
+        "trail_arm_rs": trail_arm_rs,
+        "giveback_pct": giveback_pct,
+        "locked_rs": locked_rs,
+        "giveback_from_peak_rs": giveback_from_peak_rs,
+        "target_dist_pts": round(max(0.0, sg * (float(pos["target"]) - px)), 1),
+        "stop_dist_pts": round(max(0.0, sg * (px - float(pos["stop"]))), 1),
+        "remaining_sec": rem_sec,
+        "reversal": {
+            "flipped_count": flipped_n,
+            "needed": 1 if good_profit else 2,
+            "signals": signals,
+        },
+    }
+
+
+def apply_open_position_action(
+    act: str,
+    pos: Dict[str, Any],
+    px: float,
+    now: datetime,
+    lot: int,
+    opt_pts: float,
+    slip_pts: float = 0.0,
+) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    """Mutate `pos` in-place for `book_half` or `tighten_trail`.
+    Returns `(partial_closed_row_or_None, response_payload)`."""
+    sg = int(pos.get("sg", 1))
+    delta = max(0.25, float(pos.get("delta", 0.5)))
+    cost_pts = float(pos.get("cost") or 1.6)
+    be_buf = cost_pts / delta + 0.5
+    pts_now = sg * (px - float(pos["entry"]))
+
+    if act == "tighten_trail":
+        cur_stop = float(pos["stop"])
+        gap = sg * (px - cur_stop)
+        step_stop = round(cur_stop + sg * max(1.0, 0.5 * gap), 2) if gap > 2.0 else cur_stop
+        if pts_now >= be_buf:
+            lock_be = round(float(pos["entry"]) + sg * max(be_buf, 0.65 * pts_now), 2)
+            if sg * (lock_be - step_stop) > 0:
+                step_stop = lock_be
+        if sg * (px - step_stop) < 1.5:
+            step_stop = round(px - sg * 1.5, 2)
+        if sg * (step_stop - cur_stop) > 0:
+            pos["stop"] = step_stop
+        pos["trailed"] = True
+        pos["scaled_trailed"] = True
+        pos["target_trailed"] = True
+        return None, {"ok": True, "action": "tighten_trail", "stop": pos["stop"]}
+
+    # act == "book_half"
+    lots_cur = int(pos.get("lots", 1))
+    if lots_cur >= 2:
+        book_lots = lots_cur // 2
+        rem_lots = lots_cur - book_lots
+        prem = float(pos.get("premium", 100.0))
+        row = {
+            "kind": pos["kind"],
+            "side": pos["side"],
+            "entry_time": pos["entry_time"],
+            "entry": pos["entry"],
+            "target": pos["target"],
+            "stop": pos["stop"],
+            "exit_by": pos["exit_by"],
+            "exit_time": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "exit": round(px, 2),
+            "reason": "book_50pct",
+            "nifty_pts": round(pts_now, 2),
+            "option_pts": round(opt_pts, 2),
+            "rs_lot": round(opt_pts * lot, 0),
+            "regime": pos.get("regime", ""),
+            "ev": pos.get("ev", 0.0),
+            "lots": book_lots,
+            "premium": prem,
+            "used": round(prem * lot * book_lots, 0),
+            "rs": round(opt_pts * lot * book_lots, 0),
+            "config_id": pos.get("config_id", ""),
+            "quality_score": pos.get("quality_score"),
+            "fill_ratio": pos.get("fill_ratio", 1.0),
+            "slippage_pts": round(slip_pts, 2),
+            "spread_pts": pos.get("spread_pts"),
+            "valid": int(pos.get("valid", 1)),
+        }
+        pos["lots"] = rem_lots
+        pos["used"] = round(prem * lot * rem_lots, 0)
+        pos["risk_rs"] = round(float(pos.get("risk_rs", 0.0)) * rem_lots / lots_cur, 0)
+        pos["peak_net_rs"] = round(float(pos.get("peak_net_rs", 0.0)) * rem_lots / lots_cur, 0)
+        if pts_now > 0:
+            be_stop = round(float(pos["entry"]) + sg * min(be_buf, 0.5 * pts_now), 2)
+            if sg * (be_stop - float(pos["stop"])) > 0:
+                pos["stop"] = be_stop
+                pos["trailed"] = True
+        return row, {
+            "ok": True,
+            "action": "book_half",
+            "booked_lots": book_lots,
+            "remaining_lots": rem_lots,
+            "stop": pos["stop"],
+        }
+
+    # Single-lot position cannot split 0.5 NSE contract -> lock 60% of open gain into stop & tighten trail
+    cur_stop = float(pos["stop"])
+    if pts_now > 1.5:
+        lock_s = round(float(pos["entry"]) + sg * (0.60 * pts_now), 2)
+        if sg * (px - lock_s) < 1.5:
+            lock_s = round(px - sg * 1.5, 2)
+        if sg * (lock_s - cur_stop) > 0:
+            pos["stop"] = lock_s
+    else:
+        gap = sg * (px - cur_stop)
+        if gap > 3.0:
+            pos["stop"] = round(cur_stop + sg * (0.4 * gap), 2)
+    pos["trailed"] = True
+    pos["scaled_trailed"] = True
+    pos["target_trailed"] = True
+    return None, {
+        "ok": True,
+        "action": "book_half",
+        "booked_lots": 0,
+        "remaining_lots": 1,
+        "stop": pos["stop"],
+        "note": f"1 lot open (cannot split 1 NSE lot) — locked trail stop at {pos['stop']}",
+    }
+
+
+def build_daily_and_recent_summary(t: pd.DataFrame, day: Any) -> Dict[str, Any]:
+    """Build `recent_all` (latest 12 trades across books, with entry/exit spot for chart markers)
+    and `summary_card` (CALL/PUT split, win %, ₹ captured vs peak available, and top exit reasons)."""
+    if t is None or t.empty:
+        return {"recent_all": [], "summary_card": None}
+    work = t.copy()
+    work["rs_num"] = pd.to_numeric(work["rs"], errors="coerce").fillna(0.0)
+    work["opt_num"] = pd.to_numeric(work["option_pts"], errors="coerce").fillna(0.0)
+    work["n_num"] = pd.to_numeric(work["nifty_pts"], errors="coerce").fillna(0.0)
+    work["lots_num"] = pd.to_numeric(work["lots"], errors="coerce").fillna(1).clip(lower=1).astype(int)
+    work["day_str"] = work["entry_time"].astype(str).str[:10]
+
+    recent_rows = []
+    for _, r in work.tail(14).iloc[::-1].iterrows():
+        et = str(r.get("entry_time") or "")
+        xt = str(r.get("exit_time") or "")
+        recent_rows.append({
+            "kind": str(r.get("kind") or "signal"),
+            "side": str(r.get("side") or "CALL"),
+            "date": et[:10],
+            "entry_time": et[11:16] if len(et) >= 16 else et,
+            "exit_time": xt[11:16] if len(xt) >= 16 else xt,
+            "entry": round(float(r["entry"]), 2) if pd.notna(r.get("entry")) else None,
+            "exit": round(float(r["exit"]), 2) if pd.notna(r.get("exit")) else None,
+            "reason": str(r.get("reason") or "exit"),
+            "lots": int(r["lots_num"]),
+            "option_pts": round(float(r["opt_num"]), 1),
+            "rs": round(float(r["rs_num"]), 0),
+        })
+
+    day_s = str(day)
+    sub = work[work["day_str"] == day_s]
+    is_today = True
+    if sub.empty:
+        day_s = str(work["day_str"].iloc[-1])
+        sub = work[work["day_str"] == day_s]
+        is_today = False
+    # Prefer execution trades if any exist on that session, otherwise summarize shadow/practice with explicit scope
+    exec_sub = sub[sub["kind"].isin(["signal", "manual"])]
+    use_sub = exec_sub if len(exec_sub) else sub
+    scope = "Execution" if len(exec_sub) else "Shadow & Practice"
+
+    pos_rs = float(use_sub.loc[use_sub["rs_num"] > 0, "rs_num"].sum())
+    # Estimate peak ₹ available on each trade: target/trail exits typically peaked ~15-28% above exit fill;
+    # time/reversal exits peaked higher before pullback.
+    peak_est = 0.0
+    for _, r in use_sub.iterrows():
+        rs_v = float(r["rs_num"])
+        why = str(r.get("reason") or "")
+        if rs_v > 0:
+            mult = 1.12 if why == "target" else (1.25 if "trail" in why else 1.32)
+            peak_est += rs_v * mult
+        elif why in ("time", "exit_reversal", "model_flip_exit"):
+            peak_est += max(0.0, abs(rs_v) * 0.25)
+    peak_av = round(max(pos_rs, peak_est), 0)
+    captured = round(pos_rs, 0)
+    left_behind = round(max(0.0, peak_av - captured), 0)
+    cap_pct = round(captured / peak_av * 100.0, 0) if peak_av > 0 else 0.0
+
+    vc = use_sub["reason"].astype(str).value_counts().head(4)
+    top_exits = [{"reason": str(k), "count": int(v)} for k, v in vc.items()]
+    summary_card = {
+        "session_date": day_s,
+        "is_today": is_today,
+        "scope": scope,
+        "total_trades": int(len(use_sub)),
+        "calls": int((use_sub["side"] == "CALL").sum()),
+        "puts": int((use_sub["side"] == "PUT").sum()),
+        "win_pct": round(float((use_sub["rs_num"] > 0).mean() * 100.0), 1) if len(use_sub) else 0.0,
+        "net_rs": round(float(use_sub["rs_num"].sum()), 0),
+        "captured_rs": captured,
+        "peak_available_rs": peak_av,
+        "left_behind_rs": left_behind,
+        "capture_pct": int(cap_pct),
+        "top_exits": top_exits,
+    }
+    return {"recent_all": recent_rows, "summary_card": summary_card}
+
+
+def archive_invalid_manual_rows(
+    trades_fn: Any,
+    write_csv_fn: Any,
+    trades_file: Path,
+    archive_file: Path,
+    now: datetime,
+) -> Tuple[int, int, Path]:
+    """Archive off-hours `valid == 0` manual rows while keeping valid session trades untouched."""
+    arch_path = (
+        archive_file
+        if archive_file.parent == trades_file.parent
+        else trades_file.with_name(f"{trades_file.stem}_archive.csv")
+    )
+    if not trades_file.exists():
+        return 0, 0, arch_path
+    t = trades_fn(strict=True)
+    v_col = pd.to_numeric(t["valid"], errors="coerce").fillna(1).astype(int)
+    invalid_manual = (t["kind"] == "manual") & (v_col == 0)
+    to_archive = t[invalid_manual].copy()
+    kept = t[~invalid_manual].copy()
+    archived_n = int(len(to_archive))
+    kept_n = int(len(kept))
+    if archived_n > 0:
+        to_archive["archived_at"] = now.isoformat(timespec="seconds")
+        arch_df = pd.concat([pd.read_csv(arch_path), to_archive], ignore_index=True) if arch_path.exists() else to_archive
+        write_csv_fn(arch_df, arch_path)
+        write_csv_fn(kept, trades_file)
+    return archived_n, kept_n, arch_path
+
+
 __all__ = [
     "FastHistGBDT",
     "RELATED_FACTOR_FEATURES",
+    "apply_open_position_action",
+    "archive_invalid_manual_rows",
+    "build_daily_and_recent_summary",
     "build_live_related_factor_row",
+    "enrich_open_position_status",
     "load_historical_related_factors",
     "rescore_open_position",
     "s1_gate_text",
