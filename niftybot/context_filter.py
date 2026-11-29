@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -902,6 +903,64 @@ def resolve_context_filter_mode(
     return False, "shadow"
 
 
+def estimate_reversal_risk(
+    pos: Dict[str, Any],
+    price: float,
+    flow_pub: Optional[Dict[str, Any]] = None,
+    vwap: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Point 10 & 11: EWMA-smoothed microstructure & MFE-path reversal probability estimator.
+    Smooths noisy single-tick OBI (`_obi_ewma`), uses timeframe-matched cash flow (`5m` on >=5m bars),
+    scales VWAP tolerance by ATR, and estimates reversal probability `prob` in `[0, 1]`."""
+    sg = int(pos.get("sg", 1))
+    pos_tf_m = int(pos.get("tf_min") or 1)
+    atr_pts = max(4.0, float(pos.get("atr_pts") or 10.0))
+    fl = flow_pub or {}
+    flips: List[str] = []
+
+    raw_obi = fl.get("obi")
+    obi_eff: Optional[float] = None
+    if raw_obi is not None:
+        raw_v = float(raw_obi)
+        prev_ewma = pos.get("_obi_ewma")
+        obi_eff = raw_v if prev_ewma is None else (0.45 * raw_v + 0.55 * float(prev_ewma))
+        pos["_obi_ewma"] = round(obi_eff, 4)
+        if (sg > 0 and obi_eff <= -0.18) or (sg < 0 and obi_eff >= 0.18):
+            flips.append(f"futures depth flipped ({obi_eff:+.2f})")
+
+    win_key = "5m" if pos_tf_m >= 5 else "1m"
+    w_flow = ((fl.get("windows") or {}).get(win_key) or (fl.get("windows") or {}).get("1m") or {})
+    b_sh = w_flow.get("buy_share")
+    if b_sh is not None:
+        if (sg > 0 and float(b_sh) <= 0.35) or (sg < 0 and float(b_sh) >= 0.65):
+            flips.append(f"{win_key} cash flow dried up ({float(b_sh)*100:.0f}% buy)")
+
+    use_vwap = vwap if vwap is not None else pos.get("entry_vwap")
+    vwap_tol = max(2.5, 0.25 * atr_pts) if pos_tf_m >= 5 else 2.5
+    vwap_gap = sg * (price - float(use_vwap)) if use_vwap is not None else None
+    if use_vwap and pos.get("entry_on_vwap_side") and vwap_gap is not None and vwap_gap <= -vwap_tol:
+        flips.append("lost session VWAP")
+
+    # Continuous logistic giveback-hazard model over smoothed OBI, flow share, VWAP loss, and MFE pullback
+    logit = -1.35
+    if obi_eff is not None:
+        adv_obi = -sg * obi_eff
+        logit += float(max(-0.8, min(1.8, adv_obi * 4.2)))
+    if b_sh is not None:
+        dir_buy = float(b_sh) if sg > 0 else (1.0 - float(b_sh))
+        logit += float(max(-0.8, min(1.8, (0.50 - dir_buy) * 5.5)))
+    if use_vwap and pos.get("entry_on_vwap_side") and vwap_gap is not None:
+        logit += float(max(-0.5, min(1.4, (-vwap_gap / max(vwap_tol, 1.0)) * 0.85)))
+    pts_now = sg * (price - float(pos.get("entry", price)))
+    mfe_now = max(0.0, float(pos.get("mfe_pts", 0.0)), pts_now)
+    if mfe_now >= 0.5 * atr_pts:
+        giveback_ratio = max(0.0, mfe_now - pts_now) / max(mfe_now, atr_pts)
+        logit += float(min(1.2, giveback_ratio * 1.6))
+    prob = 1.0 / (1.0 + math.exp(-max(-50.0, min(50.0, logit))))
+    pos["reversal_prob"] = round(prob, 3)
+    return {"flips": flips, "prob": round(prob, 3), "obi_ewma": obi_eff, "vwap_tol": round(vwap_tol, 2)}
+
+
 def detect_tick_reversal(
     pos: Dict[str, Any],
     price: float,
@@ -910,32 +969,13 @@ def detect_tick_reversal(
     in_good_profit: bool = False,
 ) -> Tuple[bool, List[str]]:
     """Deterministic microstructure reversal detector (runs in <0.05 ms on ticks, zero LLM).
-    Item #12: Exits on 1-of-3 adverse signals when in good profit to protect gains, and requires
-    2-of-3 near breakeven/small loss to avoid getting shaken out by single-tick noise."""
+    Uses EWMA-smoothed OBI, timeframe-scaled cash flow (`5m` on >=5m bars), and ATR-scaled VWAP tolerance."""
     if not flow_pub and vwap is None:
         return False, []
-    sg = int(pos.get("sg", 1))
-    pos_tf_m = int(pos.get("tf_min") or 1)
-    flips: List[str] = []
-    fl = flow_pub or {}
-    obi = fl.get("obi")
-    if obi is not None:
-        if (sg > 0 and float(obi) <= -0.18) or (sg < 0 and float(obi) >= 0.18):
-            flips.append(f"futures depth flipped ({float(obi):+.2f})")
-    # Point 5: On 15m scalper, evaluate 5-minute cash flow (not noisy 1-minute cash flow)
-    win_key = "5m" if pos_tf_m >= 15 else "1m"
-    w_flow = ((fl.get("windows") or {}).get(win_key) or (fl.get("windows") or {}).get("1m") or {})
-    b_sh = w_flow.get("buy_share")
-    if b_sh is not None:
-        if (sg > 0 and float(b_sh) <= 0.35) or (sg < 0 and float(b_sh) >= 0.65):
-            flips.append(f"{win_key} cash flow dried up ({float(b_sh)*100:.0f}% buy)")
-    use_vwap = vwap if vwap is not None else pos.get("entry_vwap")
-    vwap_tol = max(2.5, 0.25 * float(pos.get("atr_pts") or 10.0)) if pos_tf_m >= 15 else 2.5
-    if use_vwap and pos.get("entry_on_vwap_side"):
-        if sg * (price - float(use_vwap)) <= -vwap_tol:
-            flips.append("lost session VWAP")
+    est = estimate_reversal_risk(pos, price, flow_pub=flow_pub, vwap=vwap)
+    flips = est["flips"]
     needed = 1 if in_good_profit else 2
-    return len(flips) >= needed, flips
+    return (len(flips) >= needed or est["prob"] >= (0.68 if in_good_profit else 0.78)), flips
 
 
 def _momentum_supports_runner(pos: Dict[str, Any], flow_pub: Optional[Dict[str, Any]]) -> bool:
@@ -945,10 +985,10 @@ def _momentum_supports_runner(pos: Dict[str, Any], flow_pub: Optional[Dict[str, 
     if not flow_pub:
         return False
     sg = int(pos.get("sg", 1))
-    obi = flow_pub.get("obi")
+    obi = pos.get("_obi_ewma") if pos.get("_obi_ewma") is not None else flow_pub.get("obi")
     if obi is not None and sg * float(obi) >= 0.12:
         return True
-    win_k = "5m" if int(pos.get("tf_min") or 1) >= 15 else "1m"
+    win_k = "5m" if int(pos.get("tf_min") or 1) >= 5 else "1m"
     b_sh = ((flow_pub.get("windows") or {}).get(win_k) or (flow_pub.get("windows") or {}).get("1m") or {}).get("buy_share")
     if b_sh is not None and ((sg > 0 and float(b_sh) >= 0.58) or (sg < 0 and float(b_sh) <= 0.42)):
         return True
@@ -990,6 +1030,8 @@ def manage_scalp_tick(
     else:
         use_d = float(pos.get("delta", delta))
         opt_pts = use_d * pts - float(pos["cost"])
+        if chain_pub and not chain_pub.get("cached") and pos.get("live_opt_bid") and pos.get("premium"):
+            opt_pts = round(float(pos["live_opt_bid"]) - float(pos["premium"]) - float(pos["cost"]), 2)
 
     lot = int(nifty_lot_size())
     net_rs = round(opt_pts * lot * int(pos["lots"]), 0)
@@ -1038,21 +1080,22 @@ def manage_scalp_tick(
                 pos["stop_from_profit_trail"] = False
                 pos["trailed"] = True
 
-    # Item #7: Scaled 1xATR profit trail with tiered percentage giveback (40% -> 30% -> 20%)
+    # Item #7 & #12: Scaled 1xATR profit trail with tiered giveback (40% -> 30% -> 20%), incorporating live-bid peak_opt
     atr_opt = max(0.5, use_d_eff * atr_pts) if atr_pts > 0 else 0.0
     if trail and atr_pts > 0:
         trail_arm_spot = max(1.0 * atr_pts, be_buf + 0.4 * atr_pts)
-        if pos["mfe_pts"] >= trail_arm_spot and peak_opt >= max(0.75, 0.35 * atr_opt):
+        eff_mfe_spot = max(float(pos["mfe_pts"]), (peak_opt + float(pos["cost"])) / max(use_d_eff, 0.25)) if peak_opt > 0 else float(pos["mfe_pts"])
+        if eff_mfe_spot >= trail_arm_spot and peak_opt >= max(0.75, 0.35 * atr_opt):
             pos["scaled_trailed"] = True
             pos["trailed"] = True
             gb_spot = (
                 0.20
-                if (pos.get("target_trailed") or pos.get("time_extended") or pos["mfe_pts"] >= 3.5 * atr_pts)
-                else (0.30 if pos["mfe_pts"] >= 2.0 * atr_pts else 0.40)
+                if (pos.get("target_trailed") or pos.get("time_extended") or pos.get("rev_tightened") or eff_mfe_spot >= 3.5 * atr_pts)
+                else (0.30 if eff_mfe_spot >= 2.0 * atr_pts else 0.40)
             )
             cost_spot = float(pos["cost"]) / max(use_d_eff, 0.25)
             trail_floor_spot = round(
-                float(pos["entry"]) + sg * max(be_buf, pos["mfe_pts"] * (1.0 - gb_spot) + gb_spot * cost_spot), 2
+                float(pos["entry"]) + sg * max(be_buf, float(pos["mfe_pts"]) * (1.0 - gb_spot) + gb_spot * cost_spot), 2
             )
             if sg * (trail_floor_spot - float(pos["stop"])) > 0:
                 pos["stop"] = trail_floor_spot
@@ -1099,7 +1142,7 @@ def manage_scalp_tick(
     if trail and pos.get("scaled_trailed") and atr_opt > 0 and peak_opt > 0:
         giveback = (
             0.20
-            if (pos.get("target_trailed") or pos.get("time_extended") or peak_opt >= 3.5 * atr_opt)
+            if (pos.get("target_trailed") or pos.get("time_extended") or pos.get("rev_tightened") or peak_opt >= 3.5 * atr_opt)
             else (0.30 if peak_opt >= 2.0 * atr_opt else 0.40)
         )
         if opt_pts <= max(0.15, peak_opt * (1.0 - giveback)):
@@ -1114,16 +1157,45 @@ def manage_scalp_tick(
     except Exception:
         held_sec = 0.0
 
-    # Point 5: Scale reversal & dead-money scratch to active bar timeframe (2 bars = 30m dead-money & >=1 bar 5m-flow reversal on 15m)
+    # Points 10 & 11: Per-timeframe reversal start, persistence window, giveback-tightening on initial spike, & 2-bar dead-money
     pos_tf_m = int(pos.get("tf_min") or 1)
-    rev_min_sec = float(pos_tf_m * 60) if pos_tf_m >= 15 else 20.0
-    dead_min_sec = float(2 * pos_tf_m * 60) if pos_tf_m >= 15 else float(PROD_SCALP_CONFIG["dead_money_sec"])
+    rev_min_sec = 900.0 if pos_tf_m >= 15 else (60.0 if pos_tf_m >= 5 else 20.0)
+    rev_persist_sec = 30.0 if pos_tf_m >= 15 else (15.0 if pos_tf_m >= 5 else 8.0)
+    dead_min_sec = float(2 * pos_tf_m * 60) if pos_tf_m >= 5 else float(PROD_SCALP_CONFIG["dead_money_sec"])
 
     if held_sec >= rev_min_sec and (flow_pub is not None or vwap is not None):
         good_profit = bool((atr_pts > 0 and opt_pts >= max(1.5, 0.5 * atr_opt)) or net_rs >= 600.0)
-        rev_hit, _ = detect_tick_reversal(pos, price, flow_pub=flow_pub, vwap=vwap, in_good_profit=good_profit)
+        rev_hit, rev_flips = detect_tick_reversal(pos, price, flow_pub=flow_pub, vwap=vwap, in_good_profit=good_profit)
+        now_ep_t = now.timestamp()
         if rev_hit:
-            return "exit_reversal", net_rs, opt_pts
+            since_t = pos.get("_rev_since_ts")
+            if since_t is None:
+                pos["_rev_since_ts"] = now_ep_t
+                since_t = now_ep_t
+            persisted_s = max(0.0, now_ep_t - float(since_t))
+            if good_profit and persisted_s < rev_persist_sec:
+                # Point 10: On a noisy spike while in good profit, tighten giveback to 20% instead of panic-closing!
+                if trail:
+                    pos["rev_tightened"] = True
+                    pos["scaled_trailed"] = True
+                    pos["trailed"] = True
+                    cost_sp_t = float(pos["cost"]) / max(use_d_eff, 0.25)
+                    tight_stop = round(
+                        float(pos["entry"]) + sg * max(be_buf, float(pos["mfe_pts"]) * 0.80 + 0.20 * cost_sp_t), 2
+                    )
+                    if sg * (price - tight_stop) < 1.5:
+                        tight_stop = round(price - sg * 1.5, 2)
+                    if sg * (tight_stop - float(pos["stop"])) > 0:
+                        pos["stop"] = tight_stop
+                        pos["stop_from_profit_trail"] = True
+                elif len(rev_flips) >= 2:
+                    return "exit_reversal", net_rs, opt_pts
+            elif not good_profit and pos_tf_m >= 5 and persisted_s < 8.0 and len(rev_flips) < 3:
+                pass
+            else:
+                return "exit_reversal", net_rs, opt_pts
+        elif float(pos.get("reversal_prob", 0.0)) < 0.45:
+            pos["_rev_since_ts"] = None
 
     if realistic and atr_pts > 0 and held_sec >= dead_min_sec:
         if pos["mfe_pts"] < float(PROD_SCALP_CONFIG["dead_money_min_atr_frac"]) * atr_pts and net_rs < 0:
@@ -1132,11 +1204,16 @@ def manage_scalp_tick(
     if now.time() >= dtime(15, 25) and str(pos.get("entry_time", ""))[11:19] < "15:25:00":
         return "market closing", net_rs, opt_pts
 
-    # Item #10: Extend time limit while profitable and actively trailing (up to `hard_exit_by` cap)
+    # Point 8: At `exit_by`, if net P&L > 0 and continuation EV >= 0, lock stop to breakeven + costs and extend time!
     now_s = now.strftime("%Y-%m-%d %H:%M:%S")
     if now_s >= str(pos["exit_by"]):
         hard_by = str(pos.get("hard_exit_by") or "")
-        if trail and pos.get("trailed") and net_rs > 0 and hard_by and now_s < hard_by:
+        cont_ev_ok = float(pos.get("live_cont_ev", pos.get("cont_ev", 0.0))) >= 0.0
+        if trail and net_rs > 0 and pts > be_buf and cont_ev_ok and hard_by and now_s < hard_by:
+            be_lock_stop = round(float(pos["entry"]) + sg * be_buf, 2)
+            if sg * (price - be_lock_stop) >= 1.0 and sg * (be_lock_stop - float(pos["stop"])) > 0:
+                pos["stop"] = be_lock_stop
+            pos["trailed"] = True
             pos["time_extended"] = True
         else:
             return "time", net_rs, opt_pts
@@ -1548,9 +1625,15 @@ def settle_live_scalp_close(live_adapter: Any, row: Dict[str, Any], closed_pos: 
         ent_p = float(closed_pos.get("premium") or avg_fill)
         rt_cost_pts = _cfg.trade_costs("option", ent_p * qty_c, float(avg_fill) * qty_c) / max(1, qty_c)
         real_opt = round(float(avg_fill) - ent_p - rt_cost_pts, 2)
+        real_rs = round(real_opt * qty_c, 0)
+        pk_opt = round(max(float(real_opt), float(closed_pos.get("peak_opt_pts", real_opt))), 2)
+        pk_rs = round(max(float(real_rs), float(closed_pos.get("peak_net_rs", real_rs)), pk_opt * qty_c), 0)
         row["option_pts"] = real_opt
         row["rs_lot"] = round(real_opt * lot_sz, 0)
-        row["rs"] = round(real_opt * qty_c, 0)
+        row["rs"] = real_rs
+        row["peak_opt_pts"] = pk_opt
+        row["peak_rs"] = pk_rs
+        row["capture_pct"] = round(max(0.0, min(100.0, real_rs / pk_rs * 100.0)), 1) if pk_rs > 0 and real_rs > 0 else 0.0
     return None
 
 
@@ -1623,3 +1706,169 @@ def manual_ticket_precheck(
     if not port_g["ok"]:
         return False, "; ".join(port_g["reasons"]), {"reason_code": "portfolio_risk"}
     return True, "", {"base_R": base_R, "prem": prem, "sz": sz, "quote": quote_g, "oc_pub": oc_pub}
+
+
+def apply_live_scalp_gates(
+    engine: Any,
+    R: Dict[str, Any],
+    now: datetime,
+    log_blocks: bool,
+    size_fn: Callable[..., Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Apply stale-feed, executable-quote, drift-shadow, quality-score, and cross-book portfolio risk gates."""
+    from .governance import s1_quality_score
+    from .portfolio_risk import evaluate_strategy_kill_rules, s1_log_blocked
+    from .scalp import S1_RULES
+    from .scalp_pipeline import check_room_to_target, check_scalp_event_gate, check_session_and_expiry_window
+    from .scalp_v4 import s1_profit_side_select
+
+    oc_pub = engine.chain.public() if engine.chain is not None else None
+    fl_pub = engine.flow.public() if engine.flow is not None else None
+    need_chain = bool(engine.chain is not None or engine.enforce_prod)
+    cfg_id = s1_config_fingerprint(engine.M)
+    R["config_id"] = cfg_id
+
+    trades_df = engine.paper.trades()
+    feed_g = s1_feed_gate(now, engine.last_tick_ts or None, engine.last_tick_src, oc_pub, fl_pub, enforce_chain=need_chain)
+    drift_g = engine.drift.evaluate(engine.M, trades_df)
+
+    M_ = engine.M or {}
+    quotes = {
+        s_: s1_quote_gate(
+            oc_pub, s_, float(M_.get("cost_pts", R["cost_pts"])), now,
+            float(R.get("latency_ms", 15.0)), float(R.get("atr_pts", 10.0)),
+        )
+        for s_ in ("CALL", "PUT")
+    } if need_chain else {}
+    live_cost_by_side = {s_: (q_ or {}).get("live_cost_pts") for s_, q_ in quotes.items()}
+    force_thr_test = float(M_.get("thr", 0.0)) <= -50.0
+    thr_overridden = ("_init_thr" in M_) and float(M_.get("thr", 0.0)) != float(M_.get("_init_thr", 0.0))
+    for side_d in R.get("sides", {}).values():
+        side_d["blocked_wrong_way"] = bool(side_d.get("blocked_wrong_way")) and not force_thr_test
+    live_greeks = (oc_pub or {}).get("greeks") if oc_pub and not oc_pub.get("cached") else None
+    profit = s1_profit_side_select(
+        R, M_, live_cost_by_side,
+        side_margin=0.0 if thr_overridden else float(M_.get("side_margin", S1_RULES["side_margin"])),
+        exclude=[s_ for s_, q_ in quotes.items() if q_ is not None and not q_.get("ok")],
+        require_positive=not force_thr_test,
+        greeks_by_side=live_greeks,
+        is_expiry=1.0 if (oc_pub or {}).get("expiry_today") else 0.0,
+        iv_chg=float((oc_pub or {}).get("iv_chg") or 0.0),
+    )
+    R["profit_side"] = profit
+    gate_why = None if (M_.get("gate") or {}).get("ok", True) else (M_.get("gate") or {}).get("why")
+    R["why"] = [w for w in R["why"] if not (str(w).startswith("expected ") or str(w).startswith("side margin "))]
+    R["signal"] = ("BUY " + R["best"]) if (profit["ok"] and not R["why"]) else "WAIT"
+    R["shadow"] = bool(profit["ok"] and gate_why and R["why"] == [gate_why])
+
+    quote_g = quotes.get(R["best"]) if need_chain else None
+    R["live_cost_pts"] = live_cost_by_side.get(R["best"]) or R["cost_pts"]
+    ev_live = float(R["ev_live"])
+    R["ev_rs_lot"] = round(ev_live * nifty_lot_size(), 0)
+
+    try:
+        v30 = engine.view30()
+    except Exception as e:
+        log.debug("ScalpEngine view30 callback failed: %s", e)
+        v30 = None
+    qual_g = s1_quality_score(R, quote_g, feed_g, v30, fl_pub)
+    kill_g = evaluate_strategy_kill_rules(engine.M, trades_df)
+    prem_est = (quote_g or {}).get("ask") or (oc_pub or {}).get("ce" if R["best"] == "CALL" else "pe")
+    sz_est = size_fn(R["setup"]["stop_pts"], R["live_cost_pts"], prem_est, delta=R["delta"])
+    port_g = portfolio_risk_check(R["best"], sz_est["risk_rs"], sz_est["used"], engine, day=now.date())
+
+    R["quality"] = qual_g
+    R["quote"] = quote_g
+    R["feed_gate"] = feed_g
+    R["drift"] = drift_g
+    R["kill_rules"] = kill_g
+
+    ctx_in = extract_engine_context_inputs(engine, R, now, oc_pub, fl_pub)
+    cur_ctx = engine.context_filter.current(now_ts=now.timestamp())
+    if cur_ctx.get("source") in ("uninitialized", None) or cur_ctx.get("expired"):
+        det_v, det_ov = deterministic_context_analyst(ctx_in, max_spread_pts=engine.context_filter.max_spread_pts)
+        ctx_verdict = det_v.model_dump() | {"source": "deterministic_engine", "expired": False, "hard_rule_overrides": det_ov}
+    else:
+        ctx_verdict = cur_ctx
+    micro_g = evaluate_microstructure_gates(R["best"], ctx_in, iv_change_pts=(oc_pub or {}).get("iv_chg"))
+    event_g = check_scalp_event_gate(now, chain_pub=oc_pub)
+    room_g = check_room_to_target(
+        R["best"], float(R["price"]), float(R["setup"]["stop_pts"]),
+        reading=R, bars_1m=engine.bars_1m, chain_pub=oc_pub, prev_day_hl=engine.prev_day_hl,
+        target_pts=float(R["setup"].get("target_pts") or 0.0),
+    )
+    use_tf_m = int(R.get("tf_min") or M_.get("tf_min") or 1)
+    time_g = check_session_and_expiry_window(now, int(R["setup"]["hold"]), chain_pub=oc_pub, tf_min=use_tf_m)
+    R["context"] = ctx_verdict
+    R["micro_gate"] = micro_g
+    R["event_gate"] = event_g
+    R["room_gate"] = room_g
+    R["time_gate"] = time_g
+    engine.last_gates = {
+        "feed": feed_g, "quote": quote_g, "drift": drift_g, "quality": qual_g, "portfolio": port_g,
+        "kill_rules": kill_g, "micro": micro_g, "context": ctx_verdict, "event": event_g, "room": room_g, "time": time_g,
+    }
+
+    raw_intent = R["signal"].startswith("BUY")
+    block_reasons: List[Tuple[str, str]] = []
+    if not profit["ok"]:
+        block_reasons.append(("no_profit_side", "PROFIT SIDE: " + "; ".join(profit["reasons"])))
+    if kill_g["killed"]:
+        msg = "STRATEGY KILLED: " + "; ".join(kill_g["reasons"])
+        block_reasons.append(("strategy_killed", msg))
+        if R["signal"].startswith("BUY"):
+            R["signal"], R["shadow"] = "WAIT", True
+    if drift_g["shadow_active"]:
+        msg = "DRIFT SHADOW: " + "; ".join(drift_g["reasons"])
+        block_reasons.append(("drift_shadow", msg))
+        if R["signal"].startswith("BUY"):
+            R["signal"], R["shadow"], R["drift_shadow"] = "WAIT", True, True
+    if not feed_g["ok"]:
+        block_reasons.append(("stale_feed", "FEED STALE: " + "; ".join(feed_g["reasons"])))
+        R["signal"] = "WAIT"
+    if quote_g is not None and not quote_g["ok"]:
+        block_reasons.append(("quote_invalid", "QUOTE REJECTED: " + quote_g["reason"]))
+        R["signal"] = "WAIT"
+    if need_chain and not qual_g["ok"]:
+        block_reasons.append(("low_quality", f"quality score {qual_g['score']} < {qual_g['min_score']} min"))
+        R["signal"] = "WAIT"
+    if not port_g["ok"]:
+        block_reasons.append(("portfolio_risk", "PORTFOLIO LIMIT: " + "; ".join(port_g["reasons"])))
+        R["signal"] = "WAIT"
+    if need_chain and not micro_g["ok"]:
+        block_reasons.append(("microstructure", "MICROSTRUCTURE GATE: " + "; ".join(micro_g["reasons"])))
+        R["signal"] = "WAIT"
+    if not event_g["ok"] and not force_thr_test:
+        block_reasons.append(("event_gate", "EVENT GATE: " + "; ".join(event_g["reasons"])))
+        R["signal"] = "WAIT"
+    if need_chain and not room_g["ok"] and not force_thr_test:
+        block_reasons.append(("room_to_target", "ROOM TO TARGET: " + str(room_g["detail"])))
+        R["signal"] = "WAIT"
+    if not time_g["ok"] and not force_thr_test:
+        block_reasons.append(("time_window", "SESSION/EXPIRY WINDOW: " + "; ".join(time_g["reasons"])))
+        R["signal"] = "WAIT"
+    enforce_ctx, ctx_mode = resolve_context_filter_mode(context_ab_summary())
+    ctx_verdict["mode"] = ctx_mode
+    if enforce_ctx and ctx_verdict.get("decision") != ("BUY_CE" if R["best"] == "CALL" else "BUY_PE"):
+        msg = f"CONTEXT FILTER ({ctx_verdict.get('source')}): {ctx_verdict.get('decision')} (conf {ctx_verdict.get('confidence')}%)"
+        block_reasons.append(("context_filter", msg))
+        R["signal"] = "WAIT"
+
+    for _, txt in block_reasons:
+        if txt not in R["why"]:
+            R["why"].append(txt)
+    pg_reasons = [w for w in R["why"] if w != gate_why]
+    R["profit_gate"] = {
+        "side": R["best"], "ok": bool(profit["ok"] and not pg_reasons),
+        "reasons": pg_reasons, "ev_live": ev_live, "ev_live_by_side": profit.get("ev_live_by_side", {}),
+    }
+    if log_blocks and raw_intent and block_reasons and engine._last_block_bar != R["bar"]:
+        engine._last_block_bar = R["bar"]
+        s1_log_blocked({
+            "time": now.strftime("%Y-%m-%d %H:%M:%S"), "bar": R["bar"], "source": "auto_signal",
+            "side": R["best"], "spot": R["price"], "model_ev": R["ev_best"], "live_ev": ev_live,
+            "model_cost": R["cost_pts"], "live_cost": R["live_cost_pts"],
+            "spread_pts": (quote_g or {}).get("spread_pts"), "quality_score": qual_g["score"],
+            "primary_reason": block_reasons[0][0], "all_reasons": " | ".join(x[1] for x in block_reasons), "config_id": cfg_id,
+        })
+    return R

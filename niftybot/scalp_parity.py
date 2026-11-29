@@ -115,6 +115,202 @@ def build_fold_parity_payload(
     }
 
 
+_MIRROR_SWAP_PAIRS: Dict[str, Tuple[str, float]] = {
+    "upw": ("loww", 1.0),
+    "loww": ("upw", 1.0),
+    "d_dhi": ("d_dlo", -1.0),
+    "d_dlo": ("d_dhi", -1.0),
+    "or_hi": ("or_lo", -1.0),
+    "or_lo": ("or_hi", -1.0),
+    "d_pdh": ("d_pdl", -1.0),
+    "d_pdl": ("d_pdh", -1.0),
+    "reg_up": ("reg_down", 1.0),
+    "reg_down": ("reg_up", 1.0),
+    "pb_in_up": ("pb_in_dn", 1.0),
+    "pb_in_dn": ("pb_in_up", 1.0),
+    "cascade_up": ("cascade_dn", 1.0),
+    "cascade_dn": ("cascade_up", 1.0),
+    "call_pdh_brk": ("put_pdl_brk", 1.0),
+    "put_pdl_brk": ("call_pdh_brk", 1.0),
+}
+_MIRROR_NEG_FEATURES = frozenset({
+    "r1", "r2", "r3", "r5", "r10", "r15", "r30", "r60", "body",
+    "d_e20", "d_e50", "e_gap", "rsi", "d_avg", "d_open", "d_pdc", "gap",
+    "hhll", "streak", "trend5", "x_avg_range", "x_r1_vol",
+    "morn_d_avg", "morn_orb", "mid_d_avg", "aft_d_avg", "aft_d_open", "aft_r30",
+    "pts_d_avg", "pts_aft_trend", "pts_morn_ext", "wick_net_pts",
+    "b_r1", "b_r5", "b_rel5",
+    "mf_obi", "mf_stk_buy", "mf_vwap_br", "mf_fut_oi_chg", "oc_pcr_dev", "oc_oi_skew",
+})
+_OPPOSITE_REGIME: Dict[str, str] = {"UP": "DOWN", "DOWN": "UP", "RANGE": "RANGE", "VOLATILE": "VOLATILE"}
+
+
+def build_directional_mirror_matrix(feat_names: Sequence[str]) -> np.ndarray:
+    """Point 1: Exact involution matrix `M_flip` (`X @ M_flip`) mapping raw features to PUT-mirrored directional space."""
+    p = len(feat_names)
+    idx_map = {nm: i for i, nm in enumerate(feat_names)}
+    M_f = np.zeros((p, p), dtype=float)
+    for i, nm in enumerate(feat_names):
+        if nm in _MIRROR_SWAP_PAIRS and _MIRROR_SWAP_PAIRS[nm][0] in idx_map:
+            j = idx_map[_MIRROR_SWAP_PAIRS[nm][0]]
+            M_f[i, j] = _MIRROR_SWAP_PAIRS[nm][1]
+        elif nm in _MIRROR_NEG_FEATURES:
+            M_f[i, i] = -1.0
+        else:
+            M_f[i, i] = 1.0
+    return M_f
+
+
+def _ridge_to_raw_affine(
+    mu: np.ndarray, sd: np.ndarray, ym: np.ndarray, W: np.ndarray, M_in: Optional[np.ndarray] = None
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Convert `ym + ((X @ M_in - mu) / sd) @ W` into exact raw-feature affine form `(b0, G)` (`b0 + X @ G`)."""
+    u = W / sd[:, None]
+    b0 = ym - (mu @ u)
+    G = (M_in @ u) if M_in is not None else u
+    return b0, G
+
+
+def _raw_affine_to_basis(
+    b0: np.ndarray, G: np.ndarray, mu_ref: np.ndarray, sd_ref: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Express `b0 + X @ G` identically in standardized `(mu_ref, sd_ref)` basis `(ym_out, W_out)`."""
+    ym_out = b0 + (mu_ref @ G)
+    W_out = sd_ref[:, None] * G
+    return ym_out, W_out
+
+
+def fit_symmetric_and_side_fold(
+    X_tr: np.ndarray,
+    Y_tr: np.ndarray,
+    c_mask: np.ndarray,
+    p_mask: np.ndarray,
+    reg_tr: np.ndarray,
+    c_cols: Sequence[int],
+    p_cols: Sequence[int],
+    M_flip: np.ndarray,
+    l2: float,
+    l2_reg: float,
+    side_blend: float = 0.25,
+) -> Tuple[
+    Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+]:
+    """Point 1: Fit side-conditioned + sign-mirrored global & per-regime Ridge heads without bull-drift dilution.
+    Returns `(base_fit, call_fit, put_fit, regime_fits)` in exact `(mu, sd, ym, W)` form for 1-for-1 live parity."""
+    from .scalp import S1_REGIMES, _ridge_multi_fit
+
+    mu_b, sd_b, ym_b, W_b = _ridge_multi_fit(X_tr, Y_tr, l2)
+    c_idx = list(c_cols)
+    p_idx = list(p_cols)
+    has_c = int(c_mask.sum()) >= 80
+    has_p = int(p_mask.sum()) >= 80
+
+    if has_c or has_p:
+        parts_x = []
+        parts_y = []
+        if has_c:
+            parts_x.append(X_tr[c_mask])
+            parts_y.append(Y_tr[c_mask][:, c_idx])
+        if has_p:
+            parts_x.append(X_tr[p_mask] @ M_flip)
+            parts_y.append(Y_tr[p_mask][:, p_idx])
+        X_mir = np.vstack(parts_x)
+        Y_mir = np.vstack(parts_y)
+        mu_m, sd_m, ym_m, W_m = _ridge_multi_fit(X_mir, Y_mir, l2)
+        b_mc, G_mc = _ridge_to_raw_affine(mu_m, sd_m, ym_m, W_m, None)
+        b_mp, G_mp = _ridge_to_raw_affine(mu_m, sd_m, ym_m, W_m, M_flip)
+    else:
+        b_mc, G_mc = _ridge_to_raw_affine(mu_b, sd_b, ym_b[c_idx], W_b[:, c_idx], None)
+        b_mp, G_mp = _ridge_to_raw_affine(mu_b, sd_b, ym_b[p_idx], W_b[:, p_idx], None)
+
+    if int(c_mask.sum()) >= 200:
+        mu_c, sd_c, ym_cs, W_cs = _ridge_multi_fit(X_tr[c_mask], Y_tr[c_mask][:, c_idx], l2)
+        b_cs, G_cs = _ridge_to_raw_affine(mu_c, sd_c, ym_cs, W_cs, None)
+        b_c = side_blend * b_cs + (1.0 - side_blend) * b_mc
+        G_c = side_blend * G_cs + (1.0 - side_blend) * G_mc
+    else:
+        mu_c, sd_c = mu_b, sd_b
+        b_c, G_c = b_mc, G_mc
+    ym_c, W_c = _raw_affine_to_basis(b_c, G_c, mu_c, sd_c)
+
+    if int(p_mask.sum()) >= 200:
+        mu_p, sd_p, ym_ps, W_ps = _ridge_multi_fit(X_tr[p_mask], Y_tr[p_mask][:, p_idx], l2)
+        b_ps, G_ps = _ridge_to_raw_affine(mu_p, sd_p, ym_ps, W_ps, None)
+        b_p = side_blend * b_ps + (1.0 - side_blend) * b_mp
+        G_p = side_blend * G_ps + (1.0 - side_blend) * G_mp
+    else:
+        mu_p, sd_p = mu_b, sd_b
+        b_p, G_p = b_mp, G_mp
+    ym_p, W_p = _raw_affine_to_basis(b_p, G_p, mu_p, sd_p)
+
+    reg_fits: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    total_cols = Y_tr.shape[1]
+    other_cols = [j for j in range(total_cols) if j not in set(c_idx) and j not in set(p_idx)]
+
+    for rg in S1_REGIMES:
+        m_rg = reg_tr == rg
+        if int(m_rg.sum()) < 120:
+            continue
+        mu_r, sd_r, ym_rb, W_rb = _ridge_multi_fit(X_tr[m_rg], Y_tr[m_rg], l2_reg)
+        ym_r = ym_rb.copy()
+        W_r = W_rb.copy()
+        opp_rg = _OPPOSITE_REGIME.get(rg, rg)
+
+        # CALL columns in regime `rg`: pool `rg` CALL bars + mirrored `opp_rg` PUT bars
+        mc_r = m_rg & c_mask
+        mp_opp = (reg_tr == opp_rg) & p_mask
+        if int(mc_r.sum()) + int(mp_opp.sum()) >= 120:
+            rx_c, ry_c = [], []
+            if mc_r.any():
+                rx_c.append(X_tr[mc_r])
+                ry_c.append(Y_tr[mc_r][:, c_idx])
+            if mp_opp.any():
+                rx_c.append(X_tr[mp_opp] @ M_flip)
+                ry_c.append(Y_tr[mp_opp][:, p_idx])
+            mur_c, sdr_c, ymr_c, Wr_c = _ridge_multi_fit(np.vstack(rx_c), np.vstack(ry_c), l2_reg)
+            br_c, Gr_c = _ridge_to_raw_affine(mur_c, sdr_c, ymr_c, Wr_c, None)
+            if int(mc_r.sum()) >= 140:
+                mus_rc, sds_rc, yms_rc, Ws_rc = _ridge_multi_fit(X_tr[mc_r], Y_tr[mc_r][:, c_idx], l2_reg)
+                bs_rc, Gs_rc = _ridge_to_raw_affine(mus_rc, sds_rc, yms_rc, Ws_rc, None)
+                br_c = side_blend * bs_rc + (1.0 - side_blend) * br_c
+                Gr_c = side_blend * Gs_rc + (1.0 - side_blend) * Gr_c
+        else:
+            br_c, Gr_c = b_c, G_c
+        ym_r[c_idx], W_r[:, c_idx] = _raw_affine_to_basis(br_c, Gr_c, mu_r, sd_r)
+
+        # PUT columns in regime `rg`: pool `rg` PUT bars + mirrored `opp_rg` CALL bars
+        mp_r = m_rg & p_mask
+        mc_opp = (reg_tr == opp_rg) & c_mask
+        if int(mp_r.sum()) + int(mc_opp.sum()) >= 120:
+            rx_p, ry_p = [], []
+            if mc_opp.any():
+                rx_p.append(X_tr[mc_opp])
+                ry_p.append(Y_tr[mc_opp][:, c_idx])
+            if mp_r.any():
+                rx_p.append(X_tr[mp_r] @ M_flip)
+                ry_p.append(Y_tr[mp_r][:, p_idx])
+            mur_p, sdr_p, ymr_p, Wr_p = _ridge_multi_fit(np.vstack(rx_p), np.vstack(ry_p), l2_reg)
+            br_p, Gr_p = _ridge_to_raw_affine(mur_p, sdr_p, ymr_p, Wr_p, M_flip)
+            if int(mp_r.sum()) >= 140:
+                mus_rp, sds_rp, yms_rp, Ws_rp = _ridge_multi_fit(X_tr[mp_r], Y_tr[mp_r][:, p_idx], l2_reg)
+                bs_rp, Gs_rp = _ridge_to_raw_affine(mus_rp, sds_rp, yms_rp, Ws_rp, None)
+                br_p = side_blend * bs_rp + (1.0 - side_blend) * br_p
+                Gr_p = side_blend * Gs_rp + (1.0 - side_blend) * Gr_p
+        else:
+            br_p, Gr_p = b_p, G_p
+        ym_r[p_idx], W_r[:, p_idx] = _raw_affine_to_basis(br_p, Gr_p, mu_r, sd_r)
+
+        if other_cols:
+            ym_r[other_cols] = ym_rb[other_cols]
+            W_r[:, other_cols] = W_rb[:, other_cols]
+        reg_fits[rg] = (mu_r, sd_r, ym_r, W_r)
+
+    return (mu_b, sd_b, ym_b, W_b), (mu_c, sd_c, ym_c, W_c), (mu_p, sd_p, ym_p, W_p), reg_fits
+
+
 def fit_live_scalp_heads(
     X: np.ndarray,
     rv: np.ndarray,
@@ -133,63 +329,85 @@ def fit_live_scalp_heads(
     dir_rep: Dict[str, Any],
     l2: float,
     l2_reg: float,
+    feat_names: Optional[Sequence[str]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
-    """Fit live global, side-conditioned, per-regime Ridge, and residual Histogram GBDT heads."""
-    from .scalp import S1_REGIMES, _daycode, _ridge_multi_fit, _shift
+    """Fit live global, side-conditioned + mirrored, per-regime Ridge, and residual Histogram GBDT heads."""
+    from .scalp import _daycode, _shift
 
-    mu_l, sd_l, ym_l, W_l = _ridge_multi_fit(X[rv], Ylive, l2)
-    Plive_tr = ym_l + ((X[rv] - mu_l) / sd_l) @ W_l
+    use_feats = list(feat_names) if feat_names is not None else [f"f{i}" for i in range(X.shape[1])]
+    M_flip = build_directional_mirror_matrix(use_feats)
     c_rv, p_rv = allow_call[rv], allow_put[rv]
-    mu_lc, sd_lc, ym_lc, W_lc = (
-        _ridge_multi_fit(X[rv[c_rv]], Ylive[c_rv][:, [0, 2]], l2) if c_rv.sum() >= 200 else (mu_l, sd_l, ym_l[[0, 2]], W_l[:, [0, 2]])
+    reg_rv = reg_at[rv]
+
+    # Build symmetric full-grid matrix on `rv` so `L = (si_c, 1)` pairs with `(si_c, -1)` and `S = (si_p, -1)` pairs with `(si_p, 1)`
+    k_all = [(si, sgn) for si in range(len(active_setups)) for sgn in (1, -1)]
+    m_k = len(k_all)
+    Y_full = np.column_stack(
+        [np.nan_to_num(outs[k][3][rv], nan=0.0) for k in k_all]
+        + [np.nan_to_num((outs[k][2][rv] > 0).astype(float), nan=0.0) for k in k_all]
+        + [Ylive[:, 4]]
     )
-    mu_lp, sd_lp, ym_lp, W_lp = (
-        _ridge_multi_fit(X[rv[p_rv]], Ylive[p_rv][:, [1, 3]], l2) if p_rv.sum() >= 200 else (mu_l, sd_l, ym_l[[1, 3]], W_l[:, [1, 3]])
+    c_cols_all = [i for i, k in enumerate(k_all) if k[1] > 0] + [m_k + i for i, k in enumerate(k_all) if k[1] > 0]
+    p_cols_all = [i for i, k in enumerate(k_all) if k[1] < 0] + [m_k + i for i, k in enumerate(k_all) if k[1] < 0]
+    (mu_l, sd_l, ym_l, W_l), (mu_fc, sd_fc, ym_fc, W_fc), (mu_fp, sd_fp, ym_fp, W_fp), reg_full = fit_symmetric_and_side_fold(
+        X[rv], Y_full, c_rv, p_rv, reg_rv, c_cols_all, p_cols_all, M_flip, l2, l2_reg
     )
-    Plive_tr[:, [0, 2]] = ym_lc + ((X[rv] - mu_lc) / sd_lc) @ W_lc
-    Plive_tr[:, [1, 3]] = ym_lp + ((X[rv] - mu_lp) / sd_lp) @ W_lp
+
+    idx_l = k_all.index(L)
+    idx_s = k_all.index(S)
+    n_c = len(active_setups)
+    c_pos_l = [i for i, k in enumerate(k_all) if k[1] > 0].index(idx_l)
+    p_pos_s = [i for i, k in enumerate(k_all) if k[1] < 0].index(idx_s)
+    cols_5 = [idx_l, idx_s, m_k + idx_l, m_k + idx_s, 2 * m_k]
+
+    ym_lc = ym_fc[[c_pos_l, n_c + c_pos_l]]
+    W_lc = W_fc[:, [c_pos_l, n_c + c_pos_l]]
+    ym_lp = ym_fp[[p_pos_s, n_c + p_pos_s]]
+    W_lp = W_fp[:, [p_pos_s, n_c + p_pos_s]]
+
+    Plive_tr = np.zeros((len(rv), 5), float)
+    Plive_tr[:, [0, 2]] = ym_lc + ((X[rv] - mu_fc) / sd_fc) @ W_lc
+    Plive_tr[:, [1, 3]] = ym_lp + ((X[rv] - mu_fp) / sd_fp) @ W_lp
+    Plive_tr[:, 4] = ym_l[-1] + ((X[rv] - mu_l) / sd_l) @ W_l[:, -1]
 
     regime_models: Dict[str, Any] = {}
-    reg_rv = reg_at[rv]
-    for rg in S1_REGIMES:
+    for rg, (mu_r, sd_r, ym_r, W_r) in reg_full.items():
         m_rg = reg_rv == rg
-        if m_rg.sum() >= 160:
-            mu_r, sd_r, ym_r, W_r = _ridge_multi_fit(X[rv[m_rg]], Ylive[m_rg], l2_reg)
-            Plive_tr[m_rg] = 0.25 * Plive_tr[m_rg] + 0.75 * (ym_r + ((X[rv[m_rg]] - mu_r) / sd_r) @ W_r)
-            regime_models[rg] = {"mu": mu_r.tolist(), "sd": sd_r.tolist(), "ym": [float(v) for v in ym_r], "w": W_r.tolist()}
+        ym_r5 = ym_r[cols_5]
+        W_r5 = W_r[:, cols_5]
+        if m_rg.any():
+            Plive_tr[m_rg] = 0.25 * Plive_tr[m_rg] + 0.75 * (ym_r5 + ((X[rv[m_rg]] - mu_r) / sd_r) @ W_r5)
+        regime_models[rg] = {"mu": mu_r.tolist(), "sd": sd_r.tolist(), "ym": [float(v) for v in ym_r5], "w": W_r5.tolist()}
 
-    rv_m = rv[np.isfinite(outs[(si_mid, 1)][3][rv]) & np.isfinite(outs[(si_mid, -1)][3][rv])]
-    if len(rv_m) < 40:
-        rv_m = rv
-    ymid = np.nan_to_num(np.column_stack([outs[(si_mid, 1)][3][rv_m], outs[(si_mid, -1)][3][rv_m]]), nan=0.0)
-    c_rvm, p_rvm, reg_rvm = allow_call[rv_m], allow_put[rv_m], reg_at[rv_m]
-    mu_m, sd_m, ym_m, W_m = _ridge_multi_fit(X[rv_m], ymid, l2)
-    Pmid_tr = ym_m + ((X[rv_m] - mu_m) / sd_m) @ W_m
-    if c_rvm.sum() >= 200:
-        mu_mc, sd_mc, ym_mc, W_mc = _ridge_multi_fit(X[rv_m[c_rvm]], ymid[c_rvm, 0:1], l2)
-        Pmid_tr[:, 0:1] = ym_mc + ((X[rv_m] - mu_mc) / sd_mc) @ W_mc
-    if p_rvm.sum() >= 200:
-        mu_mp, sd_mp, ym_mp, W_mp = _ridge_multi_fit(X[rv_m[p_rvm]], ymid[p_rvm, 1:2], l2)
-        Pmid_tr[:, 1:2] = ym_mp + ((X[rv_m] - mu_mp) / sd_mp) @ W_mp
-    for rg in S1_REGIMES:
-        m_rg = reg_rvm == rg
-        if m_rg.sum() >= 160:
-            mu_mr, sd_mr, ym_mr, W_mr = _ridge_multi_fit(X[rv_m[m_rg]], ymid[m_rg], l2_reg)
-            Pmid_tr[m_rg] = 0.25 * Pmid_tr[m_rg] + 0.75 * (ym_mr + ((X[rv_m[m_rg]] - mu_mr) / sd_mr) @ W_mr)
-    rv_gb_l = rv_m[c_rvm] if c_rvm.sum() >= 200 else rv_m
-    res_l = (ymid[c_rvm, 0] - Pmid_tr[c_rvm, 0]) if c_rvm.sum() >= 200 else (ymid[:, 0] - Pmid_tr[:, 0])
-    rv_gb_s = rv_m[p_rvm] if p_rvm.sum() >= 200 else rv_m
-    res_s = (ymid[p_rvm, 1] - Pmid_tr[p_rvm, 1]) if p_rvm.sum() >= 200 else (ymid[:, 1] - Pmid_tr[:, 1])
+    idx_mid_l = k_all.index((si_mid, 1))
+    idx_mid_s = k_all.index((si_mid, -1))
+    c_pos_mid = [i for i, k in enumerate(k_all) if k[1] > 0].index(idx_mid_l)
+    p_pos_mid = [i for i, k in enumerate(k_all) if k[1] < 0].index(idx_mid_s)
+    Pmid_tr = np.column_stack([
+        ym_fc[c_pos_mid] + ((X[rv] - mu_fc) / sd_fc) @ W_fc[:, c_pos_mid],
+        ym_fp[p_pos_mid] + ((X[rv] - mu_fp) / sd_fp) @ W_fp[:, p_pos_mid],
+    ])
+    for rg, (mu_r, sd_r, ym_r, W_r) in reg_full.items():
+        m_rg = reg_rv == rg
+        if m_rg.any():
+            Pmid_tr[m_rg, 0] = 0.25 * Pmid_tr[m_rg, 0] + 0.75 * (ym_r[idx_mid_l] + ((X[rv[m_rg]] - mu_r) / sd_r) @ W_r[:, idx_mid_l])
+            Pmid_tr[m_rg, 1] = 0.25 * Pmid_tr[m_rg, 1] + 0.75 * (ym_r[idx_mid_s] + ((X[rv[m_rg]] - mu_r) / sd_r) @ W_r[:, idx_mid_s])
+
+    ymid_rv = np.column_stack([Y_full[:, idx_mid_l], Y_full[:, idx_mid_s]])
+    rv_gb_l = rv[c_rv] if c_rv.sum() >= 200 else rv
+    res_l = (ymid_rv[c_rv, 0] - Pmid_tr[c_rv, 0]) if c_rv.sum() >= 200 else (ymid_rv[:, 0] - Pmid_tr[:, 0])
+    rv_gb_s = rv[p_rv] if p_rv.sum() >= 200 else rv
+    res_s = (ymid_rv[p_rv, 1] - Pmid_tr[p_rv, 1]) if p_rv.sum() >= 200 else (ymid_rv[:, 1] - Pmid_tr[:, 1])
     gbdt_live = {
         "long": FastHistGBDT(n_trees=12, lr=0.10, min_leaf=60, l2_leaf=35.0).fit(X[rv_gb_l], res_l).to_dict(),
         "short": FastHistGBDT(n_trees=12, lr=0.10, min_leaf=60, l2_leaf=35.0).fit(X[rv_gb_s], res_s).to_dict(),
         "dir": FastHistGBDT(n_trees=10, lr=0.08, min_leaf=90, l2_leaf=50.0).fit(X[rv], Ylive[:, 4] - Plive_tr[:, 4]).to_dict(),
     }
-    live: Dict[str, Any] = {"_side_fits": ((mu_lc, sd_lc, ym_lc, W_lc), (mu_lp, sd_lp, ym_lp, W_lp))}
+    live: Dict[str, Any] = {"_side_fits": ((mu_fc, sd_fc, ym_lc, W_lc), (mu_fp, sd_fp, ym_lp, W_lp))}
     mv = np.abs(_shift(d["Close"].to_numpy(float), _daycode(d.index), -1) - d["Close"].to_numpy(float)) / atr_pts
     live["dir"] = {
         "mu": mu_l.tolist(), "sd": sd_l.tolist(),
-        "ym": float(ym_l[4]), "w": W_l[:, 4].tolist(),
+        "ym": float(ym_l[-1]), "w": W_l[:, -1].tolist(),
         "cal": dir_rep.get("cal", [0.0, 1.0]), "move_x_atr": float(np.nanmean(mv[rv])) if len(rv) else float(np.nanmean(mv)),
     }
     return live, regime_models, gbdt_live
@@ -458,6 +676,7 @@ def s1_reading(
         "latency_ms": latency_ms,
         "thr": thr_best,
         "thr_sides": thr_sides,
+        "tradable_sides": {s: bool(tradable_map.get(s, True)) for s in ("CALL", "PUT")},
         "both_blocked": both_blocked,
         "ev_margin": ev_margin,
         "next1": {"p_up": round(p_up, 3), "move_pts": round(md["move_x_atr"] * atr_pts, 1)},

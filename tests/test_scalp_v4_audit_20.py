@@ -159,13 +159,20 @@ class TestScalpV4TwentyPointFixes(Base):
         )
         self.assertEqual(r_same, "target")
 
-        # 2) Item #12: When in good profit (+Rs 700), 1-of-3 reversal signal exits immediately ('exit_reversal')
+        # 2) Point 10: In good profit (+Rs 700), a single noisy OBI tick tightens giveback stop instead of cutting winner early;
+        #    exits 'exit_reversal' only once the adverse reversal signal persists >= 8s!
         pos_rev = dict(pos_t, target=25060.0, target_pts=60.0)
         one_flip_flow = {"obi": -0.25, "windows": {"1m": {"buy_share": 0.52}}}
-        r_prof_rev, net_pr, _ = b.manage_scalp_tick(
+        r_first_spk, net_pr, _ = b.manage_scalp_tick(
             pos_rev, 25025.0, t0 + dt.timedelta(seconds=45), trail=True, flow_pub=one_flip_flow
         )
         self.assertGreater(net_pr, 600.0)
+        self.assertIsNone(r_first_spk)
+        self.assertTrue(pos_rev.get("rev_tightened"))
+        self.assertGreater(pos_rev["stop"], 25015.0)
+        r_prof_rev, _, _ = b.manage_scalp_tick(
+            pos_rev, 25025.0, t0 + dt.timedelta(seconds=55), trail=True, flow_pub=one_flip_flow
+        )
         self.assertEqual(r_prof_rev, "exit_reversal")
 
         # 3) Item #13: Live ATM option bid reflects IV crush even when spot barely moved

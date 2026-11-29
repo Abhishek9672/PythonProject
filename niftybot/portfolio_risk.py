@@ -697,10 +697,21 @@ def s1_reconcile(day: date | None = None) -> dict:
             log.debug("VIX vs Put IV proxy audit skipped: %s", e)
     out["iv_proxy_reconcile"] = iv_proxy
 
-    cap_summary: dict[str, Any] = {"measured_trades": 0, "capture_pct": None, "realised_pos_rs": 0.0, "peak_available_rs": 0.0}
-    if len(valid_exec) and "peak_rs" in valid_exec.columns:
-        pk_c = pd.to_numeric(valid_exec["peak_rs"], errors="coerce")
-        rs_c = pd.to_numeric(valid_exec["rs"], errors="coerce").fillna(0.0)
+    cap_summary: dict[str, Any] = {
+        "measured_trades": 0,
+        "capture_pct": None,
+        "realised_pos_rs": 0.0,
+        "peak_available_rs": 0.0,
+        "scope": "execution",
+    }
+    cap_source_df = valid_exec
+    if not (len(valid_exec) and "peak_rs" in valid_exec.columns and pd.to_numeric(valid_exec["peak_rs"], errors="coerce").notna().any()):
+        if len(shadow_prac) and "peak_rs" in shadow_prac.columns and pd.to_numeric(shadow_prac["peak_rs"], errors="coerce").notna().any():
+            cap_source_df = shadow_prac
+            cap_summary["scope"] = "shadow_practice"
+    if len(cap_source_df) and "peak_rs" in cap_source_df.columns:
+        pk_c = pd.to_numeric(cap_source_df["peak_rs"], errors="coerce")
+        rs_c = pd.to_numeric(cap_source_df["rs"], errors="coerce").fillna(0.0)
         m_pk = pk_c.notna()
         if m_pk.any():
             pos_real = float(rs_c[m_pk & (rs_c > 0)].sum())

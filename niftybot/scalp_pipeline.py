@@ -1121,7 +1121,7 @@ def s1_benchmark_timeframes(
     record without re-running to cherry-pick a winner unless `force_rerun=True`."""
     from .scalp_v4 import load_historical_related_factors
 
-    tf_out = getattr(_cfg, "S1_TF_BENCHMARK_FILE", _cfg.BASE_DIR / "scalp_tf_benchmark.json")
+    tf_out = S1_TF_BENCHMARK_FILE
     if rules is None and not force_rerun and tf_out.exists():
         try:
             cached_rep = json.loads(tf_out.read_text())
@@ -1146,7 +1146,10 @@ def s1_benchmark_timeframes(
         bar_atr = float((d_tf["High"] - d_tf["Low"]).median()) if len(d_tf) else 0.0
         tf_rules = dict(base_rules)
         tf_rules["tf_min"] = int(tf)
-        if tf > 1:
+        if tf > 1 and rules is None:
+            tf_rules["first_min"] = max(int(base_rules.get("first_min", 5)), tf)
+            tf_rules["last_min"] = 345 if tf >= 15 else int(base_rules.get("last_min", 355))
+        elif tf > 1:
             tf_rules["first_min"] = max(5, tf)
             tf_rules["last_min"] = 345
         rel_tf = load_historical_related_factors(d_tf.index, d_tf) if rules is None else None
@@ -1188,7 +1191,13 @@ def s1_benchmark_timeframes(
         })
 
     best_ok = [r for r in rows if r.get("ok") and int(r.get("sel_trades", 0)) > 0] or [r for r in rows if r.get("ok")]
-    rec_tf = max(best_ok, key=lambda r: float(r.get("hold_avg_pts", -999.0)))["tf"] if best_ok else S1_DEFAULT_TF
+
+    def _tf_rank(r: Dict[str, Any]) -> Tuple[int, float]:
+        ts = r.get("tradable_sides") or {}
+        both_sides = int(bool(ts.get("CALL")) and bool(ts.get("PUT")))
+        return (both_sides, float(r.get("sel_avg_pts", -999.0)))
+
+    rec_tf = max(best_ok, key=_tf_rank)["tf"] if best_ok else S1_DEFAULT_TF
     out = {
         "generated_at": datetime.now(IST).strftime("%Y-%m-%d %H:%M"),
         "cost_pts": round(cost, 2),

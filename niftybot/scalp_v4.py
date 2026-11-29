@@ -360,9 +360,10 @@ def entry_quality_masks(
     trig_call_ok = no_red_dump_call & (brk_call | pb_trig_call)
     trig_put_ok = no_green_bounce_put & (brk_put | pb_trig_put)
 
-    # 4) PUT 15-30m IV / VIX jump filter & EV cushion (CALL cushion 0.0 for symmetric trend participation)
-    put_iv_ok = (vix_j < 2.0) & (oc_iv_chg < 1.5)
-    put_iv_cushion = np.where((vix_j >= 1.0) | (oc_iv_chg >= 0.6), 0.50, 0.0)
+    # 4) PUT 15-30m IV / VIX jump filter & EV cushion:
+    #    Allow normal selloff VIX expansion (< 4.5% 30m VIX) while blocking post-spike exhaustion (>= 4.5% VIX or >= 1.5 chain IV)
+    put_iv_ok = (vix_j < 4.5) & (oc_iv_chg < 1.5)
+    put_iv_cushion = np.where((vix_j >= 2.5) | (oc_iv_chg >= 0.6), 0.50, 0.0)
     call_up_cushion = np.zeros(n, dtype=float)
 
     return {
@@ -453,14 +454,14 @@ def evaluate_live_entry_structure(
             "iv_cushion_pts": 0.0,
             "reason": f"PUT stretched {d_avg:.2f}x ATR below VWAP (< -2.0x ATR) — wait for pb_in_dn pullback",
         }
-    if vix_j >= 2.0 or oc_iv >= 1.5:
+    if vix_j >= 4.5 or oc_iv >= 1.5:
         return {
             "ok": False,
             "trigger": None,
             "iv_cushion_pts": 0.50,
             "reason": f"PUT blocked by 15-30m IV jump (VIX {vix_j:+.1f}%, ΔIV {oc_iv:+.2f}) — post-spike crush risk",
         }
-    iv_cush = 0.50 if (vix_j >= 1.0 or oc_iv >= 0.6) else 0.0
+    iv_cush = 0.50 if (vix_j >= 2.5 or oc_iv >= 0.6) else 0.0
     if r1 > 0.20 and body > 0.15:
         return {
             "ok": False,
@@ -522,8 +523,9 @@ def simulate_live_bracket_outcomes(
     day = (idx.year * 10000 + idx.month * 100 + idx.day).to_numpy()
     tmin = (idx.hour * 60 + idx.minute).to_numpy() - (9 * 60 + 15)
     is_15m = bool(n >= 3 and float((idx[1] - idx[0]).total_seconds()) >= 720.0)
+    is_5m_plus = bool(n >= 3 and float((idx[1] - idx[0]).total_seconds()) >= 240.0)
     eod_cut = 360.0 if is_15m else 370.0
-    dead_bar = 2 if is_15m else 3
+    dead_bar = 2 if is_5m_plus else 3
 
     T = tx * atr_pts
     S = ts * atr_pts
@@ -626,8 +628,14 @@ def simulate_live_bracket_outcomes(
 
         eod_close = valid & (tk >= eod_cut)
         if k >= hold:
+            can_extend = cls_move > be_buf
+            if k < ext_hold:
+                newly_ext = valid & can_extend & ~trailed
+                if newly_ext.any():
+                    trailed |= newly_ext
+                    cur_stop = np.where(newly_ext, np.maximum(cur_stop, be_buf), cur_stop)
             time_exit = eod_close | (
-                valid & ((k == ext_hold) | ~(trailed & (cls_move > be_buf)))
+                valid & ((k == ext_hold) | ~can_extend)
             )
             if time_exit.any():
                 _finish(time_exit, cls_move[time_exit], float(k))
@@ -679,7 +687,7 @@ def simulate_single_trade_with_rescore(
     trail_arm = max(1.0 * atr_i, be_buf + 0.4 * atr_i)
     ext_hold = hold + max(3, hold // 2)
     eod_cut = 360.0 if tf_min >= 15 else 370.0
-    dead_bar = 2 if tf_min >= 15 else 3
+    dead_bar = 2 if tf_min >= 5 else 3
 
     cur_stop = -S
     mfe = 0.0
@@ -762,8 +770,13 @@ def simulate_single_trade_with_rescore(
 
         if tmin[j] >= eod_cut:
             return _ret(cls_move, k, "market closing")
-        if k >= hold and (k == ext_hold or not (trailed and cls_move > be_buf)):
-            return _ret(cls_move, k, "time")
+        if k >= hold:
+            cont_ok = (not np.isfinite(h_ev)) or ((h_ev + cost) >= 0.0)
+            if k < ext_hold and cls_move > be_buf and cont_ok:
+                trailed = True
+                cur_stop = max(cur_stop, be_buf)
+            else:
+                return _ret(cls_move, k, "time")
 
     return _ret(last_cls, last_k, "time")
 
@@ -1480,14 +1493,18 @@ def enrich_open_position_status(
     except Exception:
         rem_sec = 0
 
-    # 4) 3-signal microstructure reversal meter
+    # 4) 3-signal microstructure reversal meter (timeframe-scaled & EWMA-smoothed)
     fl = flow_pub or {}
-    obi = fl.get("obi")
-    w1_b = ((fl.get("windows") or {}).get("1m") or {}).get("buy_share")
+    pos_tf_m = int(pos.get("tf_min") or 1)
+    obi_raw = fl.get("obi")
+    obi = pos.get("_obi_ewma") if pos.get("_obi_ewma") is not None else obi_raw
+    win_k_ui = "5m" if pos_tf_m >= 5 else "1m"
+    w_b = (((fl.get("windows") or {}).get(win_k_ui) or (fl.get("windows") or {}).get("1m") or {}).get("buy_share"))
     use_vw = vwap if vwap is not None else pos.get("entry_vwap")
+    vw_tol_ui = max(2.5, 0.25 * atr_pts) if pos_tf_m >= 5 else 2.5
     d_flip = bool(obi is not None and ((sg > 0 and float(obi) <= -0.18) or (sg < 0 and float(obi) >= 0.18)))
-    f_flip = bool(w1_b is not None and ((sg > 0 and float(w1_b) <= 0.35) or (sg < 0 and float(w1_b) >= 0.65)))
-    v_flip = bool(use_vw and pos.get("entry_on_vwap_side") and sg * (px - float(use_vw)) <= -2.5)
+    f_flip = bool(w_b is not None and ((sg > 0 and float(w_b) <= 0.35) or (sg < 0 and float(w_b) >= 0.65)))
+    v_flip = bool(use_vw and pos.get("entry_on_vwap_side") and sg * (px - float(use_vw)) <= -vw_tol_ui)
     good_profit = bool(opt_now >= max(1.5, 0.5 * atr_opt) or rs_now >= 600.0)
     signals = [
         {
@@ -1498,9 +1515,9 @@ def enrich_open_position_status(
         },
         {
             "id": "flow",
-            "label": "1m Buying share",
+            "label": f"{win_k_ui} Buying share",
             "flipped": f_flip,
-            "detail": f"{float(w1_b) * 100:.0f}% buy" if w1_b is not None else "Standby",
+            "detail": f"{float(w_b) * 100:.0f}% buy" if w_b is not None else "Standby",
         },
         {
             "id": "vwap",
@@ -1527,6 +1544,8 @@ def enrich_open_position_status(
         "reversal": {
             "flipped_count": flipped_n,
             "needed": 1 if good_profit else 2,
+            "prob": pos.get("reversal_prob"),
+            "tightened": bool(pos.get("rev_tightened")),
             "signals": signals,
         },
     }
@@ -1861,6 +1880,7 @@ S1_PRACTICE: Dict[str, Any] = {
     "min_lean": 0.05,
     "room_x_cost": 2.0,
     "gap_min": 5,
+    "stop_cooldown_min": 8,
     "tested": {
         "trend": "8-9 trades a day, 41% won, -1.65 option pts per trade (high-frequency trend stream)",
         "model": "model side after expected-profit check + 30-min/flow confirmation",
@@ -1868,7 +1888,13 @@ S1_PRACTICE: Dict[str, Any] = {
     },
 }
 
-S1_PAPER_RISK: Dict[str, float] = {"daily_loss_pct": 2.0, "max_consecutive_losses": 3}
+S1_PAPER_RISK: Dict[str, float] = {
+    "daily_loss_pct": 2.0,
+    "max_consecutive_losses": 3,
+    "stop_cooldown_s": 180.0,
+}
+
+STOP_EXIT_REASONS = frozenset({"stop", "rupee_stop", "sl_skipped_market_exit", "broker_sl_fill"})
 
 
 def s1_practice_check(
@@ -1879,8 +1905,12 @@ def s1_practice_check(
     now: Optional[datetime] = None,
     first_min: int = 5,
     last_min: int = 355,
+    last_exit: Optional[datetime] = None,
+    last_exit_reason: Optional[str] = None,
+    last_exit_side: Optional[str] = None,
+    last_exit_bar: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Should a PRACTICE scalp open now? Every check is listed with its numbers."""
+    """Should a PRACTICE scalp open now? Spacing counts from last exit (not entry), with post-stop cooldown & fresh-bar check."""
     P = S1_PRACTICE
     now = now or datetime.now(IST)
     sd = R["sides"]
@@ -1908,7 +1938,26 @@ def s1_practice_check(
         conf_ok, conf_txt = fs == side, f"money flow {flow_label.lower()}"
     else:
         conf_ok, conf_txt = False, "no 30-min view or money-flow lean"
-    gap = None if last_entry is None else (now - last_entry).total_seconds() / 60.0
+    ref_time = last_exit if last_exit is not None else last_entry
+    gap = None if ref_time is None else max(0.0, (now - ref_time).total_seconds() / 60.0)
+    same_side_stop = bool(
+        str(last_exit_reason or "") in STOP_EXIT_REASONS and (not last_exit_side or str(last_exit_side) == side)
+    )
+    req_gap_m = (
+        max(float(P["gap_min"]), float(P.get("stop_cooldown_min", P["gap_min"])))
+        if same_side_stop
+        else float(P["gap_min"])
+    )
+    fresh_bar_ok = not (same_side_stop and last_exit_bar and str(R.get("bar") or "") == str(last_exit_bar))
+    spacing_ok = (gap is None or gap >= req_gap_m) and fresh_bar_ok
+    if not fresh_bar_ok:
+        spacing_detail = f"stopped on {side} during {last_exit_bar} — wait for next closed bar"
+    elif gap is None:
+        spacing_detail = "first today"
+    elif same_side_stop and gap < req_gap_m:
+        spacing_detail = f"{gap:.1f}m since {side} stop-out (need {req_gap_m:.0f}m cooldown)"
+    else:
+        spacing_detail = f"{gap:.0f} min since last"
     checks: List[Dict[str, Any]] = [
         {"name": "time", "ok": first_min <= tmin <= last_min, "detail": "9:20 AM - 3:10 PM"},
         {
@@ -1929,11 +1978,7 @@ def s1_practice_check(
                 else f"market {R.get('regime')} - no trend to follow",
             },
             {"name": "confirmation", "ok": conf_ok, "detail": conf_txt},
-            {
-                "name": "spacing",
-                "ok": gap is None or gap >= float(P["gap_min"]),
-                "detail": "first today" if gap is None else f"{gap:.0f} min since last",
-            },
+            {"name": "spacing", "ok": spacing_ok, "detail": spacing_detail},
             {
                 "name": "expected profit",
                 "ok": True,
@@ -1949,11 +1994,7 @@ def s1_practice_check(
                 "detail": f"{sd[side]['ev']:+.2f} pts after costs (needs +0.00)",
             },
             {"name": "confirmation", "ok": conf_ok, "detail": conf_txt},
-            {
-                "name": "spacing",
-                "ok": gap is None or gap >= float(P["gap_min"]),
-                "detail": "first today" if gap is None else f"{gap:.0f} min since last",
-            },
+            {"name": "spacing", "ok": spacing_ok, "detail": spacing_detail},
         ]
     else:
         checks += [
@@ -1968,11 +2009,7 @@ def s1_practice_check(
                 "detail": f"{side} {sd[side]['p_win'] * 100:.0f}% vs {other} {sd[other]['p_win'] * 100:.0f}%",
             },
             {"name": "confirmation", "ok": conf_ok, "detail": conf_txt},
-            {
-                "name": "spacing",
-                "ok": gap is None or gap >= float(P["gap_min"]),
-                "detail": "first today" if gap is None else f"{gap:.0f} min since last",
-            },
+            {"name": "spacing", "ok": spacing_ok, "detail": spacing_detail},
         ]
     return {"ok": all(c["ok"] for c in checks), "side": side, "time": R["bar"], "mode": mode, "checks": checks}
 
@@ -2072,7 +2109,10 @@ def load_scalp_trades_synced(
                 t.loc[i, ["lots", "premium", "used", "rs"]] = [
                     n, z["premium"], z["premium"] * lot_sz * n, round(float(r["option_pts"]) * lot_sz * n, 0),
                 ]
-        for nc in ("entry", "target", "stop", "exit", "nifty_pts", "option_pts", "rs_lot", "ev", "lots", "premium", "used", "rs"):
+        for nc in (
+            "entry", "target", "stop", "exit", "nifty_pts", "option_pts", "rs_lot", "ev", "lots",
+            "premium", "used", "rs", "vwap_dist_atr", "entry_iv", "iv_chg", "peak_opt_pts", "peak_rs", "capture_pct",
+        ):
             if nc in t.columns:
                 t[nc] = pd.to_numeric(t[nc], errors="coerce")
         if "valid" in t.columns:
@@ -2229,14 +2269,20 @@ def simulate_portfolio_with_rescore(
     out = []
     details: List[Dict[str, Any]] = []
     free = -1
+    free_side = {1: -1, -1: -1}
+    free_side_day = {1: -1, -1: -1}
     for i_np in cand:
         i = int(i_np)
         if i < free:
             continue
-        if ok_l[i] and ok_s[i]:
+        can_l = bool(ok_l[i]) and (day[i] != free_side_day[1] or i >= free_side[1])
+        can_s = bool(ok_s[i]) and (day[i] != free_side_day[-1] or i >= free_side[-1])
+        if not (can_l or can_s):
+            continue
+        if can_l and can_s:
             long_ = float(el[i]) >= float(es[i])
         else:
-            long_ = bool(ok_l[i])
+            long_ = can_l
         if long_:
             net_p, dur_k, why_x, mfe_p = simulate_single_trade_with_rescore(
                 i, 1, hl_b, tx_l, ts_l, d_h, d_l, d_c, day, tmin, atr, is_exp, iv_chg,
@@ -2254,7 +2300,12 @@ def simulate_portfolio_with_rescore(
         out.append((i, sgn, net_p))
         if return_details:
             details.append({"row": i, "side": sgn, "net_pts": round(float(net_p), 2), "dur": dur_k, "reason": why_x, "mfe_pts": round(float(mfe_p), 2)})
-        free = i + max(1, int(dur_k))
+        exit_bar_idx = i + max(1, int(dur_k))
+        free = exit_bar_idx
+        if why_x in STOP_EXIT_REASONS:
+            # Point 5: Require >= 1 fresh closed bar cooldown before re-entering the same direction after a stop-out
+            free_side[sgn] = exit_bar_idx + 1
+            free_side_day[sgn] = int(day[i])
     tr_arr = np.array(out, float).reshape(-1, 3)
     return (tr_arr, details) if return_details else tr_arr
 
@@ -2330,6 +2381,7 @@ __all__ = [
     "S1_PRACTICE",
     "SPARSE_FLOW_FEATURES",
     "SPARSE_OC_FEATURES",
+    "STOP_EXIT_REASONS",
     "active_related_features",
     "apply_open_position_action",
     "archive_invalid_manual_rows",

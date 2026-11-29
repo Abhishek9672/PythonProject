@@ -15,16 +15,13 @@ from .advisor import M5_OPTION_RULES
 from .config import CFG, IST, KILL_FILE, RISK_LOCK_FILE, today_ist
 from .context_filter import (
     AsyncContextFilter,
+    apply_live_scalp_gates,
     context_ab_summary,
-    deterministic_context_analyst,
-    evaluate_microstructure_gates,
     evaluate_ticket_gates,
-    extract_engine_context_inputs,
     fetch_archived_scalp_trades_db,
     manage_scalp_tick,
     manual_ticket_precheck,
     persist_closed_scalp,
-    resolve_context_filter_mode,
     rotate_csv_if_oversized,
     seed_scalp_trades_db,
     settle_live_scalp_close,
@@ -40,8 +37,6 @@ from .governance import (
     is_regular_session_timestamp,
     s1_config_fingerprint,
     s1_feed_gate,
-    s1_quality_score,
-    s1_quote_gate,
     s1_sim_entry_fill,
     s1_sim_option_pnl,
     s1_write_open_pos,
@@ -51,10 +46,8 @@ from .logs import log
 from .optionchain import oc_last_recorded, oc_premium_at
 from .portfolio_risk import (
     RISK_BUDGET,
-    evaluate_strategy_kill_rules,
     portfolio_exposure,
     portfolio_risk_check,
-    s1_log_blocked,
 )
 from .scalp import (
     S1_LOG_FILE,
@@ -78,21 +71,18 @@ from .scalp_parity import execute_scalp_desk_action
 from .scalp_pipeline import (
     build_chart_bars_1m,
     build_engine_pipeline_bundle,
-    check_room_to_target,
-    check_scalp_event_gate,
-    check_session_and_expiry_window,
     ensure_fii_dii_history,
     fetch_and_append_nse_fii_dii,
     s1_resample_ohlcv,
 )
 from .scalp_v4 import (
+    STOP_EXIT_REASONS,
     build_live_related_factor_row,
     build_scalp_close_row,
     build_scalp_today_report,
     enrich_open_position_status,
     load_scalp_trades_synced,
     rescore_open_position,
-    s1_profit_side_select,
     s1_write_bar_log,
 )
 from .sizing import drawdown_multiplier, nifty_lot_size
@@ -140,6 +130,10 @@ class ScalpPaper:
         self.realistic = realistic
         self.persist_open = persist_open
         self.live_adapter = live_adapter
+        self.last_exit_time: datetime | None = None
+        self.last_exit_bar: str = ""
+        self.last_exit_side: str = ""
+        self.last_exit_reason: str = ""
         self._io_lock = threading.Lock()
         self._last_disk_sync_t: float = 0.0
         self._last_disk_sig: tuple | None = None
@@ -170,8 +164,29 @@ class ScalpPaper:
             with self._io_lock:
                 s1_write_open_pos(payload[0], unrealised_rs=payload[1])
 
-    def entry_guard(self, now: datetime, kind_filter: str | None = None) -> str | None:
-        """Return a reason to block new entries after a material bad run."""
+    def entry_guard(
+        self,
+        now: datetime,
+        kind_filter: str | None = None,
+        side: str | None = None,
+        bar: str | None = None,
+        tf_min: int = 1,
+    ) -> str | None:
+        """Return a reason to block new entries after a material bad run or immediate post-stop re-entry."""
+        stop_cd_s = max(float(S1_PAPER_RISK.get("stop_cooldown_s", 180.0)), float(max(1, int(tf_min)) * 60))
+        if (
+            self.last_exit_time is not None
+            and self.last_exit_time.date() == now.date()
+            and self.last_exit_reason in STOP_EXIT_REASONS
+        ):
+            same_dir = not side or not self.last_exit_side or side == self.last_exit_side
+            elapsed_s = (now - self.last_exit_time).total_seconds()
+            if same_dir and elapsed_s >= 0.0:
+                if elapsed_s < stop_cd_s:
+                    return f"post-stop cooldown: {int(math.ceil(stop_cd_s - elapsed_s))}s left after {self.last_exit_side or 'last'} {self.last_exit_reason}"
+                if bar and self.last_exit_bar and str(bar) == str(self.last_exit_bar):
+                    return f"post-stop cooldown: wait for fresh closed bar after {self.last_exit_bar} stop-out"
+
         t = self.trades()
         if t.empty:
             return None
@@ -185,6 +200,17 @@ class ScalpPaper:
                 today = today[v_mask]
         if today.empty:
             return None
+        last_row = today.iloc[-1]
+        last_why = str(last_row.get("reason") or "")
+        if last_why in STOP_EXIT_REASONS and self.last_exit_time is None:
+            try:
+                xt = datetime.strptime(str(last_row.get("exit_time") or "")[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
+                same_d_db = not side or side == str(last_row.get("side") or "")
+                el_db_s = (now - xt).total_seconds()
+                if same_d_db and 0.0 <= el_db_s < stop_cd_s:
+                    return f"post-stop cooldown: {int(math.ceil(stop_cd_s - el_db_s))}s left after {last_row.get('side')} {last_why}"
+            except Exception:
+                pass
         pnl = float(pd.to_numeric(today["rs"], errors="coerce").fillna(0).sum())
         limit = -s1_account()["capital"] * S1_PAPER_RISK["daily_loss_pct"] / 100
         if pnl <= limit:
@@ -213,7 +239,13 @@ class ScalpPaper:
                 return None
         side = side or R["best"]
         if not bypass_guard:
-            blocked = self.entry_guard(now, kind if kind == "practice" else None)
+            blocked = self.entry_guard(
+                now,
+                kind if kind == "practice" else None,
+                side=side,
+                bar=str(R.get("bar") or ""),
+                tf_min=int(R.get("tf_min") or 1),
+            )
             if blocked:
                 self.last_skip = {"time": now.strftime("%H:%M"), "side": side, "kind": kind, "why": blocked,
                                   "risk_1lot": 0}
@@ -349,11 +381,15 @@ class ScalpPaper:
             opt = use_d * pts - P["cost"]
         mfe = max(float(P.get("mfe_pts", 0.0)), pts)
         mae = min(float(P.get("mae_pts", 0.0)), pts)
+        P["mfe_pts"] = mfe
+        P["mae_pts"] = mae
         lot_sz = s1_account()["lot"]
         rs_now = round(opt * lot_sz * P["lots"], 0)
+        peak_rs = max(float(P.get("peak_net_rs", rs_now)), rs_now)
+        P["peak_net_rs"] = peak_rs
+        P["peak_opt_pts"] = max(float(P.get("peak_opt_pts", opt)), float(opt))
         if persist_disk:
             self._sync_open_disk(rs_now)
-        peak_rs = max(float(P.get("peak_net_rs", rs_now)), rs_now)
         base_st = {k: P[k] for k in ("kind", "side", "entry_time", "entry", "target", "stop", "exit_by",
                                      "lots", "premium", "used", "risk_rs")} | {
             "init_stop": P.get("init_stop", P["stop"]), "trailed": bool(P.get("trailed", False)),
@@ -384,6 +420,11 @@ class ScalpPaper:
         lot = s1_account()["lot"]
         valid_flag = int(P["valid"]) if "valid" in P else int(is_regular_session_timestamp(P.get("entry_time")))
         row = build_scalp_close_row(P, float(price), now, reason, pts, opt, slip, lot, valid_flag, chain_pub=chain_pub)
+        if valid_flag == 1 and P.get("kind") in ("signal", "manual", "practice"):
+            self.last_exit_time = now
+            self.last_exit_bar = str(P.get("last_rescore_bar") or P.get("entry_bar") or "")
+            self.last_exit_side = str(P.get("side") or "")
+            self.last_exit_reason = str(reason or "")
         self.pos = None
         self._last_disk_sig = None
         self._last_disk_sync_t = 0.0
@@ -652,6 +693,7 @@ class ScalpEngine:
                                 s1_write_open_pos(open_sync[0], unrealised_rs=open_sync[1])
                 if close_prac_tick is not None:
                     self.practice._flush_close_transition(*close_prac_tick)
+                    self.practice_last = now_dt_tick
                     self.invalidate_today()
         for k, v in (extra or {}).items():
             if k in ("bank", "vix") and v:
@@ -793,180 +835,7 @@ class ScalpEngine:
 
     def _apply_live_gates(self, R: dict, now: datetime, log_blocks: bool = False) -> dict:
         """Apply stale-feed, executable-quote, drift-shadow, quality-score, and cross-book portfolio risk gates."""
-        oc_pub = self.chain.public() if self.chain is not None else None
-        fl_pub = self.flow.public() if self.flow is not None else None
-        need_chain = bool(self.chain is not None or self.enforce_prod)
-        cfg_id = s1_config_fingerprint(self.M)
-        R["config_id"] = cfg_id
-
-        feed_g = s1_feed_gate(now, self.last_tick_ts or None, self.last_tick_src, oc_pub, fl_pub,
-                              enforce_chain=need_chain)
-        drift_g = self.drift.evaluate(self.M, ScalpPaper.trades())
-
-        # ---- STEP 1: PROFIT-SIDE-FIRST. Price BOTH legs live, net each side's model edge against its OWN
-        # executable cost, and only then pick CALL or PUT. Every later gate is evaluated for that side only.
-        M_ = self.M or {}
-        quotes = {s_: s1_quote_gate(oc_pub, s_, float(M_.get("cost_pts", R["cost_pts"])), now,
-                                    float(R.get("latency_ms", 15.0)), float(R.get("atr_pts", 10.0)))
-                  for s_ in ("CALL", "PUT")} if need_chain else {}
-        live_cost_by_side = {s_: (q_ or {}).get("live_cost_pts") for s_, q_ in quotes.items()}
-        force_thr_test = float(M_.get("thr", 0.0)) <= -50.0
-        thr_overridden = ("_init_thr" in M_) and float(M_.get("thr", 0.0)) != float(M_.get("_init_thr", 0.0))
-        for side_d in R.get("sides", {}).values():
-            side_d["blocked_wrong_way"] = bool(side_d.get("blocked_wrong_way")) and not force_thr_test
-        live_greeks = (oc_pub or {}).get("greeks") if oc_pub and not oc_pub.get("cached") else None
-        profit = s1_profit_side_select(
-            R, M_, live_cost_by_side,
-            side_margin=0.0 if thr_overridden else float(M_.get("side_margin", S1_RULES["side_margin"])),
-            exclude=[s_ for s_, q_ in quotes.items() if q_ is not None and not q_.get("ok")],
-            require_positive=not force_thr_test,
-            greeks_by_side=live_greeks,
-            is_expiry=1.0 if (oc_pub or {}).get("expiry_today") else 0.0,
-            iv_chg=float((oc_pub or {}).get("iv_chg") or 0.0),
-        )
-        R["profit_side"] = profit
-        gate_why = None if (M_.get("gate") or {}).get("ok", True) else (M_.get("gate") or {}).get("why")
-        # Model-cost EV/margin reasons from `s1_reading` are superseded by the live, per-side decision above
-        R["why"] = [w for w in R["why"] if not (str(w).startswith("expected ") or str(w).startswith("side margin "))]
-        R["signal"] = ("BUY " + R["best"]) if (profit["ok"] and not R["why"]) else "WAIT"
-        R["shadow"] = bool(profit["ok"] and gate_why and R["why"] == [gate_why])
-
-        quote_g = quotes.get(R["best"]) if need_chain else None
-        R["live_cost_pts"] = live_cost_by_side.get(R["best"]) or R["cost_pts"]
-        ev_live = float(R["ev_live"])
-        R["ev_rs_lot"] = round(ev_live * nifty_lot_size(), 0)
-
-        try:
-            v30 = self.view30()
-        except Exception as e:
-            log.debug("ScalpEngine view30 callback failed: %s", e)
-            v30 = None
-        qual_g = s1_quality_score(R, quote_g, feed_g, v30, fl_pub)
-        kill_g = evaluate_strategy_kill_rules(self.M, ScalpPaper.trades())
-        prem_est = (quote_g or {}).get("ask") or (oc_pub or {}).get("ce" if R["best"] == "CALL" else "pe")
-        sz_est = s1_size(R["setup"]["stop_pts"], R["live_cost_pts"], prem_est, delta=R["delta"])
-        port_g = portfolio_risk_check(R["best"], sz_est["risk_rs"], sz_est["used"], self, day=now.date())
-
-        R["quality"] = qual_g
-        R["quote"] = quote_g
-        R["feed_gate"] = feed_g
-        R["drift"] = drift_g
-        R["kill_rules"] = kill_g
-
-        # Item #38: LLM removed from per-minute hot path! Evaluate deterministic context (<0.1ms, zero network/CLI)
-        ctx_in = extract_engine_context_inputs(self, R, now, oc_pub, fl_pub)
-        cur_ctx = self.context_filter.current(now_ts=now.timestamp())
-        if cur_ctx.get("source") in ("uninitialized", None) or cur_ctx.get("expired"):
-            det_v, det_ov = deterministic_context_analyst(ctx_in, max_spread_pts=self.context_filter.max_spread_pts)
-            ctx_verdict = det_v.model_dump() | {
-                "source": "deterministic_engine",
-                "expired": False,
-                "hard_rule_overrides": det_ov,
-            }
-        else:
-            ctx_verdict = cur_ctx
-        micro_g = evaluate_microstructure_gates(R["best"], ctx_in, iv_change_pts=(oc_pub or {}).get("iv_chg"))
-        event_g = check_scalp_event_gate(now, chain_pub=oc_pub)
-        room_g = check_room_to_target(
-            R["best"], float(R["price"]), float(R["setup"]["stop_pts"]),
-            reading=R, bars_1m=self.bars_1m, chain_pub=oc_pub, prev_day_hl=self.prev_day_hl,
-            target_pts=float(R["setup"].get("target_pts") or 0.0),
-        )
-        use_tf_m = int(R.get("tf_min") or M_.get("tf_min") or 1)
-        time_g = check_session_and_expiry_window(
-            now, int(R["setup"]["hold"]), chain_pub=oc_pub, tf_min=use_tf_m,
-        )
-        R["context"] = ctx_verdict
-        R["micro_gate"] = micro_g
-        R["event_gate"] = event_g
-        R["room_gate"] = room_g
-        R["time_gate"] = time_g
-
-        self.last_gates = {"feed": feed_g, "quote": quote_g, "drift": drift_g, "quality": qual_g,
-                           "portfolio": port_g, "kill_rules": kill_g, "micro": micro_g, "context": ctx_verdict,
-                           "event": event_g, "room": room_g, "time": time_g}
-
-        raw_intent = R["signal"].startswith("BUY")
-        block_reasons = []
-        if not profit["ok"]:
-            block_reasons.append(("no_profit_side", "PROFIT SIDE: " + "; ".join(profit["reasons"])))
-        if kill_g["killed"]:
-            msg = "STRATEGY KILLED: " + "; ".join(kill_g["reasons"])
-            block_reasons.append(("strategy_killed", msg))
-            if R["signal"].startswith("BUY"):
-                R["signal"] = "WAIT"
-                R["shadow"] = True
-        if drift_g["shadow_active"]:
-            msg = "DRIFT SHADOW: " + "; ".join(drift_g["reasons"])
-            block_reasons.append(("drift_shadow", msg))
-            if R["signal"].startswith("BUY"):
-                R["signal"] = "WAIT"
-                R["shadow"] = True
-                R["drift_shadow"] = True
-        if not feed_g["ok"]:
-            msg = "FEED STALE: " + "; ".join(feed_g["reasons"])
-            block_reasons.append(("stale_feed", msg))
-            R["signal"] = "WAIT"
-        if quote_g is not None and not quote_g["ok"]:
-            msg = "QUOTE REJECTED: " + quote_g["reason"]
-            block_reasons.append(("quote_invalid", msg))
-            R["signal"] = "WAIT"
-        if need_chain and not qual_g["ok"]:
-            msg = f"quality score {qual_g['score']} < {qual_g['min_score']} min"
-            block_reasons.append(("low_quality", msg))
-            R["signal"] = "WAIT"
-        if not port_g["ok"]:
-            msg = "PORTFOLIO LIMIT: " + "; ".join(port_g["reasons"])
-            block_reasons.append(("portfolio_risk", msg))
-            R["signal"] = "WAIT"
-        if need_chain and not micro_g["ok"]:
-            msg = "MICROSTRUCTURE GATE: " + "; ".join(micro_g["reasons"])
-            block_reasons.append(("microstructure", msg))
-            R["signal"] = "WAIT"
-        if not event_g["ok"] and not force_thr_test:
-            msg = "EVENT GATE: " + "; ".join(event_g["reasons"])
-            block_reasons.append(("event_gate", msg))
-            R["signal"] = "WAIT"
-        if need_chain and not room_g["ok"] and not force_thr_test:
-            msg = "ROOM TO TARGET: " + str(room_g["detail"])
-            block_reasons.append(("room_to_target", msg))
-            R["signal"] = "WAIT"
-        if not time_g["ok"] and not force_thr_test:
-            msg = "SESSION/EXPIRY WINDOW: " + "; ".join(time_g["reasons"])
-            block_reasons.append(("time_window", msg))
-            R["signal"] = "WAIT"
-        ab_check = context_ab_summary()
-        enforce_ctx, ctx_mode = resolve_context_filter_mode(ab_check)
-        ctx_verdict["mode"] = ctx_mode
-        if enforce_ctx:
-            want_dec = "BUY_CE" if R["best"] == "CALL" else "BUY_PE"
-            if ctx_verdict.get("decision") != want_dec:
-                msg = f"CONTEXT FILTER ({ctx_verdict.get('source')}): {ctx_verdict.get('decision')} (conf {ctx_verdict.get('confidence')}%)"
-                block_reasons.append(("context_filter", msg))
-                R["signal"] = "WAIT"
-
-        for _, txt in block_reasons:
-            if txt not in R["why"]:
-                R["why"].append(txt)
-
-        # Single authoritative "will this side end in profit" verdict, reused by the manual ticket:
-        # everything that blocks the auto signal EXCEPT the statistical go-live (holdout) gate.
-        pg_reasons = [w for w in R["why"] if w != gate_why]
-        R["profit_gate"] = {"side": R["best"], "ok": bool(profit["ok"] and not pg_reasons),
-                            "reasons": pg_reasons, "ev_live": ev_live,
-                            "ev_live_by_side": profit.get("ev_live_by_side", {})}
-
-        if log_blocks and raw_intent and block_reasons and self._last_block_bar != R["bar"]:
-            self._last_block_bar = R["bar"]
-            s1_log_blocked({
-                "time": now.strftime("%Y-%m-%d %H:%M:%S"), "bar": R["bar"], "source": "auto_signal",
-                "side": R["best"], "spot": R["price"], "model_ev": R["ev_best"], "live_ev": ev_live,
-                "model_cost": R["cost_pts"], "live_cost": R["live_cost_pts"],
-                "spread_pts": (quote_g or {}).get("spread_pts"), "quality_score": qual_g["score"],
-                "primary_reason": block_reasons[0][0],
-                "all_reasons": " | ".join(x[1] for x in block_reasons), "config_id": cfg_id,
-            })
-        return R
+        return apply_live_scalp_gates(self, R, now, log_blocks, s1_size)
 
     def _manual_precheck(self, side: str, now: datetime, acquire_lock: bool = True) -> tuple[bool, str, dict]:
         return manual_ticket_precheck(self, side, now, acquire_lock, s1_size, s1_cost_pts)
@@ -1033,6 +902,7 @@ class ScalpEngine:
                         s1_write_open_pos(sync_paper[0], unrealised_rs=sync_paper[1])
         if close_prac is not None:
             self.practice._flush_close_transition(*close_prac)
+            self.practice_last = now
             self.invalidate_today()
         if not M or not M.get("ok") or not is_open:
             if M and M.get("ok") and not self.bars_1m:
@@ -1112,6 +982,7 @@ class ScalpEngine:
                             self.paper._flush_close_transition(*rescore_paper_tr)
                         if rescore_prac_tr is not None:
                             self.practice._flush_close_transition(*rescore_prac_tr)
+                            self.practice_last = now
                         prem = (R.get("quote") or {}).get("ask") or (
                             (oc_pub or {}).get("ce" if R["best"] == "CALL" else "pe")
                             if oc_pub and not oc_pub.get("cached") else None)
@@ -1191,12 +1062,21 @@ class ScalpEngine:
                 self.practice._flush_pending_partials()
             self.status = "ready (drift shadow)" if (self.drift.last_eval or {}).get("shadow_active") else "ready"
         except Exception as e:
-            log.info("Scalp reading failed: %s", e)
+            if self.paper.pos is not None:
+                log.warning("Scalp reading failed while position is OPEN: %s", e)
+                if (now.timestamp() - float(getattr(self, "_step_err_alert_t", 0.0))) >= 60.0:
+                    self._step_err_alert_t = now.timestamp()
+                    self._notify_scalp_event(
+                        f"SCALP STEP ERROR with open {self.paper.pos.get('side')} position: {str(e)[:100]}",
+                        "WARNING",
+                    )
+            else:
+                log.warning("Scalp reading failed: %s", e)
             self.status = f"reading failed: {str(e)[:100]}"
         return self.state(now)
 
     def try_practice(self, R: dict, now: datetime, oc: dict | None = None):
-        """Practice scalp after the profit check (one at a time, at most every gap_min minutes)."""
+        """Practice scalp after the profit check (one at a time, spaced from last exit + post-stop cooldown)."""
         try:
             v30 = self.view30()
         except Exception:
@@ -1207,7 +1087,18 @@ class ScalpEngine:
                 fl = ((self.flow.public() or {}).get("lean") or {}).get("label")
             except Exception:
                 fl = None
-        chk = s1_practice_check(R, v30, fl, self.practice_last, now)
+        last_ex = self.practice.last_exit_time or self.practice_last
+        chk = s1_practice_check(
+            R,
+            v30,
+            fl,
+            self.practice_last,
+            now,
+            last_exit=last_ex,
+            last_exit_reason=self.practice.last_exit_reason or None,
+            last_exit_side=self.practice.last_exit_side or None,
+            last_exit_bar=self.practice.last_exit_bar or None,
+        )
         self.practice_check = chk
         if chk["ok"] and self.practice.pos is None:
             fresh = oc and time.time() - oc.get("t", 0) < 300
