@@ -1255,11 +1255,11 @@ def evaluate_ticket_gates(
     else:
         cd_reason = "No manual cooldown & flat book"
 
-    thr = float((engine.M or {}).get("thr", 0.0))
+    thr = float((R or {}).get("thr", (engine.M or {}).get("thr", 0.0)))
     ev_live = float((R or {}).get("ev_live", (R or {}).get("ev_best", -99.0))) if R else None
     qual = (R or {}).get("quality") or {}
-    qual_ok = bool(qual.get("ok", True)) if R else False
-    edge_ok = bool(R is not None and ev_live is not None and ev_live >= thr and qual_ok)
+    pg = (R or {}).get("profit_gate") or {}
+    edge_ok = bool(R is not None and pg.get("ok"))
     if R is None:
         edge_reason = "Waiting for model bar reading"
     else:
@@ -1268,7 +1268,13 @@ def evaluate_ticket_gates(
             if qual
             else ""
         )
-        edge_reason = f"Live EV {ev_live:+.2f}p vs {thr:+.2f}p hurdle{q_txt}"
+        evs = pg.get("ev_live_by_side") or {}
+        side_txt = " · ".join(f"{k} {v:+.2f}p" for k, v in evs.items())
+        edge_reason = f"Profit side {pg.get('side', pref_side)}: live EV {ev_live:+.2f}p vs {thr:+.2f}p hurdle{q_txt}"
+        if side_txt:
+            edge_reason += f" ({side_txt})"
+        if not edge_ok and pg.get("reasons"):
+            edge_reason += " — " + "; ".join(pg["reasons"][:2])
 
     drift_eval = engine.drift.last_eval or (R or {}).get("drift") or {}
     drift_ok = not bool(drift_eval.get("shadow_active"))
@@ -1294,8 +1300,10 @@ def evaluate_ticket_gates(
             "blocks_manual": True,
             "reason": cd_reason,
         },
-        {"id": "edge_quality", "label": "Edge & Quality", "ok": edge_ok, "blocks_manual": False, "reason": edge_reason},
-        {"id": "drift", "label": "Drift Monitor", "ok": drift_ok, "blocks_manual": False, "reason": drift_reason},
+        {"id": "edge_quality", "label": "Profit Side & Edge", "ok": edge_ok,
+         "blocks_manual": bool(PROD_SCALP_CONFIG.get("manual_requires_profit_side", True)), "reason": edge_reason},
+        {"id": "drift", "label": "Drift Monitor", "ok": drift_ok,
+         "blocks_manual": bool(PROD_SCALP_CONFIG.get("manual_requires_profit_side", True)), "reason": drift_reason},
     ]
     return {
         "gates": gates,

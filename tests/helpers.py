@@ -323,3 +323,18 @@ def nse_fut(ltp, vol, oi, tbq=6000, tsq=4000, bid=None, ask=None, bidq=300, askq
 
     return {"underlyingValue": spot, "stocks": [fut("30-Dec-2099", ltp + 50), fut("30-Nov-2099", ltp),
                                                 {"metadata": {"instrumentType": "Index Options", "expiryDate": "30-Nov-2099"}}]}
+
+
+def profit_reading(side: str = "CALL", price: float = 25000.0, ok: bool = True, reasons=None) -> dict:
+    """A live scalp reading whose PROFIT-SIDE-FIRST gate picked `side` (used to arm manual tickets in tests)."""
+    other = "PUT" if side == "CALL" else "CALL"
+    ev = {side: 1.8, other: -0.9}
+    return {
+        "signal": f"BUY {side}" if ok else "WAIT", "best": side, "price": float(price), "cost_pts": 2.0,
+        "regime": "UP" if side == "CALL" else "DOWN", "ev_best": 1.8, "ev_live": 1.8, "delta": 0.5,
+        "atr_pts": 10.0, "bar": "10:04", "why": [] if ok else list(reasons or ["room to target too small"]),
+        "setup": {"hold": 15, "target_pts": 35.0, "stop_pts": 18.0},
+        "sides": {side: {"ev": 1.8, "ev_live": 1.8, "p_win": 0.6}, other: {"ev": -0.9, "ev_live": -0.9, "p_win": 0.4}},
+        "profit_gate": {"side": side, "ok": ok, "reasons": [] if ok else list(reasons or ["room to target too small"]),
+                        "ev_live": 1.8, "ev_live_by_side": ev},
+    }

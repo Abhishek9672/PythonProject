@@ -205,7 +205,7 @@ class TestAuditFixes1To15(Base):
         b._dash_set(struct={"close": 25600.0, "horizons": [
             {"key": "NOW", "price": 25600.0},
             {"key": "30 MIN", "size_pts": 30.0, "p_down": 0.35},
-        ], "option": {"lean": "CALL"}})
+        ], "option": {"lean": "CALL", "verdict": "CALL"}})
         night_dt = dt.datetime(2026, 11, 27, 23, 13, 0, tzinfo=b.IST)
         code, out = b.dash_position({"action": "open", "side": "CALL"}, now=night_dt, enforce_session=True)
         self.assertEqual(code, 409)
@@ -217,8 +217,12 @@ class TestAuditFixes1To15(Base):
         self.assertEqual(code2, 409)
         self.assertIn("stale", out2["error"])
 
-        # Fresh tick in market hours -> opens cleanly, then enforces cooldown after close
+        # Fresh tick in market hours: PUT is the losing side (advisor picks CALL) -> refused
         b._TICK.update(price=25600.0, t=open_dt.timestamp() - 2.0, source="NSE live")
+        code_ws, out_ws = b.dash_position({"action": "open", "side": "PUT"}, now=open_dt, enforce_session=True)
+        self.assertEqual(code_ws, 409)
+        self.assertIn("not the profitable side", out_ws["error"])
+        # ...CALL opens cleanly, then enforces cooldown after close
         code3, _ = b.dash_position({"action": "open", "side": "CALL"}, now=open_dt, enforce_session=True)
         self.assertEqual(code3, 200)
         b.dash_position({"action": "close"}, now=open_dt + dt.timedelta(seconds=10))
@@ -309,8 +313,18 @@ class TestAuditFixes1To15(Base):
         feed = b.DataFeed()
         feed.spot = lambda sym: 25800.0 if sym == "^NSEI" else 16.5
         feed.option_chain = lambda: None
-        plan = b.plan_option(feed, {"regime": "BULLISH", "score": 5, "confidence": 80,
-                                    "hard_blocks": [], "vix": 16.5}, 100_000.0)
+        view_b = {"regime": "BULLISH", "score": 5, "confidence": 80, "hard_blocks": [], "vix": 16.5}
+        # PROFIT CHECK (default 1.5:1 after costs) refuses this thin spread...
+        rej = b.plan_option(feed, view_b, 100_000.0)
+        self.assertIsInstance(rej, str)
+        self.assertIn("not profitable after costs", rej)
+        # ...mechanics below are checked with the profit filter disabled
+        keep_rr = b.CFG.options.min_net_reward_risk
+        b.CFG.options.min_net_reward_risk = -99.0
+        try:
+            plan = b.plan_option(feed, view_b, 100_000.0)
+        finally:
+            b.CFG.options.min_net_reward_risk = keep_rr
         self.assertIsInstance(plan, dict, plan)
         self.assertEqual(plan["structure"], "DEBIT_SPREAD")
         self.assertEqual(plan["short_strike"], plan["strike"] + b.CFG.options.spread_width_pts)
@@ -369,6 +383,9 @@ class TestNineFollowupFixes(Base):
         bot.feed.option_chain = lambda: None
 
         view = {"regime": "BULLISH", "score": 5, "confidence": 85, "hard_blocks": [], "vix": 16.5}
+        keep_rr = b.CFG.options.min_net_reward_risk
+        b.CFG.options.min_net_reward_risk = -99.0      # test 2-leg pricing mechanics, not the profit filter
+        self.addCleanup(setattr, b.CFG.options, "min_net_reward_risk", keep_rr)
         res = bot.option_entry(view, {"regime": "BULLISH"})
         self.assertIsNotNone(res)
         self.assertEqual(len(bot.state.options), 1)

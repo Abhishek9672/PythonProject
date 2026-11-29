@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import pandas as pd
 
-from .config import CFG, IST, YF, CostConfig, OptionsConfig, SafetyConfig
+from .config import CFG, IST, YF, CostConfig, OptionsConfig, SafetyConfig, trade_costs
 from .data import DataFeed
 from .indicators import bs_price, implied_vol
 from .sizing import drawdown_multiplier, nifty_lot_size, vix_multiplier
@@ -120,6 +120,26 @@ def _check_option_leg_liquidity(chain: pd.DataFrame | None, expiry: date, strike
     return True, desc
 
 
+def option_net_reward_risk(fill: float, target: float, stop: float, qty: int, oc: OptionsConfig = CFG.options,
+                           spread_short: tuple[float, float, float] | None = None) -> tuple[float, float, float]:
+    """PROFIT CHECK before buying: rupee reward at target and rupee loss at stop, both AFTER the exit
+    half-spread and round-trip charges. `spread_short=(short_in, short_at_target, short_at_stop)` for
+    debit spreads. Returns `(net_reward_rs, net_risk_rs, ratio)`."""
+    hs = oc.est_half_spread_pct / 100.0
+    tgt_out = float(target) * (1 - hs)
+    stp_out = float(stop)
+    if spread_short is None:
+        c_t = trade_costs("option", fill * qty, tgt_out * qty)
+        c_s = trade_costs("option", fill * qty, stp_out * qty)
+    else:
+        s_in, s_t, s_s = spread_short
+        c_t = spread_trade_costs(fill + s_in, s_in, tgt_out + s_t, s_t, qty)
+        c_s = spread_trade_costs(fill + s_in, s_in, stp_out + s_s, s_s, qty)
+    reward = (tgt_out - fill) * qty - c_t
+    risk = (fill - stp_out) * qty + c_s
+    return round(reward, 2), round(risk, 2), round(reward / max(risk, 0.01), 2)
+
+
 def plan_option(feed: DataFeed, view: dict, capital: float,
                 oc: OptionsConfig = CFG.options) -> dict | str:
     """What option trade the market view supports - a dict, or a reason string for none."""
@@ -207,7 +227,12 @@ def plan_option(feed: DataFeed, view: dict, capital: float,
                     sp_cost = net_fill * lot_size
                     sp_lots = min(math.floor(risk_budget / sp_risk_lot),
                                   math.floor(capital * oc.max_premium_pct / 100 * dd_mult / sp_cost))
-                    if sp_lots >= 1:
+                    sp_rw, sp_rk, sp_rr = option_net_reward_risk(
+                        net_fill, sp_tgt, sp_stop, lot_size, oc=oc, spread_short=(s_fill, 0.0, 0.0))
+                    if sp_lots >= 1 and (sp_rw <= 0 or sp_rr < oc.min_net_reward_risk):
+                        spread_reject_reason = (f"spread not profitable after costs: reward Rs {sp_rw:,.0f} vs "
+                                                f"risk Rs {sp_rk:,.0f} per lot ({sp_rr:.2f} < {oc.min_net_reward_risk})")
+                    elif sp_lots >= 1:
                         return {
                             "kind": kind, "structure": "DEBIT_SPREAD",
                             "strike": strike, "short_strike": short_strike, "expiry": expiry,
@@ -219,6 +244,11 @@ def plan_option(feed: DataFeed, view: dict, capital: float,
                             "liquidity": f"{liquidity}; short {short_strike:.0f}: {short_liq_txt} [vertical debit spread]",
                             "target": round(sp_tgt, 2), "stop_loss": round(sp_stop, 2),
                         }
+    if lots >= 1:
+        rw, rk, rr = option_net_reward_risk(fill, tgt_prem, stop_prem, lot_size, oc=oc)
+        if rw <= 0 or rr < oc.min_net_reward_risk:
+            return (f"{kind} not profitable enough after spread, charges and 1 day of time decay: "
+                    f"reward Rs {rw:,.0f} vs risk Rs {rk:,.0f} per lot ({rr:.2f} < {oc.min_net_reward_risk})")
     if lots < 1:
         extra = f" (debit spread skipped: {spread_reject_reason})" if spread_reject_reason else ""
         return (f"1 lot costs Rs {lot_cost:,.0f} (expected loss at stop Rs {risk_lot:,.0f}) "

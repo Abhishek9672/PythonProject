@@ -8,7 +8,7 @@ import types
 
 import numpy as np
 import pandas as pd
-from tests.helpers import ROOT, SMALL, Base, b, chain_rows, nse_fut, nse_stocks, one_min, vol_market
+from tests.helpers import ROOT, SMALL, Base, b, chain_rows, nse_fut, nse_stocks, one_min, profit_reading, vol_market
 
 
 class TestScalpFeatures(Base):
@@ -810,6 +810,15 @@ class TestProScalperAndFastBackend(Base):
         eng.on_tick(25500.0, "NSE live", t0.timestamp())
         # Unconfirmed direct open MUST be rejected (428)
         self.assertEqual(eng.action({"action": "open", "side": "CALL"}, now=t0)[0], 428)
+        # PROFIT-SIDE-FIRST: without a live profitable reading, arming is refused
+        code_np, err_np = eng.action({"action": "arm_manual", "side": "CALL"}, now=t0)
+        self.assertEqual(code_np, 409)
+        self.assertIn("profit-side", err_np["error"])
+        eng.live_R = profit_reading("CALL", 25500.0)
+        # The losing side (PUT) can never be armed while CALL is the profitable side
+        code_ws, err_ws = eng.action({"action": "arm_manual", "side": "PUT"}, now=t0)
+        self.assertEqual(code_ws, 409)
+        self.assertIn("not the profitable side", err_ws["error"])
         # Step 1: Arm manual order -> returns short-lived confirm_token
         code_arm, arm = eng.action({"action": "arm_manual", "side": "CALL"}, now=t0)
         self.assertEqual(code_arm, 200)

@@ -320,6 +320,7 @@ class OptionsConfig:
     close_on_daily_limit: bool = True    # close open options once today's loss (incl. open) passes the daily limit
     max_hold_days: int = 3               # trading days; limits theta bleed
     est_half_spread_pct: float = 1.0     # paper fills pay half the bid-ask spread each way
+    min_net_reward_risk: float = 1.5     # PROFIT CHECK: (target exit - entry - charges) / (entry - stop exit + charges)
     max_vix: float = 25.0                # premiums too expensive above this
     risk_free: float = 0.065             # for premium estimate when NSE data blocked
 

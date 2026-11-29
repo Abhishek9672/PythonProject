@@ -90,6 +90,7 @@ class ProdScalpConfig(_FrozenConfigMapping):
     # Manual ticket safety controls (zero risk bypass)
     manual_confirm_ttl_s: float = 15.0
     manual_cooldown_s: float = 180.0          # 3-minute minimum cooldown between manual scalps
+    manual_requires_profit_side: bool = True  # manual CALL/PUT only on the side the live profit gate picked, all edge gates green
     # Cross-book portfolio risk limits (% of CFG.risk.capital) - unified with CFG.risk.daily_loss_limit_pct (2.0%)
     portfolio_daily_loss_pct: float = 2.0
     portfolio_max_open_risk_pct: float = 5.0

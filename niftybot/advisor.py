@@ -14,12 +14,14 @@ from .intraday_model import M5_LOG
 from .logs import log
 from .sizing import nifty_lot_size
 
-M5_OPTION_RULES = {"min_skill_pct": 2.0, "min_edge": 0.05, "delta": 0.5, "premium": 150.0}
+M5_OPTION_RULES = {"min_skill_pct": 2.0, "min_edge": 0.05, "delta": 0.5, "premium": 150.0,
+                   # ATM theta over a 30-min hold (~3.6 pts/hr normal, ~10.5 pts/hr on expiry day; ~55% avg time held)
+                   "theta_pts_hr": 3.6, "theta_pts_hr_expiry": 10.5, "hold_min": 30}
 
 
 def m5_option_call(p_down: float, ev: dict, move_pts: float, regime: str | None = None,
                    lot: int | None = None, rules: dict = M5_OPTION_RULES,
-                   news: dict | None = None) -> tuple[str, list[str], dict]:
+                   news: dict | None = None, is_expiry: bool = False) -> tuple[str, list[str], dict]:
     """
     CALL / PUT / NO TRADE for the next 30 minutes. A side is named ONLY if all hold:
       1. the 30-min model showed real skill on unseen days,
@@ -32,7 +34,9 @@ def m5_option_call(p_down: float, ev: dict, move_pts: float, regime: str | None 
     prem = rules["premium"]
     spread_pts = 2 * prem * CFG.options.est_half_spread_pct / 100
     charge_pts = trade_costs("option", prem * lot, prem * lot) / lot
-    cost_pts = spread_pts + charge_pts
+    th_hr = rules.get("theta_pts_hr_expiry", 10.5) if is_expiry else rules.get("theta_pts_hr", 3.6)
+    theta_pts = th_hr * 0.55 * rules.get("hold_min", 30) / 60.0
+    cost_pts = spread_pts + charge_pts + theta_pts
     edge = abs(p_down - 0.5)
     side = "PUT" if p_down > 0.5 else "CALL"
     # expected option gain per unit: delta x (P(right) - P(wrong)) x typical move
@@ -49,7 +53,8 @@ def m5_option_call(p_down: float, ev: dict, move_pts: float, regime: str | None 
                    f"{(0.5 + rules['min_edge']) * 100:.0f}% one way)")
     if gain_pts <= cost_pts:
         why.append(f"expected gain about {gain_pts:.1f} pts per unit is less than the cost of about "
-                   f"{cost_pts:.1f} pts (bid-ask spread {spread_pts:.1f} + charges {charge_pts:.1f})")
+                   f"{cost_pts:.1f} pts (bid-ask spread {spread_pts:.1f} + charges {charge_pts:.1f}"
+                   f" + time decay {theta_pts:.1f})")
     if regime:
         r = regime.upper()
         if side == "CALL" and "BEAR" in r or side == "PUT" and "BULL" in r:

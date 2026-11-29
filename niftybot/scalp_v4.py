@@ -606,6 +606,98 @@ def s1_option_ev(
     return float(val) if np.ndim(exp_nifty_pts) == 0 else val
 
 
+def s1_profit_side_select(
+    R: Dict[str, Any],
+    M: Optional[Dict[str, Any]],
+    live_cost_by_side: Dict[str, Optional[float]],
+    side_margin: float = 0.25,
+    exclude: Optional[Sequence[str]] = None,
+    require_positive: bool = True,
+) -> Dict[str, Any]:
+    """PROFIT-SIDE-FIRST: decide which side (CALL or PUT) can actually make money *after live costs*
+    before any other entry gate runs.
+
+    For each side the model's gross option edge (delta move + gamma - theta + vega, i.e. `ev + model cost`)
+    is re-netted against THAT side's own live executable cost (CE and PE spreads differ). The side is then
+    chosen among non-wrong-way sides by highest live EV, and it must (a) clear its own per-side hurdle and
+    (b) beat the other side's live EV by `side_margin`. Mutates `R` (best/setup/ev_live/sides) and returns
+    a summary dict `{side, ok, reasons, ev_live_by_side}`."""
+    sides = R.get("sides") or {}
+    model_cost = float(R.get("cost_pts") or 0.0)
+    thr_sides = R.get("thr_sides") or {"CALL": float(R.get("thr", 0.0)), "PUT": float(R.get("thr", 0.0))}
+    ev_live: Dict[str, float] = {}
+    for s in ("CALL", "PUT"):
+        if s not in sides:
+            continue
+        gross = float(sides[s]["ev"]) + model_cost
+        lc = live_cost_by_side.get(s)
+        cost_s = float(lc) if lc is not None else model_cost
+        ev_live[s] = round(gross - cost_s, 2)
+        sides[s]["ev_live"] = ev_live[s]
+        sides[s]["live_cost_pts"] = round(cost_s, 2)
+
+    excl = set(exclude or ())
+    allowed = [s for s in ev_live if not sides[s].get("blocked_wrong_way") and s not in excl]
+    reasons: List[str] = []
+    if not allowed:
+        why_none = ("no executable CE/PE quote on either side" if excl and len(excl) >= len(ev_live)
+                    else "neither CALL nor PUT is allowed (against trend structure or no executable quote)")
+        R["ev_live"] = ev_live.get(str(R.get("best")), float(R.get("ev_best", 0.0)))
+        return {"side": R.get("best"), "ok": False, "ev_live_by_side": ev_live, "reasons": [why_none]}
+
+    best = max(allowed, key=lambda k: ev_live[k])
+    other = "PUT" if best == "CALL" else "CALL"
+    margin = ev_live[best] - ev_live.get(other, -99.0)
+    thr_b = float(thr_sides.get(best, R.get("thr", 0.0)))
+    if ev_live[best] < thr_b:
+        reasons.append(f"no profitable side: best is {best} at {ev_live[best]:+.2f} pts after live costs "
+                       f"(needs {thr_b:+.2f})")
+    if require_positive and ev_live[best] <= 0.0:
+        if not reasons:
+            reasons.append(f"{best} live EV {ev_live[best]:+.2f} pts is not positive")
+    if margin < side_margin:
+        reasons.append(f"{best} beats {other} by only {margin:+.2f} pts live (needs {side_margin:+.2f})")
+
+    if best != R.get("best") and M is not None:
+        st_map = M.get("setups_by_side") or {}
+        st = st_map.get(best) or M.get("setup") or {}
+        if st:
+            atr = float(R.get("atr_pts") or 0.0)
+            delta = float(R.get("delta") or 0.5)
+            T, S = float(st["tx"]) * atr, float(st["ts"]) * atr
+            R["setup"] = {"hold": st["hold"], "target_pts": round(T, 1), "stop_pts": round(S, 1),
+                          "target_opt": round(delta * T, 1), "stop_opt": round(delta * S, 1),
+                          "rr": round(float(st["tx"]) / max(float(st["ts"]), 0.1), 2)}
+        R["side_switched_from"] = R.get("best")
+        R["best"] = best
+        R["thr"] = thr_b
+        R["ev_best"] = sides[best]["ev"]
+        R["conviction"] = int(round(max(1.0, min(99.0, float(sides[best]["p_win"]) * 100.0))))
+
+    R["ev_live"] = ev_live[best]
+    R["ev_margin_live"] = round(margin, 2)
+    return {"side": best, "ok": not reasons, "reasons": reasons, "ev_live_by_side": ev_live}
+
+
+def s1_manual_profit_check(R: Optional[Dict[str, Any]], side: str) -> Optional[Tuple[str, str]]:
+    """Manual ticket rule: you may only enter the side the live profit gate picked, and only while every
+    edge gate (live EV after costs, room to target, microstructure, quality, drift, events, time) is green.
+    Returns `(reason_code, message)` when blocked, else `None`."""
+    pg = (R or {}).get("profit_gate")
+    if not R or not pg:
+        return "no_profit_side", "waiting for the live profit-side reading"
+    if pg.get("side") != side:
+        ev_map = pg.get("ev_live_by_side") or {}
+        best = str(pg.get("side"))
+        return "wrong_side", (f"{side} is not the profitable side - live analysis picks {best} "
+                              f"({float(ev_map.get(best, 0.0)):+.2f} pts vs {side} "
+                              f"{float(ev_map.get(side, 0.0)):+.2f} pts after costs)")
+    if not pg.get("ok"):
+        return "no_profit_side", "no profitable entry right now: " + "; ".join(
+            pg.get("reasons") or ["edge gates not green"])
+    return None
+
+
 def build_live_related_factor_row(
     chain_pub: Optional[Dict[str, Any]] = None,
     flow_pub: Optional[Dict[str, Any]] = None,

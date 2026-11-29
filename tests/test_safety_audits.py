@@ -7,7 +7,7 @@ import types
 
 import numpy as np
 import pandas as pd
-from tests.helpers import ROOT, Base, b
+from tests.helpers import ROOT, Base, b, profit_reading
 
 
 class TestMasterChecklistItems1To32(Base):
@@ -434,8 +434,23 @@ class TestPostUpgradeRound2(Base):
             [g["id"] for g in tg1["gates"]],
             ["session", "feeds", "quote", "risk_budget", "kill_rules", "cooldown", "edge_quality", "drift"],
         )
+        # PROFIT-SIDE-FIRST: no live reading yet -> neither side can be armed
+        self.assertFalse(tg1["can_arm_call"])
+        self.assertFalse(tg1["can_arm_put"])
+        self.assertIn("profit-side", tg1["call_reason"])
+        # Live analysis picks CALL -> only CALL can be armed; PUT is refused as the losing side
+        eng.live_R = profit_reading("CALL", 25000.0)
+        tg1 = eng.state(now)["ticket_gates"]
         self.assertTrue(tg1["can_arm_call"])
-        self.assertTrue(tg1["can_arm_put"])
+        self.assertFalse(tg1["can_arm_put"])
+        self.assertIn("not the profitable side", tg1["put_reason"])
+        self.assertTrue(next(g for g in tg1["gates"] if g["id"] == "edge_quality")["blocks_manual"])
+        # Profit side CALL but an edge gate (e.g. room to target) is red -> CALL refused too
+        eng.live_R = profit_reading("CALL", 25000.0, ok=False, reasons=["ROOM TO TARGET: resistance 6p ahead"])
+        tg_bad = eng.state(now)["ticket_gates"]
+        self.assertFalse(tg_bad["can_arm_call"])
+        self.assertIn("ROOM TO TARGET", tg_bad["call_reason"])
+        eng.live_R = profit_reading("CALL", 25000.0)
 
         # Seed a Rs -1,200 loss today: allowed under default 2.0% of Rs 1,00,000 (-2,000),
         # then tighten CFG.risk.daily_loss_limit_pct to 1.0% (-1,000) -> server ticket_gates immediately blocks!

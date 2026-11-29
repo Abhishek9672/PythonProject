@@ -386,6 +386,13 @@ def dash_position(req: dict, now: datetime | None = None, enforce_session: bool 
                 if _M5_LAST_OPEN_TS > 0 and 0 <= elapsed < cd_s:
                     rem = int(math.ceil(cd_s - elapsed))
                     return 409, {"error": f"30-min ticket cooldown active ({rem}s remaining)"}
+                # PROFIT-SIDE-FIRST: only the side the 30-min advisor verified (skill, edge, gain > costs incl. theta)
+                opt_v = (S.get("option") or {})
+                if opt_v.get("verdict") not in ("CALL", "PUT"):
+                    why_np = "; ".join((opt_v.get("reasons") or [])[:2]) or "no 30-min side clears costs"
+                    return 409, {"error": f"no profitable 30-min side right now: {why_np}"}
+                if opt_v.get("verdict") != side:
+                    return 409, {"error": f"{side} is not the profitable side - the 30-min advisor picks {opt_v['verdict']}"}
             h30 = next((h for h in S["horizons"] if h["key"] == "30 MIN"), {})
             size30_pts = float(h30.get("size_pts") or 30)
             stop_est = max(M5_POS_RULES["stop_x"] * size30_pts, M5_POS_RULES["min_stop"])
@@ -393,10 +400,12 @@ def dash_position(req: dict, now: datetime | None = None, enforce_session: bool 
             prem_est = float(M5_OPTION_RULES["premium"])
             risk_1lot = (0.5 * stop_est + M5_OPTION_COST_PTS()) * lot
             cap = float(CFG.risk.capital)
-            est_lots = max(1, min(
+            est_lots = min(
                 int(cap * float(CFG.options.max_risk_pct) / 100.0 // max(risk_1lot, 1.0)),
                 int(cap * float(CFG.options.max_premium_pct) / 100.0 // max(prem_est * lot, 1.0)),
-            ))
+            )
+            if est_lots < 1:   # never force 1 lot over the risk budget
+                return 409, {"error": f"1 lot risks Rs {risk_1lot:,.0f} - over the per-trade risk budget"}
             port_g = portfolio_risk_check(side, risk_1lot * est_lots, prem_est * lot * est_lots,
                                           _ACTIVE_SCALP, day=cur_now.date(), book="m5_advisor")
             if not port_g["ok"]:

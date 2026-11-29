@@ -182,7 +182,12 @@ def m5_report(feed: DataFeed, now: datetime | None = None, ev_cache: dict | None
             log.warning("Could not read latest decision in m5_report: %s", e)
     if p30 is not None and move5:
         move30 = move5 * np.sqrt(6)                  # typical 30-min move from the 5-min size
-        verdict, why, info = m5_option_call(p30, ev30, move30, regime, news=ns)
+        try:
+            from .scalp import s1_is_expiry
+            exp_today = bool(s1_is_expiry(np.array([now.date()], dtype="datetime64[D]"))[0] > 0.5)
+        except Exception:
+            exp_today = False
+        verdict, why, info = m5_option_call(p30, ev30, move30, regime, news=ns, is_expiry=exp_today)
         votes = m5_votes(p30, C.get("patterns"), ns, regime, C["glob"], C.get("analog"))
         vr = m5_vote_result(votes)
         info["votes"], info["vote"] = votes, vr

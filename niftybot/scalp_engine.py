@@ -99,6 +99,8 @@ from .scalp_v4 import (
     enrich_open_position_status,
     load_scalp_trades_synced,
     rescore_open_position,
+    s1_manual_profit_check,
+    s1_profit_side_select,
     s1_write_bar_log,
 )
 from .sizing import drawdown_multiplier, nifty_lot_size
@@ -700,19 +702,34 @@ class ScalpEngine:
 
         feed_g = s1_feed_gate(now, self.last_tick_ts or None, self.last_tick_src, oc_pub, fl_pub,
                               enforce_chain=need_chain)
-        quote_g = s1_quote_gate(oc_pub, R["best"], float((self.M or {}).get("cost_pts", R["cost_pts"])),
-                                now, float(R.get("latency_ms", 15.0)), float(R.get("atr_pts", 10.0))) if need_chain else None
         drift_g = self.drift.evaluate(self.M, ScalpPaper.trades())
 
-        if quote_g and quote_g.get("live_cost_pts") is not None:
-            live_cost = float(quote_g["live_cost_pts"])
-            exp_n = float(R["sides"][R["best"]]["exp_nifty_pts"])
-            ev_live = round(float(R["delta"]) * exp_n - live_cost, 2)
-            R["live_cost_pts"] = live_cost
-        else:
-            ev_live = float(R["ev_best"])
-            R["live_cost_pts"] = R["cost_pts"]
-        R["ev_live"] = ev_live
+        # ---- STEP 1: PROFIT-SIDE-FIRST. Price BOTH legs live, net each side's model edge against its OWN
+        # executable cost, and only then pick CALL or PUT. Every later gate is evaluated for that side only.
+        M_ = self.M or {}
+        quotes = {s_: s1_quote_gate(oc_pub, s_, float(M_.get("cost_pts", R["cost_pts"])), now,
+                                    float(R.get("latency_ms", 15.0)), float(R.get("atr_pts", 10.0)))
+                  for s_ in ("CALL", "PUT")} if need_chain else {}
+        live_cost_by_side = {s_: (q_ or {}).get("live_cost_pts") for s_, q_ in quotes.items()}
+        force_thr_test = float(M_.get("thr", 0.0)) <= -50.0
+        thr_overridden = ("_init_thr" in M_) and float(M_.get("thr", 0.0)) != float(M_.get("_init_thr", 0.0))
+        for s_, side_d in R.get("sides", {}).items():
+            side_d["blocked_wrong_way"] = bool(side_d.get("blocked_wrong_way")) and not force_thr_test
+        profit = s1_profit_side_select(
+            R, M_, live_cost_by_side,
+            side_margin=0.0 if thr_overridden else float(M_.get("side_margin", S1_RULES["side_margin"])),
+            exclude=[s_ for s_, q_ in quotes.items() if q_ is not None and not q_.get("ok")],
+            require_positive=not force_thr_test)
+        R["profit_side"] = profit
+        gate_why = None if (M_.get("gate") or {}).get("ok", True) else (M_.get("gate") or {}).get("why")
+        # Model-cost EV/margin reasons from `s1_reading` are superseded by the live, per-side decision above
+        R["why"] = [w for w in R["why"] if not (str(w).startswith("expected ") or str(w).startswith("side margin "))]
+        R["signal"] = ("BUY " + R["best"]) if (profit["ok"] and not R["why"]) else "WAIT"
+        R["shadow"] = bool(profit["ok"] and gate_why and R["why"] == [gate_why])
+
+        quote_g = quotes.get(R["best"]) if need_chain else None
+        R["live_cost_pts"] = live_cost_by_side.get(R["best"]) or R["cost_pts"]
+        ev_live = float(R["ev_live"])
         R["ev_rs_lot"] = round(ev_live * nifty_lot_size(), 0)
 
         try:
@@ -763,6 +780,8 @@ class ScalpEngine:
 
         raw_intent = R["signal"].startswith("BUY")
         block_reasons = []
+        if not profit["ok"]:
+            block_reasons.append(("no_profit_side", "PROFIT SIDE: " + "; ".join(profit["reasons"])))
         if kill_g["killed"]:
             msg = "STRATEGY KILLED: " + "; ".join(kill_g["reasons"])
             block_reasons.append(("strategy_killed", msg))
@@ -784,11 +803,6 @@ class ScalpEngine:
             msg = "QUOTE REJECTED: " + quote_g["reason"]
             block_reasons.append(("quote_invalid", msg))
             R["signal"] = "WAIT"
-        thr = float((self.M or {}).get("thr", 0.0))
-        if need_chain and ev_live < thr:
-            msg = f"live EV {ev_live:+.2f}p < {thr:+.2f}p after spread/slippage"
-            block_reasons.append(("cost_eroded_edge", msg))
-            R["signal"] = "WAIT"
         if need_chain and not qual_g["ok"]:
             msg = f"quality score {qual_g['score']} < {qual_g['min_score']} min"
             block_reasons.append(("low_quality", msg))
@@ -801,7 +815,6 @@ class ScalpEngine:
             msg = "MICROSTRUCTURE GATE: " + "; ".join(micro_g["reasons"])
             block_reasons.append(("microstructure", msg))
             R["signal"] = "WAIT"
-        force_thr_test = float((self.M or {}).get("thr", 0.0)) <= -50.0
         if not event_g["ok"] and not force_thr_test:
             msg = "EVENT GATE: " + "; ".join(event_g["reasons"])
             block_reasons.append(("event_gate", msg))
@@ -827,6 +840,13 @@ class ScalpEngine:
         for _, txt in block_reasons:
             if txt not in R["why"]:
                 R["why"].append(txt)
+
+        # Single authoritative "will this side end in profit" verdict, reused by the manual ticket:
+        # everything that blocks the auto signal EXCEPT the statistical go-live (holdout) gate.
+        pg_reasons = [w for w in R["why"] if w != gate_why]
+        R["profit_gate"] = {"side": R["best"], "ok": bool(profit["ok"] and not pg_reasons),
+                            "reasons": pg_reasons, "ev_live": ev_live,
+                            "ev_live_by_side": profit.get("ev_live_by_side", {})}
 
         if log_blocks and raw_intent and block_reasons and self._last_block_bar != R["bar"]:
             self._last_block_bar = R["bar"]
@@ -878,6 +898,10 @@ class ScalpEngine:
         guard_err = self.paper.entry_guard(now)
         if guard_err:
             return False, guard_err, {"reason_code": "circuit_breaker"}
+        if PROD_SCALP_CONFIG.get("manual_requires_profit_side", True):
+            ps_err = s1_manual_profit_check(R, side)
+            if ps_err:
+                return False, ps_err[1], {"reason_code": ps_err[0]}
 
         delta = self._live_delta(side)
         model_cost = (self.M or {}).get("cost_pts") or s1_cost_pts()
