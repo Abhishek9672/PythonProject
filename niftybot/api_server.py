@@ -324,6 +324,13 @@ def create_app(
         rep = nb.s1_reconcile(day=d_obj)
         return JSONResponse(content=json.loads(json.dumps(rep, default=str)))
 
+    @app.get("/api/mac-readiness")
+    def get_mac_readiness() -> JSONResponse:
+        from .mac_guard import check_mac_live_readiness
+
+        rep = check_mac_live_readiness()
+        return JSONResponse(content=json.loads(json.dumps(rep, default=str)))
+
     @app.get("/api/lakehouse", response_model=LakehouseSummaryResponse)
     def get_lakehouse() -> Dict[str, Any]:
         return LAKEHOUSE.summary()

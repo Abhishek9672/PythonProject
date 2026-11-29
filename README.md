@@ -20,11 +20,11 @@ Paper trading with ₹1,00,000 by default. Live trading uses Angel One. Not inve
 
 <!-- AUTO-DOC:START -->
 ### Live Code & Validation Snapshot (Auto-Synced by `python nifty50_bot.py docs`)
-- **Scalper Version & Config Fingerprint**: `s1-v7` (`s1-v7:production:830e292:05e3077b7c`) · Mode: `PAPER SIMULATION`
+- **Scalper Version & Config Fingerprint**: `s1-v7` (`s1-v7:production:40b8ab7:2b7a0921c8`) · Mode: `PAPER SIMULATION`
 - **Modern Tech Stack**: `FastAPI` + `Pydantic v2` + `APScheduler` + `DuckDB/Parquet` + `React/TypeScript/Vite` (`Lightweight Charts` + `TanStack Query`) + `Docker/systemd`
-- **Causal 1m Inputs & Automated Tests**: `76` features · `314` unit & integration tests
-- **Purged Walk-Forward (`1209`d, Purge `12` bars, Embargo `1`d)**: Selection `50` tr (`+1.92p`, PF `1.26`) · Untouched Holdout `0` tr (`—%` win, **`+0.00p`**, **PF `—`**)
-- **Selection-Bias Audit (`392` trials)**: Deflated Sharpe `DSR = 0.0` · `PBO = 100.0%` · Holdout 95% Block-Bootstrap CI `[0.0, 0.0]p` (`P(>0) = 0.0`)
+- **Causal 1m Inputs & Automated Tests**: `76` features · `315` unit & integration tests
+- **Purged Walk-Forward (`1209`d, Purge `12` bars, Embargo `1`d)**: Selection `15` tr (`+5.04p`, PF `1.97`) · Untouched Holdout `0` tr (`—%` win, **`+0.00p`**, **PF `—`**)
+- **Selection-Bias Audit (`393` trials)**: Deflated Sharpe `DSR = 0.0` · `PBO = 90.9%` · Holdout 95% Block-Bootstrap CI `[0.0, 0.0]p` (`P(>0) = 0.0`)
 - **Canonical Full Specification**: [docs/SYSTEM_SPEC.md](docs/SYSTEM_SPEC.md)
 <!-- AUTO-DOC:END -->
 
@@ -105,7 +105,11 @@ To run the live pre-trade **Claude Context Analyst** on your **Claude Pro / Max 
    ```
 2. **Do not set `ANTHROPIC_API_KEY`** in `.env` or your shell environment (setting `ANTHROPIC_API_KEY` tells Claude to bill an API account instead of your Pro subscription).
 3. Start the terminal normally (`./bot start`). `AsyncContextFilter` (`niftybot/context_filter.py`) auto-detects the `claude` CLI (`claude -p --output-format json`), strips `ANTHROPIC_API_KEY` from the subprocess environment as an extra safeguard, refreshes every `180s` (`NIFTYBOT_CLAUDE_REFRESH_S`) to stay comfortably within Pro 5-hour usage limits, and shows **`Claude Code (Pro)`** on the ticket card. (Set `NIFTYBOT_LLM_BACKEND=api` only if you intentionally want direct API-key billing, or `NIFTYBOT_LLM_BACKEND=off` for offline deterministic mode.)
-> **Deployment note (Mac vs Linux VPS)**: On a macOS laptop, always use `./bot start` / `./bot stop` (do **not** use Docker Desktop on macOS, because bind-mounted folders on macOS Docker Desktop do not propagate POSIX `flock` and SQLite WAL locks reliably across containers). Use `docker-compose.yml` or `deploy/systemd/niftybot-api.service` + `niftybot-worker.timer` only on a **Linux VPS**.
+> **Running Safely on Your Mac Laptop (Points 14–29)**:
+> - **Always run natively (`./bot start`)** — `./bot start` automatically wraps execution in `/usr/bin/caffeinate -dimsu` and disables macOS App Nap (`NSAppSleepDisabled`). Never use Docker Desktop on macOS (`flock` and SQLite WAL locks break on macOS VM bind mounts).
+> - **Power, Lid & Updates**: Keep the AC charger connected all session (`sudo pmset -c sleep 0 disksleep 0 displaysleep 0`), keep the MacBook lid open unless external display + keyboard + AC power are attached, close heavy CPU apps during `09:15–15:30 IST`, turn off automatic macOS software updates on weekdays, keep a phone hotspot ready as backup Wi-Fi, and maintain `>= 10 GB` free disk space.
+> - **Pre-Market Mac Readiness Check & Failure Drills**: Run `./bot mac-check` before market open (live mode automatically blocks unless charger, `caffeinate`, internet, clock sync, broker login, and `>= 10 GB` disk all pass) and `./bot drill` to practise Wi-Fi drop, `60s` heartbeat stall, mid-trade restart reconciliation, and phone `/kill` flatten in paper mode.
+> - **Mid-Trade Crash Protection**: Live option trades strictly enforce Angel One `INTRADAY` (`MIS`) product type (15:15–15:20 broker auto square-off), place an exchange-resting `STOPLOSS_LIMIT` (`SL-L`) order at entry, reconcile open NFO positions & `SL-L` orders from Angel One on startup, send `60s` stale-heartbeat alerts + `15s` stale-feed alerts to your phone, and listen for authorized Telegram `/kill` (`/flatten`, `/status`, `/resume`) commands.
 
 ## Commands
 | Command | What it does |
@@ -133,7 +137,7 @@ To run the live pre-trade **Claude Context Analyst** on your **Claude Pro / Max 
 | `python nifty50_bot.py history-volume --years 5` | Downloads 5-min or `--minutes 1` candles with volume for the 15 heaviest Nifty stocks into `data/history_vol/` |
 | `python nifty50_bot.py volume-test` | Tests on unseen days whether 15-stock price-volume inputs add proven edge (`--minutes 1` for 1m flow) |
 | `python nifty50_bot.py flow-test` | Tests recorded 5-second live money flow (`data/flow/`) once 15+ trading days are collected |
-| `python -m unittest discover -s tests -v` | Runs all **314** offline automated unit & integration tests |
+| `python -m unittest discover -s tests -v` | Runs all **315** offline automated unit & integration tests |
 
 ## Daily schedule (automatic on Mac)
 - **9:05 AM, Mon–Fri:** the bot starts by itself and runs the pre-market checks. On NSE holidays it exits; it uses NSE's official holiday list.

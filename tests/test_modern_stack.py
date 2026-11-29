@@ -145,12 +145,13 @@ class TestModernStackUpgrade(unittest.TestCase):
             st = sched.status()
             self.assertTrue(st["running"])
             self.assertEqual(st["engine"], "APScheduler")
-            self.assertEqual(st["job_count"], 7)
+            self.assertGreaterEqual(st["job_count"], 8)
             job_ids = {j["id"] for j in st["jobs"]}
             self.assertIn("bot_supervisor_watchdog", job_ids)
             self.assertIn("parquet_lakehouse_sync", job_ids)
             self.assertIn("december_holiday_calendar_reminder", job_ids)
             self.assertIn("daily_nse_fii_dii_sync", job_ids)
+            self.assertIn("daily_archive_rotation", job_ids)
         finally:
             sched.shutdown()
 
@@ -303,7 +304,7 @@ class TestModernStackUpgrade(unittest.TestCase):
         tok_file = write_live_confirm_token(self.tmp, today=day1)
         self.assertEqual(tok_file.name, "LIVE_CONFIRMED_2026-11-26")
 
-        # Point 21: Real-money live worker is refused on macOS/laptops even with valid token + static IP!
+        # Point 26: On macOS ('darwin'), live worker is refused if ANY pre-market Mac readiness check fails!
         with self.assertRaises(PermissionError):
             verify_live_worker_authorization(
                 live=True,
@@ -313,7 +314,27 @@ class TestModernStackUpgrade(unittest.TestCase):
                 data_dir=self.tmp,
                 today=day1,
                 platform_name="darwin",
+                mac_readiness_fn=lambda **_kw: {
+                    "ok": False,
+                    "failed": ["charger_connected", "caffeinate_running"],
+                    "checks": {
+                        "charger_connected": {"ok": False, "detail": "running on Battery Power"},
+                        "caffeinate_running": {"ok": False, "detail": "caffeinate is NOT running"},
+                    },
+                },
             )
+
+        # Point 26: On macOS ('darwin'), live worker passes ONLY when all 6 Mac readiness checks pass + dated token + static IP!
+        verify_live_worker_authorization(
+            live=True,
+            auto=False,
+            env={"ANGEL_STATIC_IP": "203.0.113.10"},
+            public_ip_fn=lambda: "203.0.113.10",
+            data_dir=self.tmp,
+            today=day1,
+            platform_name="darwin",
+            mac_readiness_fn=lambda **_kw: {"ok": True, "failed": [], "checks": {}},
+        )
 
         # --live + --auto is unconditionally forbidden even with valid token file
         with self.assertRaises(PermissionError):

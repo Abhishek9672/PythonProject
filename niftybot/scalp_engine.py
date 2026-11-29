@@ -306,8 +306,9 @@ class ScalpPaper:
                     "peak_net_rs": -round(R["cost_pts"] * s1_account()["lot"] * lots, 0),
                     "trailed": False, "rupee_trailed": False, "auto_partial_done": False, **fill_meta}
         log.info(
-            "SCALP_ENTRY_DIAG side=%s kind=%s regime=%s d_vwap_atr=%+.2f entry_iv=%s iv_chg=%s trigger=%s",
-            side, kind, R.get("regime"), vwap_dist_atr, self.pos["entry_iv"], self.pos["entry_iv_chg"], trig_lbl,
+            "SCALP_ENTRY_DIAG side=%s kind=%s regime=%s d_vwap_atr=%+.2f entry_iv=%s iv_chg=%s vix_jump_30m=%s put_iv_jump_30m=%s trigger=%s",
+            side, kind, R.get("regime"), vwap_dist_atr, self.pos["entry_iv"], self.pos["entry_iv_chg"],
+            R.get("vix_jump_30m_pct"), oc_snap.get("put_iv_jump_30m"), trig_lbl,
         )
         if not defer_side_effects:
             self._flush_open_side_effects(self.pos)
@@ -1066,6 +1067,14 @@ class ScalpEngine:
             if M and M.get("ok") and not self.bars_1m:
                 self._seed_closed_snapshot(now)
             return self.state(now)
+        # Point 17: Alert if live spot feed is stale > 15s during market hours (switch to phone hotspot fallback)
+        if self.last_tick_ts > 0 and (now.timestamp() - self.last_tick_ts) > float(PROD_SCALP_CONFIG["max_spot_age_s"]):
+            if (now.timestamp() - float(getattr(self, "_stale_alert_t", 0.0))) >= 120.0:
+                self._stale_alert_t = now.timestamp()
+                self._notify_scalp_event(
+                    f"FEED STALE ({now.timestamp() - self.last_tick_ts:.0f}s > 15s) — check Wi-Fi or switch Mac to phone hotspot",
+                    "WARNING",
+                )
         c, src = self.cost()
         oc_live = self.chain.public() if self.chain is not None else None
         fl_live = self.flow.public() if self.flow is not None else None

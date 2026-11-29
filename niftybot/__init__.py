@@ -42,6 +42,7 @@ MODULES = (
     "portfolio_risk",
     "scalp_engine",
     "docgen",
+    "mac_guard",
     "watchdog",
     "dashboard",
     "cli",

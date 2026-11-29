@@ -1293,12 +1293,14 @@ def freeze_scalp_spec(
     path: Optional[Path] = None,
     now: Optional[datetime] = None,
     target_trades: int = 200,
+    review_min_trades: int = 50,
+    review_target_trades: int = 100,
     review_window_days: int = 90,
     require_clean_git: bool = False,
     stability_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Points 10, 12, 13 & 14: Freeze the active scalper specification (`spec_id`, `tf`, `version`, `config_id`, `git_commit`),
-    embedding the 3-run stability proof and a realistic 3-month (`90`-day) review horizon alongside the strict
+    """Points 4, 5, 10, 11, 12 & 13: Freeze the active scalper specification (`spec_id`, `tf`, `version`, `config_id`, `git_commit`),
+    verifying stability-audit trade-count consistency, targeting 50-100 forward trades, and enforcing the strict
     100-trade / 0.95-DSR / CI>0 live-capital gate."""
     import subprocess
 
@@ -1334,12 +1336,18 @@ def freeze_scalp_spec(
     since_s = max(now_s, reset_at) if reset_at else now_s
     cur_spec = s1_spec_hash()
 
+    sel_rep = ((M or {}).get("report") or {}).get("selection") or {}
+    sel_days = max(1, int(sel_rep.get("days") or 969))
+    sel_trades_n = int(sel_rep.get("trades") or 0)
+
     stab_summary: Optional[Dict[str, Any]] = None
     stab_file = stability_path or S1_STABILITY_AUDIT_FILE
     if stab_file.exists():
         try:
             st_raw = json.loads(stab_file.read_text())
-            if st_raw.get("spec_id") == cur_spec:
+            st_trades = int(st_raw.get("sel_trades") or 0)
+            counts_match = (sel_trades_n == 0) or (st_trades == sel_trades_n)
+            if st_raw.get("spec_id") == cur_spec and counts_match:
                 stab_summary = {
                     "stable": bool(st_raw.get("stable")),
                     "runs_checked": int(st_raw.get("runs_checked", 3)),
@@ -1349,12 +1357,15 @@ def freeze_scalp_spec(
                     "sel_puts": st_raw.get("sel_puts"),
                     "tradable_sides": st_raw.get("tradable_sides"),
                 }
+            elif require_clean_git and st_raw.get("spec_id") == cur_spec and not counts_match:
+                raise ValueError(
+                    f"Stability audit mismatch ({st_trades} vs {sel_trades_n} selection trades) — run 'python nifty50_bot.py scalp --check-stability' first."
+                )
+        except ValueError:
+            raise
         except Exception:
             stab_summary = None
 
-    sel_rep = ((M or {}).get("report") or {}).get("selection") or {}
-    sel_days = max(1, int(sel_rep.get("days") or 969))
-    sel_trades_n = int(sel_rep.get("trades") or 0)
     est_per_day = round(sel_trades_n / sel_days, 3) if sel_trades_n > 0 else 0.1
     trading_sessions_90d = int(round(review_window_days * 5.0 / 7.0 * 0.96))
     est_90d_trades = max(1, int(round(est_per_day * trading_sessions_90d)))
@@ -1370,6 +1381,8 @@ def freeze_scalp_spec(
         "frozen_date": since_s[:10],
         "holdout_last_date": str((M or {}).get("last") or ""),
         "target_trades": int(target_trades),
+        "review_min_trades": int(review_min_trades),
+        "review_target_trades": int(review_target_trades),
         "review_window_days": int(review_window_days),
         "review_horizon_months": round(review_window_days / 30.0, 1),
         "expected_trades_per_day": est_per_day,
@@ -1528,9 +1541,19 @@ def get_spec_freeze_status(
                 fwd_net_rs = round(float(pd.to_numeric(non_prac["rs"], errors="coerce").fillna(0.0).sum()), 0)
 
     pct_trades = round(min(100.0, 100.0 * fwd_all / target_n), 1)
+    rev_min_n = max(1, int(meta.get("review_min_trades", 50)))
+    rev_target_n = max(rev_min_n, int(meta.get("review_target_trades", 100)))
     rev_days = max(1, int(meta.get("review_window_days", 90)))
-    pct_time = round(min(100.0, 100.0 * days_elapsed / rev_days), 1)
-    pct = max(pct_trades, pct_time)
+    pct = round(min(100.0, 100.0 * fwd_all / rev_target_n), 1)
+    fwd_capture_pct: Optional[float] = None
+    if len(non_prac) and "peak_rs" in non_prac.columns and "rs" in non_prac.columns:
+        pk_s = pd.to_numeric(non_prac["peak_rs"], errors="coerce")
+        rs_s = pd.to_numeric(non_prac["rs"], errors="coerce").fillna(0.0)
+        m_pk = pk_s.notna()
+        if m_pk.any():
+            pos_real = float(rs_s[m_pk & (rs_s > 0)].sum())
+            pk_tot = float(np.maximum(pk_s[m_pk].clip(lower=0.0), rs_s[m_pk].clip(lower=0.0)).sum())
+            fwd_capture_pct = round(100.0 * pos_real / pk_tot, 1) if pk_tot > 0 else 0.0
     return {
         "frozen": bool(meta.get("frozen", True) and spec_matches),
         "spec_matches": spec_matches,
@@ -1543,6 +1566,8 @@ def get_spec_freeze_status(
         "frozen_date": frozen_date,
         "days_elapsed": days_elapsed,
         "review_window_days": rev_days,
+        "review_min_trades": rev_min_n,
+        "review_target_trades": rev_target_n,
         "expected_trades_in_review_window": int(meta.get("expected_trades_in_review_window") or 0),
         "target_trades": target_n,
         "forward_trades": fwd_all,
@@ -1550,11 +1575,12 @@ def get_spec_freeze_status(
         "forward_calls": fwd_calls,
         "forward_puts": fwd_puts,
         "forward_net_rs": fwd_net_rs,
-        "progress_pct": pct,
-        "ready_for_review": bool(fwd_all >= target_n or days_elapsed >= rev_days),
+        "forward_capture_pct": fwd_capture_pct,
+        "progress_pct": max(pct, pct_trades),
+        "ready_for_review": bool(fwd_all >= rev_min_n),
         "stability_audit": meta.get("stability_audit"),
         "reset_count": int(meta.get("reset_count") or 0),
-        "forward_breakdown": scalp_trade_breakdown(non_prac, target_review_trades=target_n),
+        "forward_breakdown": scalp_trade_breakdown(non_prac, target_review_trades=rev_min_n),
         "forward_gate": _forward_go_live_metrics(non_prac, min_trades=min_live_n, min_dsr=min_live_dsr),
     }
 

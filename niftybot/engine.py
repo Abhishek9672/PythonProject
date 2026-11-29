@@ -572,6 +572,22 @@ class Bot(_BotOpsMixin):
             result["extra_gtt"] = [f"{k} x{v}" for k, v in per_sym.items()]
         except Exception as e:
             log.warning("GTT check failed: %s", e)
+        if hasattr(self.broker, "nfo_intraday_positions"):
+            try:
+                nfo_open = self.broker.nfo_intraday_positions()
+                nfo_sls = self.broker.open_nfo_sl_orders() if hasattr(self.broker, "open_nfo_sl_orders") else []
+                sl_syms = {str(o.get("tradingsymbol")) for o in nfo_sls}
+                unprot_nfo = [str(p["tradingsymbol"]) for p in nfo_open if int(p.get("qty") or 0) > 0 and str(p["tradingsymbol"]) not in sl_syms]
+                if unprot_nfo:
+                    result["missing_nfo_sl"] = unprot_nfo
+                    result["ok"] = False
+                    self.alert("Open NFO INTRADAY option missing broker SL-L at startup: " + ", ".join(unprot_nfo), "CRITICAL")
+            except HoldingsUnavailable as e_nfo:
+                log.error("Broker could not confirm NFO intraday positions (%s) - blocking new entries", e_nfo)
+                self.db.snapshot("reconcile", {"ok": False, "error": f"NFO positions unavailable: {e_nfo}"})
+                return False
+            except Exception as e_nfo:
+                log.warning("NFO intraday check skipped: %s", e_nfo)
         if result["mismatch"]:
             result["ok"] = False
             log.error("POSITION MISMATCH: %s - no new trades until fixed", ", ".join(result["mismatch"]))
@@ -605,8 +621,12 @@ class Bot(_BotOpsMixin):
         if not (rc.capital > 0 and 0.1 <= rc.risk_per_trade_pct <= 2.0 and rc.daily_loss_limit_pct > 0
                 and 0 < rc.stop_loss_pct < rc.target_pct and rc.max_open_risk_pct > 0):
             blocks.append("risk settings missing or invalid")
-        if shutil.disk_usage(BASE_DIR).free / 1e6 < 200:
-            blocks.append("low disk space")
+        free_bytes = shutil.disk_usage(BASE_DIR).free
+        if free_bytes < 10 * 1024 ** 3:
+            if self.broker.live or free_bytes / 1e6 < 200:
+                blocks.append("low disk space (< 10 GB free required in live mode)")
+            else:
+                log.warning("Disk free %.1f GB < 10 GB recommended target (Point 19)", free_bytes / (1024 ** 3))
         self.startup_blocks = blocks
         return blocks
 

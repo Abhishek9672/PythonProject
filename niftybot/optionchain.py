@@ -197,7 +197,8 @@ def oc_fetch(feed, spot: float | None = None, angel=None) -> dict:
 
 OC_COLS = ["expiry", "expiry_today", "spot", "atm", "ce", "pe", "atm_iv", "straddle", "implied_move_pct", "pcr",
            "near_call_oi_chg", "near_put_oi_chg", "call_wall", "put_wall", "spread_pts", "time", "cost_pts",
-           "iv_chg", "pcr_chg", "near_call_vol", "near_put_vol", "max_pain"]
+           "iv_chg", "pcr_chg", "near_call_vol", "near_put_vol", "max_pain",
+           "ce_iv", "pe_iv", "iv_jump_30m", "put_iv_jump_30m"]
 OC_SLIPPAGE_PTS = 0.5                         # allowance on top of the quoted spread (fills in fast markets)
 
 
@@ -320,7 +321,9 @@ def oc_last_recorded(now: datetime | None = None) -> dict | None:
         return {
             "expiry": exp, "expiry_today": str(r.get("expiry_today")).lower() == "true",
             "spot": round(spot, 2), "atm": int(atm), "ce": ce, "pe": pe,
-            "atm_iv": atm_iv, "iv_chg": _num(r.get("iv_chg")), "iv_skew": None, "max_pain": est_mp,
+            "atm_iv": atm_iv, "ce_iv": _num(r.get("ce_iv")) or atm_iv, "pe_iv": _num(r.get("pe_iv")) or atm_iv,
+            "iv_chg": _num(r.get("iv_chg")), "iv_jump_30m": _num(r.get("iv_jump_30m")),
+            "put_iv_jump_30m": _num(r.get("put_iv_jump_30m")), "iv_skew": None, "max_pain": est_mp,
             "greeks": {"CALL": g_ce, "PUT": g_pe}, "ladder": ladder,
             "straddle": _num(r.get("straddle")), "implied_move_pct": _num(r.get("implied_move_pct")),
             "pcr": _num(r.get("pcr")), "pcr_chg": _num(r.get("pcr_chg")),

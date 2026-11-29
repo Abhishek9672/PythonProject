@@ -141,6 +141,8 @@ def main():
     co = sub.add_parser("cancel-orders", help="LIVE emergency: cancel the bot's open BUY orders")
     co.add_argument("--broker", choices=["angel", "zerodha"], default="angel")
     sub.add_parser("confirm-live", help="approve LIVE worker for today only (creates expiring data/LIVE_CONFIRMED_YYYY-MM-DD)")
+    sub.add_parser("mac-check", help="run pre-market Mac laptop readiness check (charger, caffeinate, net, clock, broker, >=10GB disk)")
+    sub.add_parser("drill", help="practise paper failure drills (Wi-Fi drop, 60s heartbeat alert, mid-trade restart reconcile, phone /kill)")
     rc_p = sub.add_parser("reconcile", help="daily reconciliation: EV vs realized P&L, move accuracy, costs, blocked trades")
     rc_p.add_argument("--date", default=None, help="YYYY-MM-DD (default: today IST)")
     sub.add_parser("docs", help="generate docs/SYSTEM_SPEC.md from live code, saved model, and test count")
@@ -396,12 +398,18 @@ def main():
             print(s1_text(M, R))
             if getattr(args, "freeze", False) and M.get("ok"):
                 try:
-                    fz = freeze_scalp_spec(M, require_clean_git=True)
+                    fz = freeze_scalp_spec(
+                        M,
+                        target_trades=100,
+                        review_min_trades=50,
+                        review_target_trades=100,
+                        require_clean_git=True,
+                    )
                 except ValueError as exc_fz:
                     sys.exit(f"FREEZE REFUSED: {exc_fz}")
                 print(
                     f"\nSPEC FROZEN: {fz['version']} ({fz['tf']} · {fz['spec_id']} · commit {fz['git_commit']}) "
-                    f"at {fz['frozen_since']} -> 90d (3m) review window (~{fz['expected_trades_in_review_window']} est. trades) "
+                    f"at {fz['frozen_since']} -> target {fz['review_min_trades']}-{fz['review_target_trades']} forward trades "
                     f"| strict go-live gate >= {fz['go_live_min_trades']} trades, DSR >= {fz['go_live_min_dsr']}."
                 )
 
@@ -652,6 +660,24 @@ def main():
     elif args.cmd == "docs":
         path, _ = generate_system_docs()
         print(f"Generated specification: {path}")
+
+    elif args.cmd == "mac-check":
+        from .mac_guard import check_mac_live_readiness, format_mac_readiness_text
+
+        rep_m = check_mac_live_readiness(BASE_DIR)
+        print(format_mac_readiness_text(rep_m))
+        if not rep_m.get("ok"):
+            sys.exit(1)
+
+    elif args.cmd == "drill":
+        from .mac_guard import run_paper_failure_drills
+
+        dr = run_paper_failure_drills()
+        print("PAPER FAILURE DRILLS (Point 29):")
+        for k_d, v_d in dr["drills"].items():
+            print(f"  [{'PASS' if v_d['ok'] else 'FAIL'}] {k_d:<32} {v_d['detail']}")
+        if not dr["ok"]:
+            sys.exit(1)
 
     elif args.cmd == "confirm-live":
         from .worker_service import write_live_confirm_token

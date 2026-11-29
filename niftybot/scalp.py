@@ -38,6 +38,7 @@ from .indicators import adx, ema
 from .intraday_model import m5_calibrator, m5_folds
 from .scalp_parity import (
     build_fold_parity_payload,
+    compute_ev_threshold_curve,
     fit_live_scalp_heads,
     s1_public,
     s1_reading,
@@ -710,7 +711,10 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
     n = len(X)
     dates = np.asarray(d.index.date)
     tmin = ex["tmin"].to_numpy()
-    entry_ok = (tmin >= R["first_min"]) & (tmin <= R["last_min"])
+    tf_min = int(R.get("tf_min") or _infer_bar_minutes(d))
+    f_min = max(int(R["first_min"]), tf_min) if tf_min > 1 and "first_min" not in (rules or {}) else int(R["first_min"])
+    l_min = 345 if tf_min >= 15 and "last_min" not in (rules or {}) else int(R["last_min"])
+    entry_ok = (tmin >= f_min) & (tmin <= l_min)
     atr_pts = ex["atr"].to_numpy()
     is_exp_arr = F["is_exp"].to_numpy(float) if "is_exp" in F.columns else np.zeros(n)
     iv_chg_arr = F["oc_iv_chg"].to_numpy(float) if "oc_iv_chg" in F.columns else np.zeros(n)
@@ -720,7 +724,6 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
     )
     di, folds = m5_folds(dates, min(R["min_days"], max(20, len(set(dates)) // 3)), R["folds"])
     n_days = len(set(dates))
-    tf_min = int(R.get("tf_min") or _infer_bar_minutes(d))
     if not folds:
         return {"ok": False, "reason": f"only {n_days} days of {tf_min}m history - need {R['min_days'] + 20}+",
                 "days": n_days, "tf": f"{tf_min}m", "tf_min": tf_min}
@@ -744,6 +747,7 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
     allow_call_entry = (allow_call & eq_masks["call_ok"]) if eq_masks is not None else allow_call
     allow_put_entry = (allow_put & eq_masks["put_ok"]) if eq_masks is not None else allow_put
     put_iv_cush = eq_masks["put_iv_cushion"] if eq_masks is not None else None
+    call_cush = eq_masks.get("call_up_cushion") if eq_masks is not None else None
 
     active_setups = tuple(R.get("setups") or s1_setups_for_tf(tf_min))
     outs = {}
@@ -938,7 +942,8 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
                         mask_s, thr_i if side_sgn > 0 else 1e9, 1e9 if side_sgn > 0 else thr_i,
                         allow_long=s_allow if side_sgn > 0 else None,
                         allow_short=None if side_sgn > 0 else s_allow,
-                        put_iv_cushion=put_iv_cush, cost_pts=cost, delta=delta, tf_min=tf_min, auto_partial=auto_partial,
+                        put_iv_cushion=put_iv_cush, call_cushion=call_cush,
+                        cost_pts=cost, delta=delta, tf_min=tf_min, auto_partial=auto_partial,
                     )
                     if side_sgn > 0 and len(tr_s):
                         # Feed actual opposite-side EV during rescore check
@@ -946,14 +951,16 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
                             ev[key_i], ev[opp_i], d, ex, is_exp_arr, iv_chg_arr,
                             (hold_m, tx_i, ts_i), (hold_m, tx_i, ts_i),
                             mask_s, thr_i, 1e9, allow_long=s_allow, allow_short=np.zeros(n, bool),
-                            put_iv_cushion=put_iv_cush, cost_pts=cost, delta=delta, tf_min=tf_min, auto_partial=auto_partial,
+                            put_iv_cushion=put_iv_cush, call_cushion=call_cush,
+                            cost_pts=cost, delta=delta, tf_min=tf_min, auto_partial=auto_partial,
                         )
                     elif side_sgn < 0 and len(tr_s):
                         tr_s = simulate_portfolio_with_rescore(
                             ev[opp_i], ev[key_i], d, ex, is_exp_arr, iv_chg_arr,
                             (hold_m, tx_i, ts_i), (hold_m, tx_i, ts_i),
                             mask_s, 1e9, thr_i, allow_long=np.zeros(n, bool), allow_short=s_allow,
-                            put_iv_cushion=put_iv_cush, cost_pts=cost, delta=delta, tf_min=tf_min, auto_partial=auto_partial,
+                            put_iv_cushion=put_iv_cush, call_cushion=call_cush,
+                            cost_pts=cost, delta=delta, tf_min=tf_min, auto_partial=auto_partial,
                         )
                 elif side_sgn > 0:
                     tr_s = s1_simulate(ev[key_i], nan_arr, outs[key_i][2], nan_arr, outs[key_i][1], outs[key_i][1], mask_s, thr_i, allow_long=s_allow)
@@ -1005,7 +1012,7 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
                 ev[L], ev[S], d, ex, is_exp_arr, iv_chg_arr,
                 (hold_c, tx_c, ts_c), (hold_p, tx_p, ts_p),
                 m_arr, tc_v, tp_v, allow_long=ac_v, allow_short=ap_v,
-                side_margin=sm_v, put_iv_cushion=put_iv_cush,
+                side_margin=sm_v, put_iv_cushion=put_iv_cush, call_cushion=call_cush,
                 cost_pts=cost, delta=delta, tf_min=tf_min, auto_partial=auto_partial, return_details=details,
             )
         tr_out = s1_simulate(
@@ -1049,7 +1056,8 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
         regime_basis = "anyway"
     by_regime = {r: s1_stats(all_tr[[reg_at[int(i)] == r for i in all_tr[:, 0]]] if len(all_tr) else all_tr, len(set(dates[tested]))) for r in S1_REGIMES}
     by_regime_sel = {r: s1_stats(sel_tr[[reg_at[int(i)] == r for i in sel_tr[:, 0]]] if len(sel_tr) else sel_tr, sel_days) for r in S1_REGIMES}
-    put_diag = summarize_put_diagnostics(all_details, F, ex) if all_details else {"total_puts": 0, "down_puts": 0, "exit_reasons": {}}
+    put_diag = summarize_put_diagnostics(all_details, F, ex) if all_details else {"proven": False, "status": "unproven_until_forward_trading", "total_puts": 0, "down_puts": 0, "exit_reasons": {}}
+    ev_curve = compute_ev_threshold_curve(_run_port, s1_stats, mask_sel_comb, sel_days, allow_call_qualified, allow_put_qualified, side_margin)
 
     # 1-minute direction: honest out-of-sample numbers (calibrator fitted strictly on selection, never holdout)
     ok1 = tested & ~np.isnan(oos_dir) & ~np.isnan(y1)
@@ -1159,6 +1167,7 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
                  "validation": validation, "drift_ref": drift_ref,
                  "report": {"selection": sel_st, "holdout": hold_st, "forced": forced, "by_regime": by_regime,
                             "by_regime_selection": by_regime_sel, "put_diagnostics": put_diag,
+                            "ev_threshold_curve": ev_curve,
                             "direction": dir_rep, "regime_basis": regime_basis, "holdout_curve": hold_curve[-120:],
                             "holdout_from": str(hold_start), "test_days": int(len(tdays)),
                             "bias_audit": bias_audit,

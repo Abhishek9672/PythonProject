@@ -68,6 +68,7 @@ files = [
     "niftybot/news.py",
     "niftybot/portfolio_risk.py",
     "niftybot/docgen.py",
+    "niftybot/mac_guard.py",
     "niftybot/scalp_v4.py",
     "niftybot/scalp_parity.py",
     "niftybot/scalp_pipeline.py",

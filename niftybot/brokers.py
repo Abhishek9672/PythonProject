@@ -577,7 +577,121 @@ class AngelOneBroker(LiveOrders):
                 failed.append(rid_s)
         return failed
 
-    # ---- NFO option exchange-resting STOPLOSS_LIMIT (SL-L) ------------------
+    # ---- NFO option INTRADAY entry, exchange-resting STOPLOSS_LIMIT (SL-L) & startup reconcile ----
+    def place_option_entry(
+        self,
+        tradingsymbol: str,
+        token: str,
+        qty: int,
+        limit_price: float | None = None,
+        product: str = "INTRADAY",
+        tag: str | None = None,
+    ) -> dict:
+        """Points 20 & 21: Buy an NFO option strictly with `INTRADAY` product type so Angel One's
+        15:15-15:20 auto square-off acts as the final safety net if the Mac fails mid-trade."""
+        if str(product).upper() != "INTRADAY":
+            raise ValueError(
+                f"Refused option product {product!r}: live option scalps must use INTRADAY for broker auto square-off."
+            )
+        otype = "LIMIT" if (limit_price and limit_price > 0) else "MARKET"
+        px_str = f"{round(round(float(limit_price) / 0.05) * 0.05, 2):.2f}" if otype == "LIMIT" and limit_price else "0"
+        params = {
+            "variety": "NORMAL",
+            "tradingsymbol": tradingsymbol,
+            "symboltoken": str(token),
+            "transactiontype": "BUY",
+            "exchange": "NFO",
+            "ordertype": otype,
+            "producttype": "INTRADAY",
+            "duration": "DAY",
+            "price": px_str,
+            "squareoff": "0",
+            "stoploss": "0",
+            "quantity": str(int(qty)),
+        }
+        if tag:
+            params["ordertag"] = tag[:12]
+        self._throttle()
+        oid = self._api(self.api.placeOrder, params)
+        if not oid:
+            raise RuntimeError(f"NFO BUY {tradingsymbol} rejected by Angel One")
+        log.info("[LIVE] Placed NFO INTRADAY BUY %s for %s x%d (%s)", oid, tradingsymbol, int(qty), otype)
+        return {"order_id": str(oid), "tradingsymbol": tradingsymbol, "token": str(token), "qty": int(qty), "product": "INTRADAY"}
+
+    def flatten_nfo_intraday_position(
+        self,
+        tradingsymbol: str,
+        token: str,
+        qty: int,
+        product: str = "INTRADAY",
+    ) -> str:
+        """Emergency / kill-switch flatten for an open NFO INTRADAY option position."""
+        if str(product).upper() != "INTRADAY":
+            raise ValueError(f"Refused flatten product {product!r}: expected INTRADAY")
+        params = {
+            "variety": "NORMAL",
+            "tradingsymbol": tradingsymbol,
+            "symboltoken": str(token),
+            "transactiontype": "SELL",
+            "exchange": "NFO",
+            "ordertype": "MARKET",
+            "producttype": "INTRADAY",
+            "duration": "DAY",
+            "price": "0",
+            "squareoff": "0",
+            "stoploss": "0",
+            "quantity": str(int(qty)),
+        }
+        self._throttle()
+        oid = self._api(self.api.placeOrder, params)
+        if not oid:
+            raise RuntimeError(f"NFO emergency SELL {tradingsymbol} rejected by Angel One")
+        log.warning("[LIVE] Emergency flattened NFO INTRADAY %s x%d (order %s)", tradingsymbol, int(qty), oid)
+        return str(oid)
+
+    def nfo_intraday_positions(self) -> list[dict]:
+        """Point 22: Read open NFO INTRADAY positions from Angel One on startup/reconcile.
+        Raises `HoldingsUnavailable` if the broker cannot answer — never assumes 'no position'."""
+        r = self._api(self.api.position)
+        if not r or not r.get("status"):
+            raise HoldingsUnavailable(f"NFO positions call failed: {(r or {}).get('message')}")
+        out: list[dict] = []
+        for p in r.get("data") or []:
+            exch = str(p.get("exchange", "")).upper()
+            prod = str(p.get("producttype", "")).upper()
+            net_q = int(float(p.get("netqty") or 0))
+            if exch == "NFO" and prod in ("INTRADAY", "MIS") and net_q != 0:
+                out.append({
+                    "tradingsymbol": str(p.get("tradingsymbol") or ""),
+                    "token": str(p.get("symboltoken") or ""),
+                    "qty": net_q,
+                    "avg_price": float(p.get("buyavgprice") or p.get("avgnetprice") or p.get("ltp") or 0.0),
+                    "ltp": float(p.get("ltp") or 0.0),
+                    "product": prod,
+                })
+        return out
+
+    def open_nfo_sl_orders(self) -> list[dict]:
+        """Point 22: Return working NFO SELL stop-loss (`STOPLOSS_LIMIT` / `STOPLOSS_MARKET`) orders at Angel One."""
+        out: list[dict] = []
+        for o in self._book():
+            st = str(o.get("status", "")).lower()
+            if st in ("complete", "rejected", "cancelled"):
+                continue
+            if str(o.get("exchange", "")).upper() == "NFO" and str(o.get("transactiontype", "")).upper() == "SELL":
+                otype = str(o.get("ordertype", "")).upper()
+                if "STOP" in otype or otype in ("SL", "SL-M"):
+                    out.append({
+                        "id": str(o.get("orderid") or ""),
+                        "tradingsymbol": str(o.get("tradingsymbol") or ""),
+                        "token": str(o.get("symboltoken") or ""),
+                        "qty": int(float(o.get("quantity") or 0)),
+                        "trigger_price": float(o.get("triggerprice") or 0.0),
+                        "limit_price": float(o.get("price") or 0.0),
+                        "status": st,
+                    })
+        return out
+
     def place_option_sl_limit(
         self,
         tradingsymbol: str,
@@ -586,15 +700,21 @@ class AngelOneBroker(LiveOrders):
         entry_premium: float,
         max_loss_rs: float = 2000.0,
         peak_net_rs: float = 0.0,
+        stop_premium: float | None = None,
         product: str = "INTRADAY",
         tag: str | None = None,
     ) -> dict:
         """Place an exchange-resting NFO STOPLOSS_LIMIT (SL-L) protective exit order via SmartAPI."""
+        if str(product).upper() != "INTRADAY":
+            raise ValueError(
+                f"Refused SL product {product!r}: live NFO option stops must use INTRADAY for broker auto square-off."
+            )
         spec = build_option_sl_limit_order(
             entry_premium=entry_premium,
             qty=qty,
             max_loss_rs=max_loss_rs,
             peak_net_rs=peak_net_rs,
+            stop_premium=stop_premium,
         )
         params = {
             "variety": "STOPLOSS",
@@ -633,14 +753,18 @@ class AngelOneBroker(LiveOrders):
         peak_net_rs: float,
         current_trigger: float | None = None,
         max_loss_rs: float = 2000.0,
+        stop_premium: float | None = None,
         product: str = "INTRADAY",
     ) -> dict | None:
         """Ratchet an existing NFO STOPLOSS_LIMIT order upward once peak_net_rs crosses +₹2,150."""
+        if str(product).upper() != "INTRADAY":
+            raise ValueError(f"Refused modify SL product {product!r}: expected INTRADAY")
         spec = build_option_sl_limit_order(
             entry_premium=entry_premium,
             qty=qty,
             max_loss_rs=max_loss_rs,
             peak_net_rs=peak_net_rs,
+            stop_premium=stop_premium,
         )
         if current_trigger is not None and spec["trigger_price"] <= round(float(current_trigger), 2):
             return None
@@ -684,6 +808,7 @@ def build_option_sl_limit_order(
     trail_step_rs: float = 2000.0,
     collar_pct: float = 3.0,
     tick: float = 0.05,
+    stop_premium: float | None = None,
 ) -> dict:
     """Compute exchange-resting STOPLOSS_LIMIT (SL-L) trigger & protective limit price for live NFO options.
     NSE disallows SL-M on index options, so a trigger + limit collar protects against Wi-Fi/process outages
@@ -692,6 +817,8 @@ def build_option_sl_limit_order(
         raise ValueError("entry_premium and qty must be positive")
     rt_cost_per_unit = trade_costs("option", entry_premium * qty, entry_premium * qty) / qty
     base_stop_prem = entry_premium - (max_loss_rs / qty) + rt_cost_per_unit
+    if stop_premium is not None and stop_premium > 0:
+        base_stop_prem = max(base_stop_prem, min(entry_premium - tick * 2, float(stop_premium)))
     if peak_net_rs >= trail_arm_rs:
         locked_net_rs = peak_net_rs - trail_step_rs
         trail_stop_prem = entry_premium + (locked_net_rs / qty) + rt_cost_per_unit
@@ -873,6 +1000,46 @@ class ZerodhaBroker(LiveOrders):
             return [gid]
         return []
 
+    def nfo_intraday_positions(self) -> list[dict]:
+        """Point 22: Read open NFO MIS intraday positions from Zerodha Kite Connect."""
+        rows = (self.k.positions() or {}).get("net")
+        if rows is None:
+            raise HoldingsUnavailable("Kite positions returned no data")
+        out: list[dict] = []
+        for p in rows:
+            if str(p.get("exchange", "")).upper() == "NFO" and str(p.get("product", "")).upper() == "MIS":
+                q = int(p.get("quantity") or 0)
+                if q != 0:
+                    out.append({
+                        "tradingsymbol": str(p.get("tradingsymbol") or ""),
+                        "token": str(p.get("instrument_token") or ""),
+                        "qty": q,
+                        "avg_price": float(p.get("average_price") or p.get("last_price") or 0.0),
+                        "ltp": float(p.get("last_price") or 0.0),
+                        "product": "MIS",
+                    })
+        return out
+
+    def open_nfo_sl_orders(self) -> list[dict]:
+        """Point 22: Return working NFO SELL SL orders on Zerodha Kite Connect."""
+        out: list[dict] = []
+        for o in self.k.orders():
+            st = str(o.get("status", "")).upper()
+            if st in ("COMPLETE", "REJECTED", "CANCELLED"):
+                continue
+            if str(o.get("exchange", "")).upper() == "NFO" and str(o.get("transaction_type", "")).upper() == "SELL":
+                if str(o.get("order_type", "")).upper() in ("SL", "SL-M"):
+                    out.append({
+                        "id": str(o.get("order_id") or ""),
+                        "tradingsymbol": str(o.get("tradingsymbol") or ""),
+                        "token": "",
+                        "qty": int(o.get("quantity") or 0),
+                        "trigger_price": float(o.get("trigger_price") or 0.0),
+                        "limit_price": float(o.get("price") or 0.0),
+                        "status": st.lower(),
+                    })
+        return out
+
     def place_option_sl_limit(
         self,
         tradingsymbol: str,
@@ -881,15 +1048,19 @@ class ZerodhaBroker(LiveOrders):
         entry_premium: float = 0.0,
         max_loss_rs: float = 2000.0,
         peak_net_rs: float = 0.0,
+        stop_premium: float | None = None,
         product: str = "MIS",
         tag: str | None = None,
     ) -> dict:
         """Place an exchange-resting NFO SL (`STOPLOSS_LIMIT`) exit order via Zerodha Kite Connect."""
+        if str(product).upper() != "MIS":
+            raise ValueError(f"Refused Kite option SL product {product!r}: must use MIS for auto square-off")
         spec = build_option_sl_limit_order(
             entry_premium=entry_premium,
             qty=qty,
             max_loss_rs=max_loss_rs,
             peak_net_rs=peak_net_rs,
+            stop_premium=stop_premium,
         )
         kw = {"tag": tag[:8]} if tag else {}
         self._throttle()
@@ -979,7 +1150,7 @@ class LiveScalpProtectionAdapter:
         else:
             from .worker_service import verify_live_worker_authorization
 
-            verify_live_worker_authorization(live=True, auto=False, platform_name="linux")
+            verify_live_worker_authorization(live=True, auto=False)
         self.broker = broker
         self.contract_resolver = contract_resolver
         self.pilot_max_lots = max(1, int(pilot_max_lots))
@@ -1008,16 +1179,27 @@ class LiveScalpProtectionAdapter:
             return None
         tsym = str(contract["tradingsymbol"])
         tok = str(contract.get("token") or "")
-        qty = int(pos["lots"]) * int(contract.get("lot_size") or 65)
+        lot_sz = int(contract.get("lot_size") or 65)
+        qty = int(pos["lots"]) * lot_sz
+        entry_prem = float(pos["premium"])
+        stop_pts = float(pos.get("stop_pts") or abs(float(pos.get("entry") or 0.0) - float(pos.get("stop") or 0.0)))
+        delta_est = float(pos.get("delta") or 0.5)
+        atr_stop_prem = max(0.10, entry_prem - delta_est * stop_pts) if stop_pts > 0 else None
+        sl_kwargs: dict[str, Any] = {
+            "tradingsymbol": tsym,
+            "token": tok,
+            "qty": qty,
+            "entry_premium": entry_prem,
+            "max_loss_rs": 2000.0,
+            "peak_net_rs": float(pos.get("peak_net_rs") or 0.0),
+        }
+        if atr_stop_prem is not None:
+            import inspect as _insp
+
+            if "stop_premium" in _insp.signature(self.broker.place_option_sl_limit).parameters:
+                sl_kwargs["stop_premium"] = atr_stop_prem
         try:
-            res = self.broker.place_option_sl_limit(
-                tradingsymbol=tsym,
-                token=tok,
-                qty=qty,
-                entry_premium=float(pos["premium"]),
-                max_loss_rs=2000.0,
-                peak_net_rs=float(pos.get("peak_net_rs") or 0.0),
-            )
+            res = self.broker.place_option_sl_limit(**sl_kwargs)
         except Exception as exc:
             pos["sl_unprotected"] = True
             pos["sl_fail_count"] = int(pos.get("sl_fail_count") or 0) + 1
@@ -1082,6 +1264,108 @@ class LiveScalpProtectionAdapter:
                 return None
             return self.on_open(pos)
         return self.on_tick_ratchet(pos)
+
+    def reconcile_on_startup(self, paper: Any, now: datetime | None = None, lot_size: int = 65) -> dict:
+        """Point 22: Reconcile live NFO INTRADAY/MIS option positions and working SL-L orders from the broker
+        before running any new entries. Never assumes 'no position' when the broker cannot answer."""
+        from .governance import s1_write_open_pos
+
+        now_dt = now or datetime.now(IST)
+        if not hasattr(self.broker, "nfo_intraday_positions"):
+            raise HoldingsUnavailable("Broker adapter does not expose nfo_intraday_positions()")
+        open_positions = [p for p in self.broker.nfo_intraday_positions() if int(p.get("qty") or 0) > 0]
+        sl_orders = self.broker.open_nfo_sl_orders() if hasattr(self.broker, "open_nfo_sl_orders") else []
+
+        if not open_positions:
+            if getattr(paper, "pos", None) is not None and paper.pos.get("sl_order_id"):
+                old_sym = str(paper.pos.get("sl_tradingsymbol") or paper.pos.get("side") or "")
+                paper.pos = None
+                s1_write_open_pos(None, unrealised_rs=0.0)
+                self._audit("LIVE_SCALP_RECONCILED_FLAT", {"closed_at_broker": old_sym, "ts": now_dt.isoformat()})
+                return {"ok": True, "action": "cleared_closed_at_broker", "symbol": old_sym}
+            self._audit("LIVE_SCALP_RECONCILED_OK", {"open": 0, "ts": now_dt.isoformat()})
+            return {"ok": True, "action": "flat", "open": 0}
+
+        bp = open_positions[0]
+        tsym = str(bp["tradingsymbol"])
+        tok = str(bp.get("token") or "")
+        qty = int(bp["qty"])
+        lots = max(1, qty // max(1, int(lot_size)))
+        side = "PUT" if tsym.upper().endswith("PE") else "CALL"
+        sg = 1 if side == "CALL" else -1
+        avg_prem = float(bp.get("avg_price") or bp.get("ltp") or 100.0)
+
+        if getattr(paper, "pos", None) is None or str(paper.pos.get("side")) != side:
+            spot_est = 25000.0
+            paper.pos = {
+                "kind": "signal",
+                "side": side,
+                "sg": sg,
+                "entry_time": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                "entry_bar": now_dt.strftime("%H:%M"),
+                "entry": spot_est,
+                "target": round(spot_est + sg * 45.0, 2),
+                "stop": round(spot_est - sg * 25.0, 2),
+                "init_stop": round(spot_est - sg * 25.0, 2),
+                "target_pts": 45.0,
+                "stop_pts": 25.0,
+                "atr_pts": 15.0,
+                "tf_min": 15,
+                "exit_by": now_dt.replace(hour=15, minute=20, second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S"),
+                "hard_exit_by": now_dt.replace(hour=15, minute=20, second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S"),
+                "cost": 2.0,
+                "regime": "RECONCILED",
+                "delta": 0.5,
+                "ev": 0.0,
+                "lots": lots,
+                "premium": round(avg_prem, 2),
+                "used": round(avg_prem * qty, 0),
+                "risk_rs": min(2000.0, round(avg_prem * qty, 0)),
+                "valid": 1,
+                "mfe_pts": 0.0,
+                "mae_pts": 0.0,
+                "peak_opt_pts": 0.0,
+                "peak_net_rs": 0.0,
+                "trailed": False,
+                "rupee_trailed": False,
+                "auto_partial_done": False,
+                "reconciled_from_broker": True,
+            }
+        else:
+            paper.pos["lots"] = lots
+
+        matching_sl = [o for o in sl_orders if str(o.get("tradingsymbol")) == tsym]
+        if matching_sl:
+            sl0 = matching_sl[0]
+            paper.pos["sl_unprotected"] = False
+            paper.pos["sl_order_id"] = str(sl0["id"])
+            paper.pos["sl_tradingsymbol"] = tsym
+            paper.pos["sl_token"] = tok
+            paper.pos["sl_qty"] = qty
+            paper.pos["sl_trigger"] = float(sl0.get("trigger_price") or 0.0)
+            self.sync_live_protection(paper.pos)
+            sl_action = "reattached_existing_sl"
+        else:
+            old_res = self.contract_resolver
+            self.contract_resolver = lambda _p: {"tradingsymbol": tsym, "token": tok, "lot_size": lot_size}
+            try:
+                placed = self.on_open(paper.pos)
+            finally:
+                self.contract_resolver = old_res
+            sl_action = "placed_missing_sl" if placed else "sl_placement_failed"
+
+        s1_write_open_pos(dict(paper.pos), unrealised_rs=0.0)
+        res_out = {
+            "ok": sl_action != "sl_placement_failed",
+            "action": sl_action,
+            "tradingsymbol": tsym,
+            "qty": qty,
+            "lots": lots,
+            "sl_order_id": paper.pos.get("sl_order_id"),
+            "sl_trigger": paper.pos.get("sl_trigger"),
+        }
+        self._audit("LIVE_SCALP_STARTUP_RECONCILED", res_out)
+        return res_out
 
     def on_close(self, pos: dict) -> None:
         oid = pos.get("sl_order_id")

@@ -339,10 +339,11 @@ def entry_quality_masks(
     no_red_dump_call = ~((r1 < -0.20) & (body < -0.15))
     no_green_bounce_put = ~((r1 > 0.20) & (body > 0.15))
 
-    # 3) Symmetric real trigger (with RANGE chop-chasing protection)
+    # 3) Symmetric real trigger (with RANGE chop-chasing protection & tightened UP-regime CALL filter, Point 7)
     is_range = reg == "RANGE"
-    brk_call = ((or_hi > 0.0) & (or_hi <= 1.5)) | ((d_pdh > 0.0) & (d_pdh <= 1.2)) | (
-        ~is_range & np.isfinite(prior_dhi) & (c > prior_dhi) & (d_avg <= 2.0)
+    is_up = reg == "UP"
+    brk_call = ((or_hi > 0.0) & (or_hi <= 1.2)) | ((d_pdh > 0.0) & (d_pdh <= 1.0)) | (
+        ~is_range & np.isfinite(prior_dhi) & (c > prior_dhi) & (d_avg <= np.where(is_up, 1.2, 2.0))
     )
     brk_put = ((or_lo < 0.0) & (or_lo >= -1.5)) | ((d_pdl < 0.0) & (d_pdl >= -1.2)) | (
         ~is_range & np.isfinite(prior_dlo) & (c < prior_dlo) & (d_avg >= -2.0)
@@ -350,7 +351,13 @@ def entry_quality_masks(
     pb_trig_call = np.where(
         is_range,
         (d_avg <= -0.6) & ((r1 > 0.0) | (loww >= 0.25)),
-        (((d_avg <= 1.5) & ((r1 > 0.0) | (loww >= 0.25) | (r2 > 0.20))) | ((pb_up > 0.0) & ((r1 >= 0.0) | (loww >= 0.25)))),
+        np.where(
+            is_up,
+            # Point 7: Tighten UP-market CALLs — require true pb_in_up pullback or near-VWAP rejection (no mid-air green bars)
+            ((pb_up > 0.0) & (d_avg <= 3.0) & ((r1 >= 0.0) | (loww >= 0.25)))
+            | ((d_avg >= -1.0) & (d_avg <= 0.35) & ((r1 > 0.05) | (loww >= 0.30))),
+            (((d_avg <= 1.5) & ((r1 > 0.0) | (loww >= 0.25) | (r2 > 0.20))) | ((pb_up > 0.0) & ((r1 >= 0.0) | (loww >= 0.25)))),
+        ),
     )
     pb_trig_put = np.where(
         is_range,
@@ -360,9 +367,10 @@ def entry_quality_masks(
     trig_call_ok = no_red_dump_call & (brk_call | pb_trig_call)
     trig_put_ok = no_green_bounce_put & (brk_put | pb_trig_put)
 
-    # 4) PUT 15-30m IV / VIX jump filter & EV cushion
+    # 4) PUT 15-30m IV / VIX jump filter & EV cushion + UP-regime CALL EV cushion (+0.25p, Point 7)
     put_iv_ok = (vix_j < 2.0) & (oc_iv_chg < 1.5)
     put_iv_cushion = np.where((vix_j >= 1.0) | (oc_iv_chg >= 0.6), 0.50, 0.0)
+    call_up_cushion = np.where(is_up, 0.25, 0.0)
 
     return {
         "call_ok": ext_call_ok & trig_call_ok,
@@ -373,6 +381,7 @@ def entry_quality_masks(
         "trig_put_ok": trig_put_ok,
         "put_iv_ok": put_iv_ok,
         "put_iv_cushion": put_iv_cushion,
+        "call_up_cushion": call_up_cushion,
         "vix_jump_30m_pct": vix_j,
     }
 
@@ -407,37 +416,47 @@ def evaluate_live_entry_structure(
     is_range = reg == "RANGE"
 
     if side == "CALL":
+        is_up = reg == "UP"
+        c_cush = 0.25 if is_up else 0.0
         ext_ok = (d_avg <= 2.0) or (pb_up > 0.0 and d_avg <= 3.0 and (r1 >= 0.0 or loww >= 0.25))
         if not ext_ok:
             return {
                 "ok": False,
                 "trigger": None,
-                "iv_cushion_pts": 0.0,
+                "iv_cushion_pts": c_cush,
                 "reason": f"CALL stretched +{d_avg:.2f}x ATR above VWAP (> 2.0x ATR) — wait for pb_in_up pullback",
             }
         if r1 < -0.20 and body < -0.15:
             return {
                 "ok": False,
                 "trigger": None,
-                "iv_cushion_pts": 0.0,
+                "iv_cushion_pts": c_cush,
                 "reason": "CALL blocked: bearish dump candle has not rejected yet",
             }
         trig_name: Optional[str] = None
-        if 0.0 < or_hi <= 1.5:
+        max_d_brk = 1.2 if is_up else 2.0
+        if 0.0 < or_hi <= 1.2:
             trig_name = "fresh_orh_break"
-        elif 0.0 < d_pdh <= 1.2:
+        elif 0.0 < d_pdh <= 1.0:
             trig_name = "fresh_pdh_break"
-        elif not is_range and np.isfinite(prior_dhi) and px > prior_dhi and d_avg <= 2.0:
+        elif not is_range and np.isfinite(prior_dhi) and px > prior_dhi and d_avg <= max_d_brk:
             trig_name = "fresh_day_high_break"
         elif is_range and d_avg <= -0.6 and (r1 > 0.0 or loww >= 0.25):
             trig_name = "range_vwap_bounce"
-        elif not is_range and ((pb_up > 0.0 and (r1 >= 0.0 or loww >= 0.25)) or (d_avg <= 1.5 and (r1 > 0.0 or loww >= 0.25 or r2 > 0.20))):
+        elif is_up and (
+            (pb_up > 0.0 and d_avg <= 3.0 and (r1 >= 0.0 or loww >= 0.25))
+            or (-1.0 <= d_avg <= 0.35 and (r1 > 0.05 or loww >= 0.30))
+        ):
+            trig_name = "rejected_pullback_up"
+        elif (not is_range and not is_up) and (
+            (pb_up > 0.0 and (r1 >= 0.0 or loww >= 0.25)) or (d_avg <= 1.5 and (r1 > 0.0 or loww >= 0.25 or r2 > 0.20))
+        ):
             trig_name = "rejected_pullback_up"
         return {
             "ok": trig_name is not None,
             "trigger": trig_name,
-            "iv_cushion_pts": 0.0,
-            "reason": "" if trig_name else "CALL lacks trigger (need ORH/day-high break or rejected VWAP pullback)",
+            "iv_cushion_pts": c_cush,
+            "reason": "" if trig_name else "CALL lacks trigger (need ORH/day-high break or true VWAP/pb_in_up pullback)",
         }
 
     # side == "PUT"
@@ -1156,6 +1175,10 @@ def build_live_related_factor_row(
             row["iv_jump_30m"] = float(chain_pub["iv_jump_30m"])
         if chain_pub.get("put_iv_jump_30m") is not None:
             row["put_iv_jump_30m"] = float(chain_pub["put_iv_jump_30m"])
+        if chain_pub.get("atm_iv") is not None:
+            row["atm_iv"] = float(chain_pub["atm_iv"])
+        if chain_pub.get("pe_iv") is not None:
+            row["pe_iv"] = float(chain_pub["pe_iv"])
     return row
 
 
@@ -1358,7 +1381,8 @@ def s1_gate_text(ok: bool, hold: Dict[str, Any], sel: Dict[str, Any], R: Dict[st
 
 
 def s1_write_bar_log(R: Dict[str, Any], model_id: str, log_file: Path, rotate_fn: Any) -> None:
-    """Every confirmed reading, written before its outcome is known (compare later with history_1m)."""
+    """Every confirmed reading, written before its outcome is known, including BOTH India VIX jump (backtest proxy)
+    and live option-chain Put IV jump (Point 9) so stand-in fidelity is audited live."""
     now_dt = datetime.now(IST)
     row = {
         "time": now_dt.strftime("%Y-%m-%d ") + R["bar"],
@@ -1374,10 +1398,20 @@ def s1_write_bar_log(R: Dict[str, Any], model_id: str, log_file: Path, rotate_fn
         "stop_pts": R["setup"]["stop_pts"],
         "hold": R["setup"]["hold"],
         "cost_pts": R["cost_pts"],
+        "vix_lvl": R.get("vix_lvl"),
+        "vix_jump_30m_pct": R.get("vix_jump_30m_pct"),
+        "atm_iv": R.get("atm_iv"),
+        "pe_iv": R.get("pe_iv"),
+        "put_iv_jump_30m": R.get("put_iv_jump_30m"),
         "model": model_id,
     }
     try:
         rotate_fn(log_file, now_dt)
+        if log_file.exists():
+            first_hdr = log_file.read_text().split("\n", 1)[0].strip().split(",")
+            if first_hdr != list(row.keys()):
+                old_arch = log_file.with_name(f"{log_file.stem}_pre_v7_{int(now_dt.timestamp())}.csv")
+                log_file.rename(old_arch)
         pd.DataFrame([row]).to_csv(log_file, mode="a", header=not log_file.exists(), index=False)
     except Exception as exc:
         log.info("scalp log write failed: %s", exc)
@@ -2167,6 +2201,7 @@ def simulate_portfolio_with_rescore(
     allow_short: Optional[np.ndarray] = None,
     side_margin: float = 0.0,
     put_iv_cushion: Optional[np.ndarray] = None,
+    call_cushion: Optional[np.ndarray] = None,
     cost_pts: float = 2.0,
     delta: float = 0.5,
     tf_min: int = 15,
@@ -2174,12 +2209,14 @@ def simulate_portfolio_with_rescore(
     return_details: bool = False,
 ) -> Any:
     """Points 6, 7 & 8: Non-overlapping portfolio simulator executing exact `simulate_single_trade_with_rescore`
-    (staged 50% profit booking + completed-bar re-score `model_flip_exit` / `edge_decayed_exit` + PUT IV cushion)."""
+    (staged 50% profit booking + completed-bar re-score `model_flip_exit` / `edge_decayed_exit` + per-side cushions)."""
     raw_l = np.asarray(ev_l, float)
     raw_s = np.asarray(ev_s, float)
+    cush_l = np.asarray(call_cushion, float) if call_cushion is not None else 0.0
     cush_s = np.asarray(put_iv_cushion, float) if put_iv_cushion is not None else 0.0
+    eff_l = raw_l - cush_l
     eff_s = raw_s - cush_s
-    el = np.where(allow_long, raw_l, np.nan) if allow_long is not None else raw_l
+    el = np.where(allow_long, eff_l, np.nan) if allow_long is not None else eff_l
     es = np.where(allow_short, eff_s, np.nan) if allow_short is not None else eff_s
     with np.errstate(invalid="ignore"):
         margin_l = np.isnan(raw_s) | ((raw_l - raw_s) >= side_margin)
@@ -2242,7 +2279,17 @@ def summarize_put_diagnostics(
     across historical PUT trades (overall and specifically in DOWN regime)."""
     puts = [r for r in details if int(r.get("side", 0)) < 0]
     if not puts:
-        return {"total_puts": 0, "down_puts": 0, "avg_vwap_dist_atr": 0.0, "avg_entry_iv": 0.0, "avg_iv_chg_30m": 0.0, "exit_reasons": {}}
+        return {
+            "proven": False,
+            "status": "unproven_until_forward_trading",
+            "note": "Treat historical PUT improvement as unproven until confirmed on post-freeze forward trades.",
+            "total_puts": 0,
+            "down_puts": 0,
+            "avg_vwap_dist_atr": 0.0,
+            "avg_entry_iv": 0.0,
+            "avg_iv_chg_30m": 0.0,
+            "exit_reasons": {},
+        }
     d_avg = F["d_avg"].to_numpy(float)
     v_lvl = (F["v_lvl"].to_numpy(float) + 1.0) * 15.0 if "v_lvl" in F.columns else np.full(len(F), 15.0)
     vj = ex["vix_jump_30m"].to_numpy(float) if "vix_jump_30m" in ex.columns else np.zeros(len(ex))
@@ -2271,6 +2318,9 @@ def summarize_put_diagnostics(
     all_pack = _pack(puts)
     dn_pack = _pack(dn_puts)
     return {
+        "proven": False,
+        "status": "unproven_until_forward_trading",
+        "note": "Treat historical PUT improvement as unproven until confirmed on post-freeze forward trades.",
         "total_puts": all_pack["trades"],
         "down_puts": dn_pack["trades"],
         "all_puts": all_pack,

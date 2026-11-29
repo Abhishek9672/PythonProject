@@ -525,10 +525,11 @@ class _BotOpsMixin:
             warned = False
             while not STOP_REQUESTED.wait(15.0):
                 lag = time.time() - getattr(self, "_last_beat_t", time.time())
-                if self.market_open_now() and lag > 180.0 and not warned:
+                # Point 23: Alert on phone via Telegram if heartbeat hasn't updated for 60s during market hours
+                if self.market_open_now() and lag > 60.0 and not warned:
                     warned = True
-                    self.alert(f"WATCHDOG: order bot main loop stalled for {lag:.0f}s in {mode} mode", "CRITICAL")
-                elif lag <= 90.0:
+                    self.alert(f"WATCHDOG: order bot main loop stalled for {lag:.0f}s (> 60s) in {mode} mode — check Mac laptop", "CRITICAL")
+                elif lag <= 45.0:
                     warned = False
 
         threading.Thread(target=_self_watchdog, daemon=True, name="bot-watchdog").start()

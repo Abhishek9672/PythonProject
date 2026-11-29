@@ -124,7 +124,16 @@ case "$CMD" in
       fi
     fi
 
-    nohup "$PY" -m niftybot.api_server --host 127.0.0.1 --port "$PORT" --no-browser >"$LOG_FILE" 2>&1 &
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      # Point 18: Disable macOS App Nap so Python & Terminal are never throttled in the background
+      defaults write org.python.python NSAppSleepDisabled -bool YES 2>/dev/null || true
+      defaults write com.apple.Terminal NSAppSleepDisabled -bool YES 2>/dev/null || true
+      export NIFTYBOT_UNDER_CAFFEINATE=1
+      # Point 14: Prevent display, idle, disk, and AC system sleep while the bot is running
+      nohup /usr/bin/caffeinate -dimsu "$PY" -m niftybot.api_server --host 127.0.0.1 --port "$PORT" --no-browser >"$LOG_FILE" 2>&1 &
+    else
+      nohup "$PY" -m niftybot.api_server --host 127.0.0.1 --port "$PORT" --no-browser >"$LOG_FILE" 2>&1 &
+    fi
     API_PID=$!
     echo "$API_PID" >"$PID_FILE"
 
@@ -166,13 +175,21 @@ case "$CMD" in
     fi
     ;;
 
+  mac-check)
+    exec "$PY" "$ROOT_DIR/nifty50_bot.py" mac-check
+    ;;
+
+  drill)
+    exec "$PY" "$ROOT_DIR/nifty50_bot.py" drill
+    ;;
+
   test)
     shift || true
     exec "$ROOT_DIR/scripts/run_tests.sh" "$@"
     ;;
 
   *)
-    echo "Usage: ./bot {start|stop|restart|status|test}"
+    echo "Usage: ./bot {start|stop|restart|status|mac-check|drill|test}"
     exit 1
     ;;
 esac

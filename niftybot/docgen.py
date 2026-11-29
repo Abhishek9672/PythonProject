@@ -132,11 +132,13 @@ def generate_system_docs(out_path: Optional[Path] = None) -> Tuple[Path, str]:
 {_lat_row("SSE Wire Delivery", "sse_delivery")}
 {_lat_row("Browser Frame Render", "browser_render")}
 
-## 5. Observability & Reconciliation Endpoints
+## 5. Observability, Mac Safeguards & Reconciliation Endpoints
 
-- `GET /health` — Incident-grade JSON health probe (`200` healthy / `503` degraded during market hours), per-feed staleness & error counters, worker heartbeat lag, SSE client count, drift state, and cross-book risk utilization.
+- `GET /health` — Incident-grade JSON health probe (`200` healthy / `503` degraded during market hours), per-feed staleness & error counters, worker heartbeat lag (`60s` phone Telegram alert), SSE client count, drift state, and cross-book risk utilization.
+- `GET /api/mac-readiness` & `./bot mac-check` (`python nifty50_bot.py mac-check`) — Pre-market Mac laptop readiness guard (replaces Linux VPS guard): verifies AC charger (`pmset -g batt`), `caffeinate -dimsu`, internet reachability, clock sync (`<= 5s`), broker login, and `>= 10 GB` free disk space before allowing live capital.
+- `./bot drill` (`python nifty50_bot.py drill`) — Safe paper failure-drill suite exercising Wi-Fi drop (`> 15s` stale feed), `60s` frozen heartbeat alert, mid-trade restart NFO `INTRADAY` + `SL-L` broker reconciliation, and Telegram `/kill` phone emergency flatten.
 - `GET /api/metrics` — Rolling `p50 / p95 / p99` latency distributions and push sequence counters.
-- `GET /api/reconcile` & `python nifty50_bot.py reconcile` — Daily expected-vs-realized P&L, predicted-vs-observed 1m move accuracy, modelled-vs-quoted spread cost audit, and blocked-trade reason breakdown.
+- `GET /api/reconcile` & `python nifty50_bot.py reconcile` — Daily expected-vs-realized P&L, predicted-vs-observed 1m move accuracy, modelled-vs-quoted spread cost audit, profit-capture % (`peak_rs` vs `realised_rs`), live VIX-vs-Put-IV stand-in parity audit, and blocked-trade reason breakdown.
 - `python nifty50_bot.py docs` — Regenerates this specification directly from code and tests.
 """
     target.write_text(md)

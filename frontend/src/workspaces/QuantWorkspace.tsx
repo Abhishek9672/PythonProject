@@ -86,7 +86,7 @@ export function QuantWorkspace({
             <div className="pos-box" style={{ marginBottom: 12 }} data-testid="spec-freeze-card">
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                 <strong style={{ fontSize: 12.5 }}>
-                  Forward-Test Plan ({D.spec_freeze.days_elapsed} / {D.spec_freeze.review_window_days || 90}d · {D.spec_freeze.forward_trades} tr)
+                  Forward-Test Target ({D.spec_freeze.forward_trades} / {D.spec_freeze.review_min_trades || 50}–{D.spec_freeze.review_target_trades || 100} tr · {D.spec_freeze.days_elapsed}d)
                 </strong>
                 <span className={`chip ${D.spec_freeze.frozen ? "ok" : "warn"}`}>
                   {D.spec_freeze.frozen
@@ -106,10 +106,10 @@ export function QuantWorkspace({
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, marginTop: 5 }} className="mut">
                 <span>
                   {D.spec_freeze.tf || M?.tf || "15m"} · #{D.spec_freeze.spec_id.slice(0, 8)} · {D.spec_freeze.forward_calls}C / {D.spec_freeze.forward_puts}P
-                  {D.spec_freeze.stability_audit?.stable ? ` · 3x Stable` : ""}
+                  {D.spec_freeze.stability_audit?.stable ? ` · 3x Stable (${D.spec_freeze.stability_audit.sel_trades ?? "—"}tr)` : ""}
                 </span>
                 <span>
-                  3m review (~{D.spec_freeze.expected_trades_in_review_window || 4} est. tr) · Net {fmtRs(D.spec_freeze.forward_net_rs)}
+                  Capture {D.spec_freeze.forward_capture_pct != null ? `${D.spec_freeze.forward_capture_pct}%` : "—"} · Net {fmtRs(D.spec_freeze.forward_net_rs)}
                 </span>
               </div>
               {D.spec_freeze.forward_gate && (
@@ -177,6 +177,43 @@ export function QuantWorkspace({
                 </tr>
               </tbody>
             </table>
+          )}
+
+          {Array.isArray(M?.report?.ev_threshold_curve) && M.report.ev_threshold_curve.length > 0 && (
+            <div style={{ marginTop: 14 }}>
+              <div className="sec-title" style={{ marginBottom: 6 }}>
+                EV Threshold Sensitivity (0–2 pts · Unproven until forward trades)
+              </div>
+              <table className="wrap-table">
+                <thead>
+                  <tr>
+                    <th>EV ≥</th>
+                    <th className="r">Trades (C/P)</th>
+                    <th className="r">Win %</th>
+                    <th className="r">Avg pts</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {M.report.ev_threshold_curve
+                    .filter((r: any) => [0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0].includes(Number(r.thr)))
+                    .map((r: any) => (
+                      <tr key={String(r.thr)}>
+                        <td className="mono">{fmtSgn(r.thr, 2)}p</td>
+                        <td className="r">
+                          {r.trades} ({r.calls}C/{r.puts}P)
+                        </td>
+                        <td className="r">{r.win_pct != null ? `${r.win_pct}%` : "—"}</td>
+                        <td className={`r ${pnlCls(r.avg_pts || 0)}`}>{r.avg_pts != null ? `${fmtSgn(r.avg_pts, 2)}p` : "—"}</td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+              {M?.report?.put_diagnostics?.note && (
+                <div className="mut" style={{ fontSize: 11, marginTop: 4 }}>
+                  ⚠ {M.report.put_diagnostics.note}
+                </div>
+              )}
+            </div>
           )}
 
           {D?.context_audit && D.context_audit.trades > 0 && (

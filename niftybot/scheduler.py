@@ -76,6 +76,28 @@ class TradingScheduler:
             id="daily_nse_fii_dii_sync",
             replace_existing=True,
         )
+        self.scheduler.add_job(
+            self._rotate_disk_archives,
+            trigger=CronTrigger(day_of_week="mon-fri", hour=15, minute=40, timezone=_cfg.IST),
+            id="daily_archive_rotation",
+            replace_existing=True,
+        )
+        from .mac_guard import TelegramCommandPoller
+
+        self._tg_poller = TelegramCommandPoller()
+        if self._tg_poller.enabled:
+            self.scheduler.add_job(
+                self._tg_poller.poll_once,
+                trigger=IntervalTrigger(seconds=5.0, timezone=_cfg.IST),
+                id="telegram_phone_kill_switch",
+                replace_existing=True,
+            )
+
+    @staticmethod
+    def _rotate_disk_archives() -> None:
+        from .mac_guard import rotate_and_prune_archives
+
+        rotate_and_prune_archives()
 
     @staticmethod
     def _sync_daily_nse_fii_dii() -> None:

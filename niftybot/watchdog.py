@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from . import config as _cfg
@@ -15,9 +16,10 @@ from .execdb import STOP_REQUESTED, Alerter, ExecDB
 from .logs import log
 
 BOT_STARTUP_GRACE_S = 120.0
+BOT_HEARTBEAT_ALERT_S = 60.0
 BOT_MAX_RESTARTS = 3
 BOT_RESTART_WINDOW_S = 300.0
-_BOT_WATCH_STATE: Dict[str, Any] = {"pid": None, "spawned_ts": 0.0, "restarts": [], "halted": False}
+_BOT_WATCH_STATE: Dict[str, Any] = {"pid": None, "spawned_ts": 0.0, "restarts": [], "halted": False, "alerted_60s_ts": 0.0}
 
 
 def _dash() -> Any:
@@ -62,17 +64,20 @@ def _bot_lock_held(live: bool = False) -> bool:
 
 def reset_bot_watchdog_state() -> None:
     """Reset supervisor restart history and grace tracking (used on fresh startup and in unit tests)."""
-    _BOT_WATCH_STATE.update(pid=None, spawned_ts=0.0, restarts=[], halted=False)
+    _BOT_WATCH_STATE.update(pid=None, spawned_ts=0.0, restarts=[], halted=False, alerted_60s_ts=0.0)
 
 
 def spawn_bot_process() -> Optional[subprocess.Popen[bytes]]:
-    """Spawn the paper order bot in its own isolated OS process so a dashboard hang can never stall exits."""
+    """Spawn the paper order bot in its own isolated OS process (under `caffeinate -dimsu` on macOS, Point 14 & 18)."""
     entry_script = _cfg.ROOT_DIR / "nifty50_bot.py"
     if not entry_script.exists():
         return None
     try:
+        cmd = [sys.executable, str(entry_script), "run"]
+        if sys.platform == "darwin" and Path("/usr/bin/caffeinate").exists():
+            cmd = ["/usr/bin/caffeinate", "-dimsu", *cmd]
         proc = subprocess.Popen(
-            [sys.executable, str(entry_script), "run"],
+            cmd,
             cwd=str(_cfg.ROOT_DIR),
             stdin=subprocess.DEVNULL,
         )
@@ -190,6 +195,18 @@ def handle_bot_watchdog_tick(
                 return {"action": "starting_grace" if action == "ok" else action, "proc": new_proc}
 
             lag = now_ep - float(hb.get("ts") or 0.0)
+            if lag > BOT_HEARTBEAT_ALERT_S and lag <= 150.0:
+                if (now_ep - float(_BOT_WATCH_STATE.get("alerted_60s_ts") or 0.0)) >= 60.0:
+                    _BOT_WATCH_STATE["alerted_60s_ts"] = now_ep
+                    pid_60 = hb.get("pid")
+                    mode_60 = hb.get("mode", "PAPER")
+                    send_alert(
+                        f"HEARTBEAT STALE ({lag:.0f}s > 60s): check Mac laptop / power / sleep (pid={pid_60}, mode={mode_60})",
+                        "CRITICAL",
+                    )
+                action = "alerted_stale_60s"
+            elif lag <= BOT_HEARTBEAT_ALERT_S:
+                _BOT_WATCH_STATE["alerted_60s_ts"] = 0.0
             if lag > 150.0:
                 pid = hb.get("pid")
                 mode = hb.get("mode", "PAPER")

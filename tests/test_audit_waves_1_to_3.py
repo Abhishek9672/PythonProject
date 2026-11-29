@@ -577,3 +577,135 @@ class TestAuditWavesOneToThree(Base):
         self.assertEqual(fz_v7["go_live_min_trades"], 100)
         self.assertEqual(fz_v7["go_live_min_dsr"], 0.95)
         self.assertTrue(fz_v7["stability_audit"]["stable"])
+
+    def test_wave6_mac_safeguards_broker_sl_reconcile_telegram_kill_and_ev_curve(self) -> None:
+        from niftybot.mac_guard import (
+            TelegramCommandPoller,
+            check_mac_live_readiness,
+            rotate_and_prune_archives,
+            run_paper_failure_drills,
+        )
+
+        # 1) Point 7, 8 & 3: Tightened UP-regime CALL trigger parity + 0..2p EV curve + PUT unproven flag
+        d_15 = b.s1_resample_ohlcv(one_min(65, seed=31, mom=0.35), 15)
+        M7 = b.s1_train(d_15, cost=2.0, rules={**SMALL, "tf_min": 15, "first_min": 15, "last_min": 345})
+        self.assertTrue(M7["ok"])
+        ev_curve = M7["report"].get("ev_threshold_curve") or []
+        self.assertEqual([r["thr"] for r in ev_curve], [0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0])
+        self.assertFalse(M7["report"]["put_diagnostics"]["proven"])
+
+        # Mid-air green candle in UP regime (+0.9x ATR above VWAP without pb_in_up or level break) is blocked for CALL
+        f_mid = pd.Series({
+            "d_avg": 0.9, "pb_in_up": 0.0, "pb_in_dn": 0.0, "r1": 0.12, "r2": 0.15,
+            "body": 0.10, "upw": 0.10, "loww": 0.10, "or_hi": -0.5, "or_lo": 1.2,
+            "d_pdh": -0.8, "d_pdl": 2.0, "oc_iv_chg": 0.1,
+        })
+        ex_mid = pd.Series({"close": 25100.0, "regime": "UP", "prior_dhi": 25140.0, "prior_dlo": 24950.0, "vix_jump_30m": 0.2})
+        se_up_call = b.evaluate_live_entry_structure("CALL", f_mid, ex_mid)
+        self.assertFalse(se_up_call["ok"])
+        self.assertAlmostEqual(se_up_call["iv_cushion_pts"], 0.25)
+
+        # 2) Point 9 & 13: Live VIX jump + chain Put IV logged side-by-side & audited in s1_reconcile
+        self.assertIn("pe_iv", b.OC_COLS)
+        self.assertIn("put_iv_jump_30m", b.OC_COLS)
+        R_log = {
+            "bar": "10:15", "price": 25020.0, "regime": "DOWN", "next1": {"p_up": 0.45},
+            "sides": {"CALL": {"p_win": 0.35, "ev": -1.2}, "PUT": {"p_win": 0.64, "ev": 1.3}},
+            "signal": "WAIT", "setup": {"target_pts": 40.0, "stop_pts": 20.0, "hold": 8}, "cost_pts": 2.0,
+            "vix_lvl": 15.2, "vix_jump_30m_pct": 1.4, "atm_iv": 15.0, "pe_iv": 15.8, "put_iv_jump_30m": 0.85,
+        }
+        b.s1_write_bar_log(R_log, "s1-v7-test", b.S1_LOG_FILE, b.rotate_csv_if_oversized)
+        rec_iv = b.s1_reconcile(b.today_ist())
+        self.assertEqual(rec_iv["iv_proxy_reconcile"]["bars_with_both"], 1)
+        self.assertEqual(rec_iv["iv_proxy_reconcile"]["spike_agreement_pct"], 100.0)
+
+        # 3) Point 20, 21 & 22: INTRADAY product enforcement + startup broker reconciliation (never assumes flat on error)
+        class _MockSmartBroker:
+            live = True
+
+            def __init__(self) -> None:
+                self.positions: List[Dict[str, Any]] = [
+                    {"tradingsymbol": "NIFTY26NOV25000PE", "token": "88001", "qty": 65, "avg_price": 120.0, "ltp": 124.0, "product": "INTRADAY"}
+                ]
+                self.sl_orders: List[Dict[str, Any]] = []
+                self.fail_api = False
+
+            def nfo_intraday_positions(self) -> List[Dict[str, Any]]:
+                if self.fail_api:
+                    raise b.HoldingsUnavailable("Angel position endpoint timeout")
+                return list(self.positions)
+
+            def open_nfo_sl_orders(self) -> List[Dict[str, Any]]:
+                return list(self.sl_orders)
+
+            def place_option_sl_limit(self, **kw: Any) -> Dict[str, Any]:
+                if kw.get("product", "INTRADAY") != "INTRADAY":
+                    raise ValueError("must be INTRADAY")
+                oid = f"SL-{len(self.sl_orders) + 1}"
+                spec = b.build_option_sl_limit_order(
+                    kw["entry_premium"], kw["qty"], max_loss_rs=kw.get("max_loss_rs", 2000.0), stop_premium=kw.get("stop_premium")
+                )
+                self.sl_orders.append({"id": oid, "tradingsymbol": kw["tradingsymbol"], "trigger_price": spec["trigger_price"]})
+                return {**spec, "order_id": oid}
+
+        mb = _MockSmartBroker()
+        adp = b.LiveScalpProtectionAdapter(
+            broker=mb,
+            contract_resolver=lambda _p: {"tradingsymbol": "NIFTY26NOV25000PE", "token": "88001", "lot_size": 65},
+            auth_check_fn=lambda: None,
+        )
+        eng_rec = b.ScalpEngine(types.SimpleNamespace(intraday=lambda *a, **k: None), enforce_prod=False)
+        rec_ok = adp.reconcile_on_startup(eng_rec.paper, now=dt.datetime(2026, 11, 26, 9, 25, 0, tzinfo=IST))
+        self.assertTrue(rec_ok["ok"])
+        self.assertEqual(rec_ok["action"], "placed_missing_sl")
+        self.assertIsNotNone(eng_rec.paper.pos)
+        self.assertEqual(eng_rec.paper.pos["sl_order_id"], "SL-1")
+        mb.fail_api = True
+        with self.assertRaises(b.HoldingsUnavailable):
+            adp.reconcile_on_startup(eng_rec.paper)
+
+        # 4) Point 23, 24, 19, 26 & 29: 60s heartbeat alert, Mac 6-check readiness, archive rotation, Telegram /kill & paper drills
+        b.reset_bot_watchdog_state()
+        wd_alerts: List[str] = []
+        t_mkt = dt.datetime(2026, 11, 26, 11, 0, 0, tzinfo=IST)
+        res_60 = b.handle_bot_watchdog_tick(
+            {"pid": 4444, "mode": "PAPER", "status": "running", "ts": t_mkt.timestamp() - 68.0},
+            t_mkt,
+            alert_fn=lambda m, _lv="INFO": wd_alerts.append(m),
+        )
+        self.assertEqual(res_60["action"], "alerted_stale_60s")
+        self.assertEqual(len(wd_alerts), 1)
+
+        mac_fail = check_mac_live_readiness(
+            data_dir=self.tmp,
+            charger_fn=lambda: (False, "Battery Power"),
+            caffeinate_fn=lambda: (True, "ok"),
+            internet_fn=lambda: (True, "ok"),
+            clock_fn=lambda: (True, "0.2s"),
+            broker_fn=lambda: (True, "ok"),
+            disk_free_fn=lambda _p: 5 * 1024 ** 3,
+        )
+        self.assertFalse(mac_fail["ok"])
+        self.assertIn("charger_connected", mac_fail["failed"])
+        self.assertIn("disk_space_ok", mac_fail["failed"])
+
+        bdir = self.tmp / "backups"
+        bdir.mkdir(parents=True, exist_ok=True)
+        for idx_b in range(17):
+            (bdir / f"b_{idx_b:02d}.db").write_text("x")
+        rot = rotate_and_prune_archives(self.tmp, max_backups=14)
+        self.assertEqual(rot["pruned_files"], 3)
+
+        poller = TelegramCommandPoller(
+            bot_token="tok",
+            chat_id="12345",
+            kill_file=b.KILL_FILE,
+            get_fn=lambda _u, **_k: {"result": [{"update_id": 10, "message": {"chat": {"id": 12345}, "text": "/kill"}}]},
+            post_fn=lambda *_a, **_k: None,
+            flatten_fn=lambda: (b.KILL_FILE.write_text("on\n"), "flattened")[1],
+        )
+        self.assertEqual(poller.poll_once(), ["kill"])
+        self.assertTrue(b.KILL_FILE.exists())
+
+        drills = run_paper_failure_drills(self.tmp / "drills")
+        self.assertTrue(drills["ok"], drills)

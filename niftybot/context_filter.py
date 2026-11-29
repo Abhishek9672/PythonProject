@@ -1422,10 +1422,20 @@ def s1_text(M: Dict[str, Any], R: Optional[Dict[str, Any]] = None) -> str:
     if pdiag.get("total_puts"):
         dn_d = pdiag.get("down_regime_puts") or {}
         lines.append(
-            f"put-diag  {pdiag['total_puts']} PUTs (DOWN: {dn_d.get('trades', 0)} tr {dn_d.get('avg_pts', 0.0):+.2f}p) | "
+            f"put-diag  {pdiag['total_puts']} PUTs (DOWN: {dn_d.get('trades', 0)} tr {dn_d.get('avg_pts', 0.0):+.2f}p — UNPROVEN until forward trades) | "
             f"d_vwap {pdiag.get('avg_vwap_dist_atr', 0.0):+.2f}xATR, IV {pdiag.get('avg_entry_iv', 0.0):.1f} "
             f"(30m Δ{pdiag.get('avg_iv_chg_30m', 0.0):+.2f}%), exits {pdiag.get('exit_reasons', {})}"
         )
+    ev_c = rp.get("ev_threshold_curve") or []
+    if ev_c:
+        ev_parts = [
+            f"{row['thr']:+.2f}p:{row['trades']}tr({row['avg_pts']:+.2f}p)"
+            if row.get("trades")
+            else f"{row['thr']:+.2f}p:0tr"
+            for row in ev_c
+            if row.get("thr") in (0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0)
+        ]
+        lines.append("ev-curve  " + " | ".join(ev_parts))
     lines.append("VERDICT   " + ("EDGE PROVEN - " if M["gate"]["ok"] else "NO TRADE - ") + str(M["gate"]["why"]))
     if R:
         lines.append(

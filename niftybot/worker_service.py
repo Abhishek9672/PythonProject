@@ -101,11 +101,13 @@ def verify_live_worker_authorization(
     max_valid_days: int = 1,
     platform_name: Optional[str] = None,
     require_broker_stops: bool = True,
+    mac_readiness_fn: Optional[Callable[..., dict[str, Any]]] = None,
+    broker: Any = None,
 ) -> None:
-    """Point 21: Enforce strict live-trading authorization before ANY real-money execution:
+    """Point 26: Enforce strict live-trading authorization before ANY real-money execution:
     1) Never allow `--live` with `--auto` (scheduled auto-start is strictly paper-only).
-    2) Require Linux VPS host (`sys.platform == 'linux'`) — refuse real-money trading on macOS/laptops
-       unless explicitly overridden in isolated tests via `platform_name='linux'`.
+    2) On macOS (`darwin`), run the 6-point Pre-Market Mac Readiness Check (charger connected,
+       `caffeinate` running, internet up, clock synced, broker logged in, >= 10 GB disk free).
     3) Require broker-side stop orders (`CFG.safety.without_broker_stop == 'block'`).
     4) Require an unexpired dated confirmation file (`data/LIVE_CONFIRMED_YYYY-MM-DD`, valid 1 day).
     5) Require `ANGEL_STATIC_IP` to be a valid IP matching the host's outbound static IP."""
@@ -113,17 +115,28 @@ def verify_live_worker_authorization(
         return
     if auto:
         raise PermissionError("Auto-start is strictly for paper trading; --live cannot be combined with --auto.")
+    env_map: Mapping[str, str] = env if env is not None else os.environ
+    target_dir = data_dir if data_dir is not None else Path(_cfg.BASE_DIR)
     plat = (platform_name or sys.platform).lower()
-    if not plat.startswith("linux"):
-        raise PermissionError(
-            f"Live trading refused on {plat!r} laptop/workstation: host on a Linux VPS with broker-side stop orders before real money."
-        )
+    if plat.startswith("darwin"):
+        from .mac_guard import check_mac_live_readiness
+
+        checker = mac_readiness_fn or check_mac_live_readiness
+        mac_rep = checker(data_dir=target_dir, env=env_map, broker=broker)
+        if not mac_rep.get("ok"):
+            failed_items = [
+                f"{k}: {(mac_rep.get('checks') or {}).get(k, {}).get('detail', 'failed')}"
+                for k in (mac_rep.get("failed") or [])
+            ]
+            raise PermissionError(
+                "Live trading refused on Mac — pre-market readiness check failed: " + "; ".join(failed_items)
+            )
+    elif not plat.startswith("linux"):
+        raise PermissionError(f"Live trading refused on unsupported platform {plat!r}.")
     if require_broker_stops and getattr(_cfg.CFG.safety, "without_broker_stop", "block") != "block":
         raise PermissionError(
             "Live trading refused: CFG.safety.without_broker_stop must be 'block' so broker-side stop orders are mandatory."
         )
-    env_map: Mapping[str, str] = env if env is not None else os.environ
-    target_dir = data_dir if data_dir is not None else Path(_cfg.BASE_DIR)
     cur_day = today if today is not None else datetime.now(_cfg.IST).date()
     ok_conf, detail = _has_unexpired_live_confirm_file(target_dir, cur_day, max_valid_days=max_valid_days)
     if not ok_conf:
@@ -228,7 +241,7 @@ def _record_unhealthy_state(
 
 def check_worker_heartbeat_health(
     hb_path: Optional[Path] = None,
-    max_age_s: float = 180.0,
+    max_age_s: float = 60.0,
     now_ts: Optional[float] = None,
     notify_on_unhealthy: bool = False,
     recover_hung_pid: bool = False,

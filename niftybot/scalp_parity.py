@@ -445,6 +445,9 @@ def s1_reading(
         "vwap_dist_atr": round(float(f_last_row.get("d_avg", 0.0)), 2),
         "vix_lvl": round((float(f_last_row.get("v_lvl", 0.0)) + 1.0) * 15.0, 2),
         "vix_jump_30m_pct": round(float(last_ex.get("vix_jump_30m", 0.0)), 2),
+        "atm_iv": (related or {}).get("atm_iv"),
+        "pe_iv": (related or {}).get("pe_iv"),
+        "put_iv_jump_30m": round(iv_jump_30m_bar, 2) if related is not None else None,
         "trigger": sides[best].get("trigger"),
         "ema20": round(e20_px, 1),
         "ema50": round(e50_px, 1),
@@ -695,6 +698,35 @@ def execute_scalp_desk_action(
     return 400, {"error": "unknown scalp action"}
 
 
+def compute_ev_threshold_curve(
+    run_port_fn: Callable[[np.ndarray, float, float, np.ndarray, np.ndarray, float], np.ndarray],
+    stats_fn: Callable[[np.ndarray, int], Dict[str, Any]],
+    mask_sel: np.ndarray,
+    sel_days: int,
+    allow_call: np.ndarray,
+    allow_put: np.ndarray,
+    side_margin: float,
+    thresholds: Sequence[float] = (0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0),
+) -> List[Dict[str, Any]]:
+    """Point 8: Evaluate selection performance across EV thresholds 0.0..2.0 pts so the chosen threshold
+    can be checked for smoothness rather than a single lucky cut-off."""
+    curve: List[Dict[str, Any]] = []
+    for thr_v in thresholds:
+        tv = float(thr_v)
+        tr_c = run_port_fn(mask_sel, tv, tv, allow_call, allow_put, side_margin)
+        st = stats_fn(tr_c, sel_days)
+        curve.append({
+            "thr": round(tv, 2),
+            "trades": int(st.get("trades", 0)),
+            "calls": int(st.get("calls", 0)),
+            "puts": int(st.get("puts", 0)),
+            "win_pct": st.get("win_pct"),
+            "avg_pts": st.get("avg_pts"),
+            "profit_factor": st.get("profit_factor"),
+        })
+    return curve
+
+
 def verify_retrain_stability(
     d: pd.DataFrame,
     bank: Optional[pd.DataFrame] = None,
@@ -770,6 +802,7 @@ def verify_retrain_stability(
         "sel_puts": ref["sel_puts"],
         "by_regime": ref["by_regime"],
         "put_diagnostics": models[0]["report"].get("put_diagnostics"),
+        "ev_threshold_curve": models[0]["report"].get("ev_threshold_curve"),
     }
     if save_path is not None:
         sp = _Path(save_path)

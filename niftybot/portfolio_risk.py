@@ -672,6 +672,46 @@ def s1_reconcile(day: date | None = None) -> dict:
             "profit_factor": bt_hold.get("profit_factor"),
         },
     }
+    # 6) Point 9 & Point 13: Live India VIX Jump vs Chain Put IV Parity + Profit-Capture % Audit
+    iv_proxy: dict[str, Any] = {"bars_with_both": 0, "corr": None, "spike_agreement_pct": None, "latest_vix_jump_pct": None, "latest_put_iv_jump": None}
+    if _sc.S1_LOG_FILE.exists():
+        try:
+            lg_iv = pd.read_csv(_sc.S1_LOG_FILE)
+            if "vix_jump_30m_pct" in lg_iv.columns and "put_iv_jump_30m" in lg_iv.columns:
+                vj_s = pd.to_numeric(lg_iv["vix_jump_30m_pct"], errors="coerce")
+                pj_s = pd.to_numeric(lg_iv["put_iv_jump_30m"], errors="coerce")
+                both_m = vj_s.notna() & pj_s.notna()
+                if both_m.any():
+                    vj_v = vj_s[both_m].to_numpy(float)
+                    pj_v = pj_s[both_m].to_numpy(float)
+                    corr_v = round(float(np.corrcoef(vj_v, pj_v)[0, 1]), 3) if len(vj_v) >= 3 and np.std(vj_v) > 0 and np.std(pj_v) > 0 else None
+                    spk_agree = round(float(np.mean((vj_v >= 1.0) == (pj_v >= 0.6)) * 100.0), 1)
+                    iv_proxy.update(
+                        bars_with_both=int(len(vj_v)),
+                        corr=corr_v,
+                        spike_agreement_pct=spk_agree,
+                        latest_vix_jump_pct=round(float(vj_v[-1]), 2),
+                        latest_put_iv_jump=round(float(pj_v[-1]), 2),
+                    )
+        except Exception as e:
+            log.debug("VIX vs Put IV proxy audit skipped: %s", e)
+    out["iv_proxy_reconcile"] = iv_proxy
+
+    cap_summary: dict[str, Any] = {"measured_trades": 0, "capture_pct": None, "realised_pos_rs": 0.0, "peak_available_rs": 0.0}
+    if len(valid_exec) and "peak_rs" in valid_exec.columns:
+        pk_c = pd.to_numeric(valid_exec["peak_rs"], errors="coerce")
+        rs_c = pd.to_numeric(valid_exec["rs"], errors="coerce").fillna(0.0)
+        m_pk = pk_c.notna()
+        if m_pk.any():
+            pos_real = float(rs_c[m_pk & (rs_c > 0)].sum())
+            pk_tot = float(np.maximum(pk_c[m_pk].clip(lower=0.0), rs_c[m_pk].clip(lower=0.0)).sum())
+            cap_summary.update(
+                measured_trades=int(m_pk.sum()),
+                realised_pos_rs=round(pos_real, 0),
+                peak_available_rs=round(pk_tot, 0),
+                capture_pct=round(100.0 * pos_real / pk_tot, 1) if pk_tot > 0 else 0.0,
+            )
+    out["profit_capture"] = cap_summary
     return out
 
 
@@ -681,8 +721,16 @@ def s1_reconcile_text(R: dict) -> str:
     M = R["movement_reconcile"]
     C = R["cost_reconcile"]
     B = R["blocked_trades"]
+    IV = R.get("iv_proxy_reconcile") or {}
+    CP = R.get("profit_capture") or {}
     hit_s = f"{M['dir_hit_pct']}%" if M["dir_hit_pct"] is not None else "n/a"
     gap_s = f"{P['ev_slippage_gap_pts']:+.2f}" if P["ev_slippage_gap_pts"] is not None else "n/a"
+    cap_s = f"{CP['capture_pct']}% ({CP['measured_trades']} trades)" if CP.get("capture_pct") is not None else "n/a (0 measured)"
+    iv_s = (
+        f"{IV['bars_with_both']} bars (spike match {IV['spike_agreement_pct']}%, corr {IV['corr']})"
+        if IV.get("bars_with_both")
+        else "0 live bars logged yet"
+    )
     lines = [
         f"DAILY RECONCILIATION REPORT  ({R['date']}, generated {R['generated_at']})",
         f"  1. Paper P&L vs EV   : {P['trades']} execution trades | expected {P['expected_pts_sum']:+.2f}p vs "
@@ -693,5 +741,7 @@ def s1_reconcile_text(R: dict) -> str:
         f"{C.get('quoted_median_cost_pts', 'n/a')}p (p95 {C.get('quoted_p95_cost_pts', 'n/a')}p across {C['quotes_recorded']} snapshots)",
         f"  4. Blocked Candidates: {B['total']} blocked"
         + (" -> " + ", ".join(f"{k}: {v}" for k, v in B["by_reason"].items()) if B["by_reason"] else ""),
+        f"  5. Profit Capture %  : {cap_s} (realised Rs {CP.get('realised_pos_rs', 0):,.0f} vs peak Rs {CP.get('peak_available_rs', 0):,.0f})",
+        f"  6. VIX vs Put-IV Log : {iv_s}",
     ]
     return "\n".join(lines)
