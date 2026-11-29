@@ -563,7 +563,7 @@ class TestAuditWavesOneToThree(Base):
         self.assertGreater(sum_rep["summary_card"]["capture_pct"], 50)
 
         # Points 10, 12 & 13: Stability file saved next to freeze + 90d (3m) review window + strict 100tr / 0.95 DSR go-live gate
-        stab_file = b.BASE_DIR / "scalp_stability_audit.json"
+        stab_file = self.tmp / "scalp_stability_audit.json"
         stab_file.write_text(json.dumps({
             "stable": True, "runs_checked": 3, "checked_at": "2026-11-29 21:00:00",
             "spec_id": b.s1_spec_hash(), "sel_trades": 64, "sel_calls": 44, "sel_puts": 20,
