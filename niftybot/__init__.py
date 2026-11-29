@@ -32,6 +32,7 @@ MODULES = (
     "governance",
     "livefeed",
     "optionchain",
+    "scalp_v4",
     "scalp",
     "volume",
     "flow",

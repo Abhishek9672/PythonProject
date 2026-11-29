@@ -879,8 +879,11 @@ def detect_tick_reversal(
     price: float,
     flow_pub: Optional[Dict[str, Any]] = None,
     vwap: Optional[float] = None,
+    in_good_profit: bool = False,
 ) -> Tuple[bool, List[str]]:
-    """Deterministic 2-of-3 microstructure reversal detector (runs in <0.05 ms on ticks, zero LLM)."""
+    """Deterministic microstructure reversal detector (runs in <0.05 ms on ticks, zero LLM).
+    Item #12: Exits on 1-of-3 adverse signals when in good profit to protect gains, and requires
+    2-of-3 near breakeven/small loss to avoid getting shaken out by single-tick noise."""
     if not flow_pub and vwap is None:
         return False, []
     sg = int(pos.get("sg", 1))
@@ -899,7 +902,24 @@ def detect_tick_reversal(
     if use_vwap and pos.get("entry_on_vwap_side"):
         if sg * (price - float(use_vwap)) <= -2.5:
             flips.append("lost session VWAP")
-    return len(flips) >= 2, flips
+    needed = 1 if in_good_profit else 2
+    return len(flips) >= needed, flips
+
+
+def _momentum_supports_runner(pos: Dict[str, Any], flow_pub: Optional[Dict[str, Any]]) -> bool:
+    """True when order-book imbalance, 1m buyer flow, or minute re-score still strongly favours holding past target."""
+    if pos.get("let_winner_run"):
+        return True
+    if not flow_pub:
+        return False
+    sg = int(pos.get("sg", 1))
+    obi = flow_pub.get("obi")
+    if obi is not None and sg * float(obi) >= 0.12:
+        return True
+    b1 = ((flow_pub.get("windows") or {}).get("1m") or {}).get("buy_share")
+    if b1 is not None and ((sg > 0 and float(b1) >= 0.58) or (sg < 0 and float(b1) <= 0.42)):
+        return True
+    return False
 
 
 def manage_scalp_tick(
@@ -913,11 +933,12 @@ def manage_scalp_tick(
     flow_pub: Optional[Dict[str, Any]] = None,
     vwap: Optional[float] = None,
 ) -> Tuple[Optional[str], float, float]:
-    """Deterministic tick-by-tick position manager:
-    - Hard −₹2,000 net rupee stop (`rupee_stop`)
-    - Profit-only ₹2,000 trail armed ONLY once peak_net_rs >= +₹2,150 (`rupee_trail`, locks >= +₹150 net)
-    - 2-of-3 microstructure depth/flow/VWAP reversal (`exit_reversal`)
-    - 180s dead-money scratch when MFE < 0.35 * ATR and net P&L < 0 (`dead_money_scratch`)"""
+    """Deterministic tick-by-tick position manager (Items #7-#10, #12-#13, #16-#17):
+    1. Primary ATR/trailed price stop (`stop` / `trail_stop`) + aligned rupee hard backstop (`rupee_stop`).
+    2. `target` checked BEFORE `exit_reversal` (#16), converting into a `20%`-giveback runner when momentum agrees (#9).
+    3. 1R breakeven+costs lock & 1.2xATR Chandelier stop (#8) + 1xATR scaled tiered profit trail (40%->30%->20%) (#7).
+    4. Profit-dependent reversal exit (1-of-3 when in good profit, 2-of-3 near breakeven) (#12).
+    5. 180s dead-money scratch & profitable-runner time extension (#10)."""
     sg = int(pos["sg"])
     pts = sg * (price - float(pos["entry"]))
     pos["mfe_pts"] = max(float(pos.get("mfe_pts", 0.0)), pts)
@@ -934,29 +955,78 @@ def manage_scalp_tick(
     net_rs = round(opt_pts * lot * int(pos["lots"]), 0)
     peak_rs = max(float(pos.get("peak_net_rs", -1e9)), net_rs)
     pos["peak_net_rs"] = peak_rs
+    peak_opt = max(float(pos.get("peak_opt_pts", -1e9)), opt_pts)
+    pos["peak_opt_pts"] = peak_opt
 
     max_loss_rs = float(PROD_SCALP_CONFIG["max_position_loss_rs"])
+    # Item #17: ATR stop is primary; rupee backstop scales cleanly with planned `risk_rs` when multi-lot
+    planned_risk_rs = float(pos.get("risk_rs") or 0.0)
+    hard_loss_cap_rs = max(max_loss_rs, round(planned_risk_rs * 1.15, 0)) if planned_risk_rs > 0 else max_loss_rs
     trail_arm_rs = float(PROD_SCALP_CONFIG["trail_arm_net_rs"])
     trail_step_rs = float(PROD_SCALP_CONFIG["trail_step_rs"])
+    atr_pts = float(pos.get("atr_pts") or 0.0)
+    use_d_eff = float(pos.get("delta", delta))
+    be_buf = float(pos["cost"]) / max(use_d_eff, 0.25) + 0.5
 
     if trail and peak_rs >= trail_arm_rs:
         pos["trailed"] = True
         pos["rupee_trailed"] = True
 
+    # Item #8: Move to breakeven + costs at 1R (`stop_pts`) and follow with 1.2xATR trail
     if trail and pos.get("target_pts", 0) > 0:
         tgt_pts = float(pos["target_pts"])
-        use_d = float(pos.get("delta", delta))
-        be_buf = float(pos["cost"]) / max(use_d, 0.25) + 1.0
-        if pos["mfe_pts"] >= 0.65 * tgt_pts:
+        stop_r = abs(float(pos.get("stop_pts") or (float(pos["entry"]) - float(pos.get("init_stop", pos["stop"])))))
+        if atr_pts > 0 and stop_r > 0:
+            if pos["mfe_pts"] >= max(stop_r, be_buf):
+                lock_pts = (
+                    max(be_buf, pos["mfe_pts"] - 1.2 * atr_pts)
+                    if pos["mfe_pts"] >= max(1.5 * stop_r, be_buf + 1.2 * atr_pts)
+                    else be_buf
+                )
+                new_stop = round(float(pos["entry"]) + sg * lock_pts, 2)
+                if sg * (new_stop - float(pos["stop"])) > 0:
+                    pos["stop"] = new_stop
+                    pos["trailed"] = True
+        elif pos["mfe_pts"] >= 0.65 * tgt_pts:
             lock_pts = max(be_buf, pos["mfe_pts"] - 0.45 * tgt_pts) if pos["mfe_pts"] >= 0.75 * tgt_pts else be_buf
             new_stop = round(float(pos["entry"]) + sg * lock_pts, 2)
             if sg * (new_stop - float(pos["stop"])) > 0:
                 pos["stop"] = new_stop
                 pos["trailed"] = True
 
-    if net_rs <= -max_loss_rs:
+    # Item #7: Scaled 1xATR profit trail with tiered percentage giveback (40% -> 30% -> 20%)
+    atr_opt = max(0.5, use_d_eff * atr_pts) if atr_pts > 0 else 0.0
+    if trail and atr_pts > 0:
+        if pos["mfe_pts"] >= max(1.0 * atr_pts, be_buf + 0.4 * atr_pts) and peak_opt >= max(0.75, 0.35 * atr_opt):
+            pos["scaled_trailed"] = True
+            pos["trailed"] = True
+
+    # Item #16 & #9: Check primary stops & target BEFORE reversal/dead-money so same-tick target labels stay accurate!
+    if sg * (price - float(pos["stop"])) <= 0:
+        return ("trail_stop" if pos.get("trailed") and pts > 0 else "stop"), net_rs, opt_pts
+    if net_rs <= -hard_loss_cap_rs:
         return "rupee_stop", net_rs, opt_pts
-    if trail and peak_rs >= trail_arm_rs and net_rs <= (peak_rs - trail_step_rs):
+
+    if sg * (price - float(pos["target"])) >= 0 and not pos.get("target_trailed"):
+        if trail and atr_pts > 0 and _momentum_supports_runner(pos, flow_pub):
+            pos["target_trailed"] = True
+            pos["scaled_trailed"] = True
+            pos["trailed"] = True
+            tgt_lock = round(float(pos["entry"]) + sg * (0.75 * float(pos["target_pts"])), 2)
+            if sg * (tgt_lock - float(pos["stop"])) > 0:
+                pos["stop"] = tgt_lock
+        else:
+            return "target", net_rs, opt_pts
+
+    if trail and pos.get("scaled_trailed") and atr_opt > 0 and peak_opt > 0:
+        giveback = (
+            0.20
+            if (pos.get("target_trailed") or pos.get("time_extended") or peak_opt >= 3.5 * atr_opt)
+            else (0.30 if peak_opt >= 2.0 * atr_opt else 0.40)
+        )
+        if opt_pts <= max(0.15, peak_opt * (1.0 - giveback)):
+            return "profit_trail", net_rs, opt_pts
+    elif trail and peak_rs >= trail_arm_rs and net_rs <= (peak_rs - trail_step_rs):
         return "rupee_trail", net_rs, opt_pts
 
     held_sec = 0.0
@@ -966,24 +1036,28 @@ def manage_scalp_tick(
     except Exception:
         held_sec = 0.0
 
+    # Item #12: Profit-dependent reversal check (1-of-3 when in good profit, 2-of-3 near breakeven)
     if held_sec >= 20.0 and (flow_pub is not None or vwap is not None):
-        rev_hit, _ = detect_tick_reversal(pos, price, flow_pub=flow_pub, vwap=vwap)
+        good_profit = bool((atr_pts > 0 and opt_pts >= max(1.5, 0.5 * atr_opt)) or net_rs >= 600.0)
+        rev_hit, _ = detect_tick_reversal(pos, price, flow_pub=flow_pub, vwap=vwap, in_good_profit=good_profit)
         if rev_hit:
             return "exit_reversal", net_rs, opt_pts
 
-    atr_pts = float(pos.get("atr_pts") or 0.0)
     if realistic and atr_pts > 0 and held_sec >= float(PROD_SCALP_CONFIG["dead_money_sec"]):
         if pos["mfe_pts"] < float(PROD_SCALP_CONFIG["dead_money_min_atr_frac"]) * atr_pts and net_rs < 0:
             return "dead_money_scratch", net_rs, opt_pts
 
-    if sg * (price - float(pos["target"])) >= 0:
-        return "target", net_rs, opt_pts
-    if sg * (price - float(pos["stop"])) <= 0:
-        return ("trail_stop" if pos.get("trailed") and pts > 0 else "stop"), net_rs, opt_pts
-    if now.strftime("%Y-%m-%d %H:%M:%S") >= str(pos["exit_by"]):
-        return "time", net_rs, opt_pts
     if now.time() >= dtime(15, 25) and str(pos.get("entry_time", ""))[11:19] < "15:25:00":
         return "market closing", net_rs, opt_pts
+
+    # Item #10: Extend time limit while profitable and actively trailing (up to `hard_exit_by` cap)
+    now_s = now.strftime("%Y-%m-%d %H:%M:%S")
+    if now_s >= str(pos["exit_by"]):
+        hard_by = str(pos.get("hard_exit_by") or "")
+        if trail and pos.get("trailed") and net_rs > 0 and hard_by and now_s < hard_by:
+            pos["time_extended"] = True
+        else:
+            return "time", net_rs, opt_pts
     return None, net_rs, opt_pts
 
 
@@ -1228,19 +1302,31 @@ def s1_text(M: Dict[str, Any], R: Optional[Dict[str, Any]] = None) -> str:
     rp, st = M["report"], M["setup"]
     val = M.get("validation") or {}
     bias = rp.get("bias_audit") or {}
+    sbs = M.get("setups_by_side") or {}
+    ths = M.get("thr_sides") or {}
     lines = [
         f"SCALP 1-MIN  ({M['days']} days of 1-min history, {M['first']} .. {M['last']}, trained {M['trained']} in {M.get('secs', '?')}s)",
         f"setup     target {st['tx']} x ATR, stop {st['ts']} x ATR, max hold {st['hold']} min, "
         f"trade when expected >= {M['thr']:+.2f} option pts after costs ({M['cost_pts']} pts)",
-        f"purged WF purge {val.get('purge_bars', 30)} bars, embargo {val.get('embargo_days', 0)} session(s), "
-        f"{val.get('folds', '?')} folds | config {s1_config_fingerprint(M)}",
     ]
+    if sbs:
+        sc = sbs.get("CALL") or st
+        sp = sbs.get("PUT") or st
+        lines.append(
+            f"per-side  CALL {sc['tx']}x/{sc['ts']}x/{sc['hold']}m (thr {ths.get('CALL', M['thr']):+.2f}p) | "
+            f"PUT {sp['tx']}x/{sp['ts']}x/{sp['hold']}m (thr {ths.get('PUT', M['thr']):+.2f}p)"
+        )
+    lines.append(
+        f"purged WF purge {val.get('purge_bars', 30)} bars, embargo {val.get('embargo_days', 0)} session(s), "
+        f"{val.get('folds', '?')} folds | config {s1_config_fingerprint(M)}"
+    )
     for name, k in (("selection", "selection"), ("untouched", "holdout")):
         s = rp[k]
         if s.get("trades"):
             pf = f", PF {s['profit_factor']}" if "profit_factor" in s else ""
+            side_mix = f" [{s.get('calls', 0)} CALL / {s.get('puts', 0)} PUT]" if ("calls" in s or "puts" in s) else ""
             lines.append(
-                f"{name:<10}{s['days']} days: {s['trades']} trades ({s['per_day']}/day), win {s['win_pct']}%, "
+                f"{name:<10}{s['days']} days: {s['trades']} trades{side_mix} ({s['per_day']}/day), win {s['win_pct']}%, "
                 f"{s['avg_pts']:+.2f} pts/trade{pf}, Rs {s['rs_per_day']:+,.0f}/day per lot"
             )
         else:

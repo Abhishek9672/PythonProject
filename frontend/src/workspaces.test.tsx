@@ -230,7 +230,7 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
     expect(html).toContain("+₹18,450");
   });
 
-  it("renders TradeWorkspace, ContextFilterCard shadow/enforce badge, and live ₹2,000 trail gauge", () => {
+  it("renders TradeWorkspace, ContextFilterCard shadow/enforce badge, and scaled 1×ATR trail gauge", () => {
     const posUnarmed: ScalpPosition = {
       kind: "signal",
       side: "CALL",
@@ -243,11 +243,14 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
       premium: 145,
       used: 9425,
       risk_rs: 1400,
-      peak_net_rs: 1200,
+      atr_pts: 12,
+      delta: 0.5,
+      peak_net_rs: 260,
+      scaled_trailed: false,
       rupee_trailed: false,
-      nifty_pts: 20,
-      option_pts: 9.2,
-      rs: 600,
+      nifty_pts: 8,
+      option_pts: 4.0,
+      rs: 260,
     };
     const scalp: ScalpState = {
       status: "ready",
@@ -301,11 +304,11 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
     expect(wsHtml).toContain("Claude Code (Pro)");
     expect(wsHtml).toContain("Shadow A/B");
     expect(wsHtml).toContain("Stop −₹2,000");
-    expect(wsHtml).toContain("Trail arms +₹2,150");
+    expect(wsHtml).toContain("1×ATR Trail +₹400");
     expect(wsHtml).toContain("25120.00");
 
-    // Once peak_net_rs crosses +₹2,150 (e.g. +₹2,640), gauge locks >= +₹640 floor!
-    const posArmed: ScalpPosition = { ...posUnarmed, peak_net_rs: 2640, rupee_trailed: true, rs: 2400 };
+    // Once scaled 1xATR profit trail arms at +₹1,000 (>2x arm -> 30% giveback), gauge locks >= +₹700 floor!
+    const posArmed: ScalpPosition = { ...posUnarmed, peak_net_rs: 1000, scaled_trailed: true, rs: 880 };
     const ticketArmedHtml = renderToStaticMarkup(
       <ScalpTicket
         D={scalp}
@@ -323,7 +326,7 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
         scalpAct={async () => {}}
       />,
     );
-    expect(ticketArmedHtml).toContain("Locked ≥ +₹640");
+    expect(ticketArmedHtml).toContain("Locked ≥ +₹700");
 
     const enforceCard = renderToStaticMarkup(
       <ContextFilterCard context={{ ...scalp.context!, mode: "enforce" }} />,

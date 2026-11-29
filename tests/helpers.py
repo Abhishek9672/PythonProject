@@ -61,6 +61,7 @@ class Base(unittest.TestCase):
         b.load_instruments = lambda force=False: {"nifty_option_lot": 65}
         self._oq, self._nse = b.option_quote, b.DataFeed.nse_json
         self._feeds = b.NEWS_FEEDS
+        self._s1_rules = dict(b.S1_RULES)
         b._M5_SER.clear()
         b._M5_MODELS.clear()
         b._OC_COST.update(t=0.0, v=None)
@@ -76,6 +77,8 @@ class Base(unittest.TestCase):
         b.DataFeed.history = self._hist
         b.option_quote = self._oq
         b.DataFeed.nse_json = self._nse
+        b.S1_RULES.clear()
+        b.S1_RULES.update(self._s1_rules)
         b.fetch_news.__defaults__ = (self._feeds,) + b.fetch_news.__defaults__[1:]
         shutil.rmtree(self.tmp, ignore_errors=True)
 

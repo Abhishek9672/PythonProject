@@ -11,7 +11,7 @@ Paper trading with ₹1,00,000 by default. Live trading uses Angel One. Not inve
 ```
 (Or run in the foreground with `python nifty50_bot.py dashboard` / `python nifty50_bot.py`.) This opens `http://127.0.0.1:8050` and runs:
 - the **paper trading bot** (if the 9:05 AM auto-start already runs it, the dashboard attaches to and displays that instance instead of starting a duplicate),
-- the **1-minute institutional scalper (`s1-v3`)**: 68 causal microstructure & session-regime features, multi-target Ridge regression with monotone PAVA tail calibration, purged & embargoed walk-forward validation, Deflated Sharpe / PBO / block-bootstrap bias audit, 7-gate live execution protection, realistic bid/ask + gamma/theta + time-of-day slippage + partial/reject fill simulation, and 2-step confirmed manual paper orders,
+- the **1-minute institutional scalper (`s1-v4`)**: 76 causal microstructure, derivatives & session-regime features, side-conditioned per-regime Ridge + `FastHistGBDT` boosters with monotone PAVA tail calibration, wrong-way trend guards, independent CALL/PUT setups & EV thresholds, live-matching bracket outcome simulation (`1R` breakeven lock, `1×ATR` tiered profit trail, target runner, 1m re-scoring), purged & embargoed walk-forward validation, Deflated Sharpe / PBO / block-bootstrap bias audit, 7-gate live execution protection, live ATM option-bid MTM + realistic fill simulation, and 2-step confirmed manual paper orders,
 - the **5-minute intraday & 30-minute option advisor** (`NOW / NEXT / 30 MIN` probability cones, 8-factor checklist, HOLD/EXIT tracker), **overnight gap & carry** view, **candlestick patterns & support/resistance levels**, **global cross-asset matrix**, and **unified 6-hour financial wire**,
 - the **NSE option-chain & Black-Scholes Greeks engine** (every minute in market hours, seeded from the latest recorded close after hours): live ATM CE/PE bid-ask quotes, spreads, OI walls, Max Pain, PCR, ATM IV, skew, and exact `Δ, Γ, Θ/hr, ν` Greeks saved to `data/option_chain/`,
 - the **50-stock & derivatives money-flow recorder** (every 5 seconds in market hours, recorded to `data/flow/` for out-of-sample `flow-test` validation),
@@ -20,11 +20,11 @@ Paper trading with ₹1,00,000 by default. Live trading uses Angel One. Not inve
 
 <!-- AUTO-DOC:START -->
 ### Live Code & Validation Snapshot (Auto-Synced by `python nifty50_bot.py docs`)
-- **Scalper Version & Config Fingerprint**: `s1-v3` (`s1-v3:production:f8eb85e:fb2fc44609`) · Mode: `PAPER SIMULATION`
+- **Scalper Version & Config Fingerprint**: `s1-v4` (`s1-v4:production:d26340c:e4e42dd4c1`) · Mode: `PAPER SIMULATION`
 - **Modern Tech Stack**: `FastAPI` + `Pydantic v2` + `APScheduler` + `DuckDB/Parquet` + `React/TypeScript/Vite` (`Lightweight Charts` + `TanStack Query`) + `Docker/systemd`
-- **Causal 1m Inputs & Automated Tests**: `68` features · `293` unit & integration tests
-- **Purged Walk-Forward (`1209`d, Purge `30` bars, Embargo `1`d)**: Selection `328` tr (`+2.30p`, PF `1.19`) · Untouched Holdout `14` tr (`64.3%` win, **`+9.24p`**, **PF `3.73`**)
-- **Selection-Bias Audit (`49` trials)**: Deflated Sharpe `DSR = 0.424` · `PBO = 45.5%` · Holdout 95% Block-Bootstrap CI `[-4.83, 20.47]p` (`P(>0) = 0.895`)
+- **Causal 1m Inputs & Automated Tests**: `76` features · `299` unit & integration tests
+- **Purged Walk-Forward (`1209`d, Purge `45` bars, Embargo `1`d)**: Selection `180` tr (`+2.44p`, PF `1.46`) · Untouched Holdout `8` tr (`50.0%` win, **`-5.72p`**, **PF `0.29`**)
+- **Selection-Bias Audit (`193` trials)**: Deflated Sharpe `DSR = 0.0` · `PBO = 36.4%` · Holdout 95% Block-Bootstrap CI `[-14.04, 4.07]p` (`P(>0) = 0.155`)
 - **Canonical Full Specification**: [docs/SYSTEM_SPEC.md](docs/SYSTEM_SPEC.md)
 <!-- AUTO-DOC:END -->
 
@@ -37,8 +37,8 @@ The web UI (`web/dashboard.html`) uses auto-resizing Retina `<canvas>` charts (`
 5. **`📊 Quant & Research` (`#model`, Key `5`)**: Purged walk-forward & untouched holdout equity curve, DSR/PBO/bootstrap CI audit, regime breakdown, 5-min Brier skill, and the **quarantined research-only Practice telemetry**.
 6. **`🛡 Ops & Reconcile` (`#ops`, Key `6`)**: Measured 4-stage `p50 / p95 / p99` latency table (never hardcoded claims), `/health` feed staleness/error counters & worker lag, continuous drift monitor, cross-book portfolio risk table, and daily reconciliation report.
 
-## 1-Minute Scalper Governance, Realism & Risk (`s1-v3`)
-- **Purged & Embargoed Walk-Forward + Bias Correction**: `6` ATR bracket setups (`5–30 min` hold, `2.5–8.0× ATR` target, `1.5–4.5× ATR` stop) × `8` EV thresholds (`48` trials) are evaluated with `30` 1-minute bars (`>= max hold`) purged before each test fold plus a `1`-session embargo. Reports Bailey–López de Prado Deflated Sharpe Ratio (`DSR`), cross-fold `PBO`, and `600`-iteration day-block bootstrap 95% confidence intervals on the untouched 120-day holdout.
+## 1-Minute Scalper Governance, Realism & Risk (`s1-v4`)
+- **Purged & Embargoed Walk-Forward + Bias Correction**: `6` ATR bracket setups (`5–30 min` hold, `2.5–8.0× ATR` target, `1.5–4.5× ATR` stop) × `8` EV thresholds evaluated independently for `CALL` and `PUT` (`96` base grid trials) using live-matching exits (`simulate_live_bracket_outcomes`), with `45` 1-minute bars (`>= extended max hold`) purged before each test fold plus a `1`-session embargo. Reports Bailey–López de Prado Deflated Sharpe Ratio (`DSR`), cross-fold `PBO`, and `600`-iteration day-block bootstrap 95% confidence intervals on the untouched 120-day holdout.
 - **7-Gate Live Execution Stack** (`PROD_SCALP_CONFIG` in `niftybot/governance.py`):
   1. **Data-Feed Health Gate (`s1_feed_gate`)**: Blocks entries and shows a degraded banner if spot (`> 15s`) or live NSE option chain (`> 90s` or `404`/cached) is stale, naming the exact feed.
   2. **Continuous Drift Auto-Shadow (`DriftMonitor`)**: Compares live feature `|z|` shift, tail outlier rate, live-vs-model cost ratio, regime-mix TVD, and realized-vs-expected EV against `M["drift_ref"]`. Breaches automatically demote execution to `SHADOW (DRIFT)`.
@@ -49,7 +49,7 @@ The web UI (`web/dashboard.html`) uses auto-resizing Retina `<canvas>` charts (`
   7. **Microstructure Fill Simulation (`s1_sim_entry_fill`, `s1_sim_option_pnl`)**: Models ask-crossing entry, bid-crossing exit, U-shaped time-of-day slippage (`1.85×` open / `1.55×` close), latency adverse selection, extra stop-loss sweep slippage, partial fills on thin 1m volume, hard order rejections (`spread > 3.5p`), and second-order `Δ + 0.5·Γ·ΔS² + Θ·Δt` option pricing. Every trade records its `config_id` SHA-256 fingerprint, quality score, fill ratio, slippage, and spread in `data/scalp_paper_trades.csv`, while blocked candidates log to `data/scalp_blocked.csv`.
 
 ## Research-Only Practice Stream (Quarantined)
-The high-frequency `practice` stream (`trend` / `model` / `sniper` in `S1_PRACTICE`) has negative untouched expectancy after costs (e.g., `trend`: ~8–9 trades/day, `-1.65` option pts/trade) and is strictly **`research_only = True`**:
+The `practice` stream (`sniper` default; `trend` / `model` / `sniper` in `S1_PRACTICE`) runs with full realistic tick-by-tick parity (`realistic=True`, live `chain_pub`/`flow_pub`/`vwap`) and remains strictly **`research_only = True`**:
 - Quarantined off the Scalper Execution Desk into **Quant & Research (`#model`)**.
 - Excluded from `portfolio_exposure` execution totals and never allowed to influence sizing or live trade selection.
 
@@ -68,7 +68,7 @@ PythonProject/
     overnight.py          overnight gap & carry analysis
     livefeed.py           Angel One WebSocket (Nifty/BankNifty/VIX) -> 1s NSE -> Yahoo + RTT telemetry
     optionchain.py        NSE option chain, bid/ask spreads, OI ladder, Max Pain, BS Greeks
-    scalp.py              1-minute s1-v3 scalper: 68 features, purged WF, live engine & paper book
+    scalp.py, scalp_v4.py, scalp_engine.py   1-minute s1-v4 scalper: 76 features, GBDT + regime heads, live engine & paper book
     volume.py             15-heavyweight stock volume features + binary .fastcache loader
     flow.py               5-second 50-stock & option-writer money flow recorder + flow-test
     governance.py         PROD vs RESEARCH configs, feed/quote/quality/portfolio gates, drift shadow,
@@ -132,7 +132,7 @@ To run the live pre-trade **Claude Context Analyst** on your **Claude Pro / Max 
 | `python nifty50_bot.py history-volume --years 5` | Downloads 5-min or `--minutes 1` candles with volume for the 15 heaviest Nifty stocks into `data/history_vol/` |
 | `python nifty50_bot.py volume-test` | Tests on unseen days whether 15-stock price-volume inputs add proven edge (`--minutes 1` for 1m flow) |
 | `python nifty50_bot.py flow-test` | Tests recorded 5-second live money flow (`data/flow/`) once 15+ trading days are collected |
-| `python -m unittest discover -s tests -v` | Runs all **293** offline automated unit & integration tests |
+| `python -m unittest discover -s tests -v` | Runs all **299** offline automated unit & integration tests |
 
 ## Daily schedule (automatic on Mac)
 - **9:05 AM, Mon–Fri:** the bot starts by itself and runs the pre-market checks. On NSE holidays it exits; it uses NSE's official holiday list.

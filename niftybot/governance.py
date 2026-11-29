@@ -1186,6 +1186,7 @@ def s1_sim_entry_fill(side: str, requested_lots: int, spot_px: float, now: datet
         mid = 0.5 * (bid + ask)
         fill_prem = round(ask + tod_slip + delta * adv_pts, 2)
         entry_half_cost = round(fill_prem - mid, 2)
+        entry_strike = int(chain_pub["atm"])
         src = "live_bid_ask"
     else:
         mid = float(M5_OPTION_RULES["premium"])
@@ -1194,6 +1195,7 @@ def s1_sim_entry_fill(side: str, requested_lots: int, spot_px: float, now: datet
         filled_lots = requested_lots
         fill_prem = round(mid + 0.5 * spread + tod_slip + delta * adv_pts, 2)
         entry_half_cost = round(fill_prem - mid, 2)
+        entry_strike = None
         src = "model_microstructure"
 
     return {
@@ -1203,6 +1205,7 @@ def s1_sim_entry_fill(side: str, requested_lots: int, spot_px: float, now: datet
         "fill_ratio": round(filled_lots / max(requested_lots, 1), 2),
         "mid_entry": round(mid, 2),
         "fill_premium": fill_prem,
+        "entry_strike": entry_strike,
         "spread_pts": round(spread, 2),
         "entry_slip_pts": round(tod_slip + delta * adv_pts, 2),
         "entry_half_cost_pts": entry_half_cost,
@@ -1254,10 +1257,32 @@ def s1_sim_option_pnl(P: dict, spot_px: float, now: datetime, exit_reason: str |
     exit_half = round(0.5 * exit_sp + exit_slip, 2)
     lot = nifty_lot_size()
     prem_in = float(P.get("premium", M5_OPTION_RULES["premium"]))
-    prem_out = max(0.05, prem_in + theo_opt_change - entry_half - exit_half)
-    charges_pts = round(trade_costs("option", prem_in * lot, prem_out * lot) / lot, 2)
-    total_exec_cost = round(entry_half + exit_half + charges_pts, 2)
-    net_opt_pts = round(theo_opt_change - total_exec_cost, 2)
+
+    # Item #13: Use live ATM option bid directly when on the same strike so real theta & IV drops show up!
+    live_bid_used = False
+    if (
+        chain_pub
+        and chain_pub.get("atm")
+        and not chain_pub.get("cached")
+        and float(chain_pub.get("age_s") or 0.0) <= 75.0
+        and P.get("entry_strike") is not None
+        and int(P["entry_strike"]) == int(chain_pub["atm"])
+    ):
+        raw_bid = chain_pub.get(f"{leg}_bid")
+        if raw_bid is None and chain_pub.get(leg):
+            raw_bid = max(0.05, float(chain_pub[leg]) - 0.5 * exit_sp)
+        if raw_bid is not None and float(raw_bid) > 0:
+            prem_out = max(0.05, float(raw_bid) - exit_slip)
+            charges_pts = round(trade_costs("option", prem_in * lot, prem_out * lot) / lot, 2)
+            total_exec_cost = round(entry_half + exit_half + charges_pts, 2)
+            net_opt_pts = round((prem_out - prem_in) - charges_pts, 2)
+            live_bid_used = True
+
+    if not live_bid_used:
+        prem_out = max(0.05, prem_in + theo_opt_change - entry_half - exit_half)
+        charges_pts = round(trade_costs("option", prem_in * lot, prem_out * lot) / lot, 2)
+        total_exec_cost = round(entry_half + exit_half + charges_pts, 2)
+        net_opt_pts = round(theo_opt_change - total_exec_cost, 2)
     return {
         "nifty_pts": round(raw_dir_pts, 2),
         "theo_opt_pts": round(theo_opt_change, 2),
@@ -1265,4 +1290,5 @@ def s1_sim_option_pnl(P: dict, spot_px: float, now: datetime, exit_reason: str |
         "slippage_pts": round(float(P.get("entry_slip_pts", 0.0)) + exit_slip, 2),
         "option_pts": net_opt_pts,
         "exit_premium": round(prem_out, 2),
+        "mtm_source": "live_option_bid" if live_bid_used else "greeks_taylor",
     }

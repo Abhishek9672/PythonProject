@@ -36,6 +36,7 @@ from .governance import (
 )
 from .logs import log
 from .optionchain import OC_DIR, oc_read
+from .scalp_v4 import scalp_trade_breakdown
 from .sizing import nifty_lot_size
 from .state import State
 
@@ -646,6 +647,7 @@ def s1_reconcile(day: date | None = None) -> dict:
         paper_stats = {"trades": 0, "win_pct": None, "avg_win_pts": None, "avg_loss_pts": None, "trades_per_day": 0.0}
     out["paper_vs_backtest"] = {
         "paper": paper_stats,
+        "paper_breakdown": scalp_trade_breakdown(valid_exec),
         "backtest_holdout": {
             "trades": int(bt_hold.get("trades") or 0),
             "win_pct": bt_hold.get("win_pct"),

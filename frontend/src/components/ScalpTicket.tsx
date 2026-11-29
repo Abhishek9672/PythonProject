@@ -34,10 +34,22 @@ export function ScalpTicket({
   scalpAct,
 }: ScalpTicketProps) {
   const peakRs = P ? (P.peak_net_rs ?? P.rs) : 0;
-  const trailArmed = Boolean(P && (P.rupee_trailed || peakRs >= 2150));
-  const lockedFloorRs = trailArmed ? Math.round(peakRs - 2000) : -2000;
+  const stopCapRs = P ? Math.round(Math.max(2000, (P.risk_rs || 0) * 1.15)) : 2000;
+  const armRs = P
+    ? Math.round(Math.max(400, (P.atr_pts ?? 10) * (P.delta ?? 0.5) * 65 * Math.max(1, P.lots || 1)))
+    : 650;
+  const trailArmed = Boolean(P && (P.scaled_trailed || P.rupee_trailed || peakRs >= armRs));
+  const givebackRatio = peakRs >= armRs * 3 ? 0.2 : peakRs >= armRs * 2 ? 0.3 : 0.4;
+  const lockedFloorRs = P
+    ? P.profit_floor_opt != null
+      ? Math.round(P.profit_floor_opt * 65 * Math.max(1, P.lots || 1))
+      : trailArmed
+        ? Math.round(P.scaled_trailed || !P.rupee_trailed ? peakRs * (1 - givebackRatio) : peakRs - 2000)
+        : -stopCapRs
+    : -2000;
+  const gaugeSpan = Math.max(1000, stopCapRs + Math.max(armRs * 2, peakRs));
   const trailGaugePct = P
-    ? Math.min(100, Math.max(4, Math.round(((P.rs + 2000) / 4150) * 100)))
+    ? Math.min(100, Math.max(4, Math.round(((P.rs + stopCapRs) / gaugeSpan) * 100)))
     : 0;
 
   return (
@@ -178,7 +190,7 @@ export function ScalpTicket({
               </span>
             </div>
             <div className="mut" style={{ fontSize: 11.5, marginTop: 4 }}>
-              In {P.entry} → Target {P.target} / Stop {P.stop} {P.trailed ? "🔒" : ""} · til {P.exit_by.slice(11, 16)}
+              In {P.entry} → Target {P.target} / Stop {P.stop} {P.trailed ? "🔒" : ""}{P.target_runner ? " 🏃" : ""} · til {P.exit_by.slice(11, 16)}
             </div>
             <div style={{ marginTop: 8 }}>
               <div className="meter-track">
@@ -194,10 +206,10 @@ export function ScalpTicket({
                 style={{ display: "flex", justifyContent: "space-between", fontSize: 11, marginTop: 4 }}
                 className="mut"
               >
-                <span>Stop −₹2,000</span>
+                <span>Stop −₹{stopCapRs.toLocaleString("en-IN")}</span>
                 <span>Peak {fmtRs(peakRs)}</span>
                 <span className={trailArmed ? "up" : ""} style={{ fontWeight: trailArmed ? 700 : 500 }}>
-                  {trailArmed ? `Locked ≥ ${fmtRs(lockedFloorRs)}` : "Trail arms +₹2,150"}
+                  {trailArmed ? `Locked ≥ ${fmtRs(lockedFloorRs)}` : `1×ATR Trail +₹${armRs.toLocaleString("en-IN")}`}
                 </span>
               </div>
             </div>

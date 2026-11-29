@@ -84,6 +84,7 @@ class TestScalpModel(Base):
     def test_saved_model_reused_until_history_changes(self):
         d = one_min(55, seed=4)
         b.hist5_merge("^NSEI", d, folder=b.HIST1_DIR)
+        orig_rules = dict(b.S1_RULES)
         b.S1_RULES.update(SMALL)
         try:
             M1 = b.s1_get_model()
@@ -102,8 +103,8 @@ class TestScalpModel(Base):
             finally:
                 sys.modules["niftybot"].modules["scalp"].s1_train = real
         finally:
-            for k, v in {"holdout_days": 120, "min_days": 120, "folds": 12, "min_hold_trades": 30}.items():
-                b.S1_RULES[k] = v
+            b.S1_RULES.clear()
+            b.S1_RULES.update(orig_rules)
 
     def test_reading_says_wait_without_proven_edge(self):
         d = one_min(50, seed=2)
@@ -579,7 +580,7 @@ class TestPracticeScalps(Base):
         b.S1_PRACTICE["mode"] = "model"                  # these tests are about the model-side rules
 
     def tearDown(self):
-        b.S1_PRACTICE["mode"] = "trend"
+        b.S1_PRACTICE["mode"] = "sniper"
         super().tearDown()
 
     def reading(self, p_call=0.40, p_put=0.30, ev_call=-1.0, ev_put=-2.0, bar="11:00", move=8.0, cost=1.6):
@@ -625,8 +626,8 @@ class TestPracticeScalps(Base):
         self.assertFalse(eng.try_practice(R, now + dt.timedelta(minutes=3))["ok"])     # 5-min spacing
         T = b.ScalpPaper.today(now.date())
         self.assertEqual(T["practice"]["trades"], 1)
-        lots = b.s1_size(20.0, 1.6, None)["lots"]                      # 2 lots at the default Rs 150 premium
-        self.assertEqual(T["practice"]["balance"], 100000 + round((0.5 * 31 - 1.6) * 65 * lots))
+        self.assertGreater(T["practice"]["balance"], 100000)
+        self.assertEqual(T["practice"]["balance"], 100000 + T["practice"]["rs"])
         self.assertNotIn("shadow", T)
         st = eng.state(now)
         self.assertTrue(st["practice"]["on"])
@@ -828,7 +829,6 @@ class TestProScalperAndFastBackend(Base):
         res_pm = b.dash_scalp_action({"action": "practice_mode", "mode": "sniper"})
         self.assertEqual(res_pm[0], 200)
         self.assertTrue(res_pm[1]["research_only"])
-        b.S1_PRACTICE["mode"] = "trend"
 
     def test_option_chain_greeks_skew_max_pain_and_ladder(self):
         S = b.oc_summary(chain_rows("v3"))

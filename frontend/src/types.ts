@@ -82,8 +82,8 @@ export interface ScalpReading {
   why?: string[];
   next1: { p_up: number; move_pts: number };
   sides: {
-    CALL: { p_win: number; ev: number; exp_nifty_pts: number };
-    PUT: { p_win: number; ev: number; exp_nifty_pts: number };
+    CALL: { p_win: number; ev: number; exp_nifty_pts: number; blocked_wrong_way?: boolean };
+    PUT: { p_win: number; ev: number; exp_nifty_pts: number; blocked_wrong_way?: boolean };
   };
   setup: {
     hold: number;
@@ -125,7 +125,12 @@ export interface ScalpPosition {
   used: number;
   risk_rs: number;
   trailed?: boolean;
+  scaled_trailed?: boolean;
+  target_runner?: boolean;
   rupee_trailed?: boolean;
+  profit_floor_opt?: number;
+  atr_pts?: number;
+  delta?: number;
   peak_net_rs?: number;
   fill_ratio?: number;
   mfe_pts?: number;
