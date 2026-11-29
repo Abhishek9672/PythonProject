@@ -145,11 +145,12 @@ class TestModernStackUpgrade(unittest.TestCase):
             st = sched.status()
             self.assertTrue(st["running"])
             self.assertEqual(st["engine"], "APScheduler")
-            self.assertEqual(st["job_count"], 6)
+            self.assertEqual(st["job_count"], 7)
             job_ids = {j["id"] for j in st["jobs"]}
             self.assertIn("bot_supervisor_watchdog", job_ids)
             self.assertIn("parquet_lakehouse_sync", job_ids)
             self.assertIn("december_holiday_calendar_reminder", job_ids)
+            self.assertIn("daily_nse_fii_dii_sync", job_ids)
         finally:
             sched.shutdown()
 

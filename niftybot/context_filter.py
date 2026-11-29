@@ -908,27 +908,31 @@ def detect_tick_reversal(
     if not flow_pub and vwap is None:
         return False, []
     sg = int(pos.get("sg", 1))
+    pos_tf_m = int(pos.get("tf_min") or 1)
     flips: List[str] = []
     fl = flow_pub or {}
     obi = fl.get("obi")
     if obi is not None:
         if (sg > 0 and float(obi) <= -0.18) or (sg < 0 and float(obi) >= 0.18):
             flips.append(f"futures depth flipped ({float(obi):+.2f})")
-    w1 = ((fl.get("windows") or {}).get("1m") or {})
-    b1 = w1.get("buy_share")
-    if b1 is not None:
-        if (sg > 0 and float(b1) <= 0.35) or (sg < 0 and float(b1) >= 0.65):
-            flips.append(f"1m cash flow dried up ({float(b1)*100:.0f}% buy)")
+    # Point 5: On 15m scalper, evaluate 5-minute cash flow (not noisy 1-minute cash flow)
+    win_key = "5m" if pos_tf_m >= 15 else "1m"
+    w_flow = ((fl.get("windows") or {}).get(win_key) or (fl.get("windows") or {}).get("1m") or {})
+    b_sh = w_flow.get("buy_share")
+    if b_sh is not None:
+        if (sg > 0 and float(b_sh) <= 0.35) or (sg < 0 and float(b_sh) >= 0.65):
+            flips.append(f"{win_key} cash flow dried up ({float(b_sh)*100:.0f}% buy)")
     use_vwap = vwap if vwap is not None else pos.get("entry_vwap")
+    vwap_tol = max(2.5, 0.25 * float(pos.get("atr_pts") or 10.0)) if pos_tf_m >= 15 else 2.5
     if use_vwap and pos.get("entry_on_vwap_side"):
-        if sg * (price - float(use_vwap)) <= -2.5:
+        if sg * (price - float(use_vwap)) <= -vwap_tol:
             flips.append("lost session VWAP")
     needed = 1 if in_good_profit else 2
     return len(flips) >= needed, flips
 
 
 def _momentum_supports_runner(pos: Dict[str, Any], flow_pub: Optional[Dict[str, Any]]) -> bool:
-    """True when order-book imbalance, 1m buyer flow, or minute re-score still strongly favours holding past target."""
+    """True when order-book imbalance, 1m/5m buyer flow, or minute re-score still strongly favours holding past target."""
     if pos.get("let_winner_run"):
         return True
     if not flow_pub:
@@ -937,8 +941,9 @@ def _momentum_supports_runner(pos: Dict[str, Any], flow_pub: Optional[Dict[str, 
     obi = flow_pub.get("obi")
     if obi is not None and sg * float(obi) >= 0.12:
         return True
-    b1 = ((flow_pub.get("windows") or {}).get("1m") or {}).get("buy_share")
-    if b1 is not None and ((sg > 0 and float(b1) >= 0.58) or (sg < 0 and float(b1) <= 0.42)):
+    win_k = "5m" if int(pos.get("tf_min") or 1) >= 15 else "1m"
+    b_sh = ((flow_pub.get("windows") or {}).get(win_k) or (flow_pub.get("windows") or {}).get("1m") or {}).get("buy_share")
+    if b_sh is not None and ((sg > 0 and float(b_sh) >= 0.58) or (sg < 0 and float(b_sh) <= 0.42)):
         return True
     return False
 
@@ -1057,14 +1062,18 @@ def manage_scalp_tick(
     except Exception:
         held_sec = 0.0
 
-    # Item #12: Profit-dependent reversal check (1-of-3 when in good profit, 2-of-3 near breakeven)
-    if held_sec >= 20.0 and (flow_pub is not None or vwap is not None):
+    # Point 5: Scale reversal & dead-money scratch to active bar timeframe (2 bars = 30m dead-money & >=1 bar 5m-flow reversal on 15m)
+    pos_tf_m = int(pos.get("tf_min") or 1)
+    rev_min_sec = float(pos_tf_m * 60) if pos_tf_m >= 15 else 20.0
+    dead_min_sec = float(2 * pos_tf_m * 60) if pos_tf_m >= 15 else float(PROD_SCALP_CONFIG["dead_money_sec"])
+
+    if held_sec >= rev_min_sec and (flow_pub is not None or vwap is not None):
         good_profit = bool((atr_pts > 0 and opt_pts >= max(1.5, 0.5 * atr_opt)) or net_rs >= 600.0)
         rev_hit, _ = detect_tick_reversal(pos, price, flow_pub=flow_pub, vwap=vwap, in_good_profit=good_profit)
         if rev_hit:
             return "exit_reversal", net_rs, opt_pts
 
-    if realistic and atr_pts > 0 and held_sec >= float(PROD_SCALP_CONFIG["dead_money_sec"]):
+    if realistic and atr_pts > 0 and held_sec >= dead_min_sec:
         if pos["mfe_pts"] < float(PROD_SCALP_CONFIG["dead_money_min_atr_frac"]) * atr_pts and net_rs < 0:
             return "dead_money_scratch", net_rs, opt_pts
 
@@ -1334,12 +1343,21 @@ def s1_text(M: Dict[str, Any], R: Optional[Dict[str, Any]] = None) -> str:
         f"trade when expected >= {M['thr']:+.2f} option pts after costs ({M['cost_pts']} pts)",
     ]
     if sbs:
+        t_map = M.get("tradable_sides") or {"CALL": True, "PUT": True}
         sc = sbs.get("CALL") or st
         sp = sbs.get("PUT") or st
-        lines.append(
-            f"per-side  CALL {sc['tx']}x/{sc['ts']}x/{sc['hold']}m (thr {ths.get('CALL', M['thr']):+.2f}p) | "
-            f"PUT {sp['tx']}x/{sp['ts']}x/{sp['hold']}m (thr {ths.get('PUT', M['thr']):+.2f}p)"
+        u_lbl = "bars" if int(M.get("tf_min", 1)) > 1 else "m"
+        c_desc = (
+            f"CALL {sc['tx']}x/{sc['ts']}x/{sc['hold']}{u_lbl} (thr {ths.get('CALL', M['thr']):+.2f}p)"
+            if t_map.get("CALL", True)
+            else "CALL no tradable setup"
         )
+        p_desc = (
+            f"PUT {sp['tx']}x/{sp['ts']}x/{sp['hold']}{u_lbl} (thr {ths.get('PUT', M['thr']):+.2f}p)"
+            if t_map.get("PUT", True)
+            else "PUT no tradable setup"
+        )
+        lines.append(f"per-side  {c_desc} | {p_desc}")
     lines.append(
         f"purged WF purge {val.get('purge_bars', 30)} bars, embargo {val.get('embargo_days', 0)} session(s), "
         f"{val.get('folds', '?')} folds | config {s1_config_fingerprint(M)}"

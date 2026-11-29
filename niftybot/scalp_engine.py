@@ -86,6 +86,7 @@ from .scalp_pipeline import (
     check_scalp_event_gate,
     check_session_and_expiry_window,
     ensure_fii_dii_history,
+    fetch_and_append_nse_fii_dii,
     s1_resample_ohlcv,
 )
 from .scalp_v4 import (
@@ -277,7 +278,7 @@ class ScalpPaper:
         self.pos = {"kind": kind, "side": side, "sg": sg, "entry_time": entry_ts,
                     "entry": R["price"], "target": round(R["price"] + sg * st["target_pts"], 2),
                     "stop": init_stop, "init_stop": init_stop, "target_pts": st["target_pts"], "stop_pts": st["stop_pts"],
-                    "atr_pts": float(R.get("atr_pts") or 0.0),
+                    "atr_pts": float(R.get("atr_pts") or 0.0), "tf_min": int(R.get("tf_min") or 1),
                     "entry_vwap": entry_vwap, "entry_on_vwap_side": on_vwap_side,
                     "exit_by": exit_dt.strftime("%Y-%m-%d %H:%M:%S"),
                     "hard_exit_by": hard_dt.strftime("%Y-%m-%d %H:%M:%S"),
@@ -624,7 +625,9 @@ class ScalpEngine:
     def train(self, force: bool = False):
         try:
             ensure_fii_dii_history()
-            self.status = "training the 1-minute model..."
+            if self.feed is not None:
+                fetch_and_append_nse_fii_dii(feed=self.feed)
+            self.status = f"training the {s1_public(self.M).get('tf', '15m')} model..."
             self.publish(self.state())
             self.M = s1_get_model(force, progress=lambda s: (setattr(self, "status", s), self.publish(self.state())))
             self.status = "ready" if self.M.get("ok") else "; ".join(

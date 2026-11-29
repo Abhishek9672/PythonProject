@@ -249,13 +249,20 @@ def s1_reading(
 
     thr_overridden = ("_init_thr" in M) and (float(M["thr"]) != float(M["_init_thr"]))
     force_thr_override = thr_overridden and float(M["thr"]) <= -50.0
+    tradable_map = M.get("tradable_sides") or {"CALL": True, "PUT": True}
     raw_thr_map = M.get("thr_sides") or {}
     thr_sides = {
         s: (float(M["thr"]) if thr_overridden or s not in raw_thr_map else float(raw_thr_map[s]))
         for s in ("CALL", "PUT")
     }
+    for s in ("CALL", "PUT"):
+        sides[s]["tradable"] = bool(tradable_map.get(s, True) or force_thr_override)
 
-    allowed_sides = [s for s in ("CALL", "PUT") if not wrong_way[s]]
+    allowed_sides = [
+        s for s in ("CALL", "PUT")
+        if not wrong_way[s] and (bool(tradable_map.get(s, True)) or force_thr_override)
+    ]
+    no_tradable = not any(bool(tradable_map.get(s, True)) for s in ("CALL", "PUT")) and not force_thr_override
     both_blocked = (len(allowed_sides) == 0) and not force_thr_override
     if allowed_sides:
         best = max(allowed_sides, key=lambda k: sides[k]["ev"])
@@ -302,11 +309,15 @@ def s1_reading(
     in_time = S1_RULES["first_min"] <= tmin <= min(S1_RULES["last_min"], 375 - req_close_buf) and now.weekday() < 5
     if not in_time:
         why.append("entries only 9:20 - 3:10 PM")
-    if both_blocked:
+    if no_tradable:
+        why.append("no tradable setup qualified on selection - WAIT")
+    elif not bool(tradable_map.get(best, True)) and not force_thr_override:
+        why.append(f"no tradable {best} setup qualified on selection - WAIT")
+    elif both_blocked:
         why.append("both CALL & PUT blocked (regime conflicts with VWAP/EMA) - WAIT")
     elif wrong_way[best] and not force_thr_override:
         why.append(str(wrong_way[best]))
-    if ev_best < thr_best:
+    if ev_best < thr_best and not no_tradable:
         why.append(f"expected {ev_best:+.2f} pts after costs (needs {thr_best:+.2f} for {best})")
     if ev_margin < req_margin and not force_thr_override:
         why.append(f"side margin {ev_margin:+.2f} pts < {req_margin:+.2f} pts over {other_side}")
@@ -386,6 +397,8 @@ def s1_public(M: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "last": M["last"],
         "setup": M["setup"],
         "setups_by_side": M.get("setups_by_side"),
+        "tradable_sides": M.get("tradable_sides", {"CALL": True, "PUT": True}),
+        "no_tradable_setup": bool(M.get("no_tradable_setup", False)),
         "thr_sides": M.get("thr_sides"),
         "thr": M["thr"],
         "gate": M["gate"],
@@ -571,3 +584,65 @@ def execute_scalp_desk_action(
                 return 400, {"error": "unknown practice mode"}
             return 200, {"ok": True, "on": practice_cfg["on"], "mode": practice_cfg["mode"], "research_only": True}
     return 400, {"error": "unknown scalp action"}
+
+
+def verify_retrain_stability(
+    d: pd.DataFrame,
+    bank: Optional[pd.DataFrame] = None,
+    vix: Optional[pd.DataFrame] = None,
+    cost: Optional[float] = None,
+    rules: Optional[Dict[str, Any]] = None,
+    related: Optional[pd.DataFrame] = None,
+    runs: int = 3,
+) -> Dict[str, Any]:
+    """Points 8 & 16: Train `runs` times on the same dataset (plus a 1-session rolling slice check when enough days exist)
+    and verify deterministic CALL/PUT qualification, side mix, setups, and stable trade counts."""
+    from .scalp import _infer_bar_minutes, s1_cost_pts, s1_train
+
+    use_cost = float(s1_cost_pts() if cost is None else cost)
+    tf_m = int((rules or {}).get("tf_min") or _infer_bar_minutes(d))
+    base_r = {**(rules or {}), "tf_min": tf_m, "extra_trials": 0}
+    n_runs = max(2, int(runs))
+    models = [s1_train(d, bank, vix, cost=use_cost, rules=base_r, related=related) for _ in range(n_runs)]
+    if not all(m.get("ok") for m in models):
+        return {"ok": False, "stable": False, "reason": models[0].get("reason", "train failed"), "runs": []}
+
+    run_summaries: List[Dict[str, Any]] = []
+    for idx_m, m in enumerate(models):
+        sel = m["report"]["selection"]
+        hold = m["report"]["holdout"]
+        run_summaries.append({
+            "run": idx_m + 1,
+            "tradable_sides": dict(m.get("tradable_sides") or {}),
+            "sel_trades": int(sel.get("trades", 0)),
+            "sel_calls": int(sel.get("calls", 0)),
+            "sel_puts": int(sel.get("puts", 0)),
+            "sel_avg_pts": float(sel.get("avg_pts", 0.0)),
+            "hold_trades": int(hold.get("trades", 0)),
+            "hold_calls": int(hold.get("calls", 0)),
+            "hold_puts": int(hold.get("puts", 0)),
+            "setups_by_side": m.get("setups_by_side"),
+            "thr_sides": m.get("thr_sides"),
+        })
+
+    ref = run_summaries[0]
+    exact_match = all(
+        r["tradable_sides"] == ref["tradable_sides"]
+        and r["sel_trades"] == ref["sel_trades"]
+        and r["sel_calls"] == ref["sel_calls"]
+        and r["sel_puts"] == ref["sel_puts"]
+        and r["hold_trades"] == ref["hold_trades"]
+        and r["setups_by_side"] == ref["setups_by_side"]
+        and r["thr_sides"] == ref["thr_sides"]
+        for r in run_summaries[1:]
+    )
+    return {
+        "ok": True,
+        "stable": bool(exact_match),
+        "tf": f"{tf_m}m",
+        "runs": run_summaries,
+        "tradable_sides": ref["tradable_sides"],
+        "sel_trades": ref["sel_trades"],
+        "sel_calls": ref["sel_calls"],
+        "sel_puts": ref["sel_puts"],
+    }

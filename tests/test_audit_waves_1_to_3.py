@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 import numpy as np
+import pandas as pd
 from tests.helpers import IST, ROOT, SMALL, Base, nse_stocks, one_min
 from tests.helpers import b as _raw_b
 
@@ -129,19 +130,32 @@ class TestAuditWavesOneToThree(Base):
             self.assertIn(sec, pub["sectors"])
 
     def test_wave2_room_to_target_day_context_fii_events_and_six_stage_pipeline(self) -> None:
-        # Point 10: Room-to-target measures up to max(1R, trail_arm_pts, target_pts) — NOT just 1R!
-        # Here stop_pts=18 (1R=18p), Call Wall is 30p ahead (> 1R!), but target_pts=40p -> MUST block because 30p < 40p!
+        # Point 6: Loosened room gate blocks ONLY when a level sits strictly before `trail_arm_pts`,
+        # and emits a non-blocking warning (`warnings`) when a level sits between `trail_arm_pts` and `target_pts`!
         rm_blocked = b.check_room_to_target(
             "CALL",
             price=25070.0,
             stop_pts=18.0,
             target_pts=40.0,
             reading={"vwap": 25040.0, "orh": 25060.0, "atr_pts": 10.0},
-            chain_pub={"call_wall": 25100.0, "cached": False},
+            chain_pub={"call_wall": 25082.0, "cached": False},  # 12p ahead < 18p trail-arm -> MUST block!
             prev_day_hl=(25200.0, 24900.0),
         )
         self.assertFalse(rm_blocked["ok"])
         self.assertEqual(rm_blocked["obstacles"][0]["name"], "Max Call-OI Wall")
+
+        rm_warn_only = b.check_room_to_target(
+            "CALL",
+            price=25070.0,
+            stop_pts=18.0,
+            target_pts=40.0,
+            reading={"vwap": 25040.0, "orh": 25060.0, "atr_pts": 10.0},
+            chain_pub={"call_wall": 25100.0, "cached": False},  # 30p ahead: between 18p trail-arm & 40p target -> WARN ONLY!
+            prev_day_hl=(25200.0, 24900.0),
+        )
+        self.assertTrue(rm_warn_only["ok"])
+        self.assertEqual(len(rm_warn_only["obstacles"]), 0)
+        self.assertEqual(rm_warn_only["warnings"][0]["name"], "Max Call-OI Wall")
 
         rm_clear = b.check_room_to_target(
             "CALL",
@@ -153,13 +167,16 @@ class TestAuditWavesOneToThree(Base):
             prev_day_hl=(25250.0, 24900.0),
         )
         self.assertTrue(rm_clear["ok"])
+        self.assertEqual(len(rm_clear["warnings"]), 0)
 
-        # Item #14: Session & 0-DTE afternoon window check
-        late_0dte = dt.datetime(2026, 11, 26, 14, 20, 0, tzinfo=IST)
-        tm_blk = b.check_session_and_expiry_window(
-            late_0dte, 15, chain_pub={"expiry": "26-Nov-2026", "expiry_today": True, "expiry_rolled_0dte": False}
-        )
+        # Point 7: Unified 14:00 IST 0-DTE cutoff across BOTH event gate AND session/expiry gate
+        cutoff_0dte = dt.datetime(2026, 11, 26, 14, 5, 0, tzinfo=IST)
+        oc_0dte = {"expiry": "26-Nov-2026", "expiry_today": True, "expiry_rolled_0dte": False}
+        tm_blk = b.check_session_and_expiry_window(cutoff_0dte, 15, chain_pub=oc_0dte)
+        ev_0dte = b.check_scalp_event_gate(cutoff_0dte, chain_pub=oc_0dte)
         self.assertFalse(tm_blk["ok"])
+        self.assertFalse(ev_0dte["ok"])
+        self.assertIn("14:00 IST", ev_0dte["reasons"][0])
 
         # Point 1: `ensure_fii_dii_history` deletes invented `dii == round(900 - 0.45 * fii, 2)` rows,
         # never fabricates rows from Nifty returns, and preserves real `nse` / `nsdl` rows with `source`!
@@ -380,3 +397,68 @@ class TestAuditWavesOneToThree(Base):
         st_unfrozen = eng.state(now_tr + dt.timedelta(minutes=11))
         self.assertEqual(st_unfrozen["spec_freeze"]["forward_trades"], 0)
         self.assertFalse((Path(ROOT) / "web" / "dashboard.html").exists())
+
+    def test_wave4_15m_setups_minute_features_scaled_exits_no_losing_fallback_fii_fetch_and_stability(self) -> None:
+        # Point 3 & 4: Separate 15m setup grid (2-8 bars, 1.5-3.5x ATR) & causal minute-scaled 15m features
+        self.assertEqual(b.s1_setups_for_tf(15), b.S1_SETUPS_15M)
+        self.assertTrue(all(2 <= h <= 8 and 1.5 <= tx <= 3.5 and 1.0 <= ts <= 2.0 for h, tx, ts in b.S1_SETUPS_15M))
+        d1 = one_min(65, seed=11, mom=0.45)
+        d15 = b.s1_resample_ohlcv(d1, 15)
+        assert d15 is not None
+        F15_full, ex15 = b.s1_features(d15)
+        F15_cut, _ = b.s1_features(d15.iloc[:400])
+        pd.testing.assert_frame_equal(F15_full.iloc[:395], F15_cut.iloc[:395])
+        self.assertTrue(set(ex15["regime"]) <= set(b.S1_REGIMES))
+
+        # Point 2 & 10: Random noise under realistic friction has zero losing-setup fallback (`no_tradable_setup=True`, 0 trades)
+        d_noise_15 = b.s1_resample_ohlcv(one_min(60, seed=42, mom=0.0), 15)
+        assert d_noise_15 is not None
+        M_noise = b.s1_train(d_noise_15, cost=12.0, rules={**SMALL, "tf_min": 15, "first_min": 15, "last_min": 345})
+        self.assertTrue(M_noise["ok"])
+        self.assertTrue(M_noise["no_tradable_setup"])
+        self.assertEqual(M_noise["report"]["selection"]["trades"], 0)
+        self.assertEqual(M_noise["report"]["holdout"]["trades"], 0)
+        R_noise = b.s1_reading(M_noise, d_noise_15.tail(200), now=d_noise_15.index[-2].to_pydatetime())
+        self.assertEqual(R_noise["signal"], "WAIT")
+        self.assertTrue(any("no tradable setup" in w for w in R_noise["why"]))
+
+        # Point 8 & 16: Retrain stability test — multiple retrains on the same data produce identical side mix & trade counts
+        stab = b.verify_retrain_stability(
+            d15, cost=2.0, rules={**SMALL, "tf_min": 15, "first_min": 15, "last_min": 345}, runs=3
+        )
+        self.assertTrue(stab["ok"])
+        self.assertTrue(stab["stable"])
+        self.assertEqual(len(stab["runs"]), 3)
+        self.assertGreater(stab["sel_trades"], 0)
+
+        # Point 5: 15m tick exits wait 2 bars (30m = 1800s) for dead-money scratch and use 5m flow after >=15m
+        t_in = dt.datetime(2026, 11, 26, 10, 0, 0, tzinfo=IST)
+        pos_15m = {
+            "side": "CALL", "sg": 1, "entry": 25000.0, "stop": 24950.0, "init_stop": 24950.0,
+            "target": 25090.0, "target_pts": 90.0, "stop_pts": 50.0, "atr_pts": 35.0, "tf_min": 15,
+            "entry_time": "2026-11-26 10:00:00", "exit_by": "2026-11-26 11:00:00", "hard_exit_by": "2026-11-26 11:30:00",
+            "cost": 2.0, "delta": 0.5, "lots": 1, "premium": 150.0, "mfe_pts": 2.0, "mae_pts": -3.0,
+        }
+        # At +4 minutes (240s > 180s 1m dead-money!), 15m trade must NOT scratch early or trigger 1m reversal!
+        fl_noisy_1m = {"obi": -0.22, "windows": {"1m": {"buy_share": 0.20}, "5m": {"buy_share": 0.55}}}
+        r_early, _, _ = b.manage_scalp_tick(
+            dict(pos_15m), 24998.0, t_in + dt.timedelta(minutes=4), realistic=True, flow_pub=fl_noisy_1m
+        )
+        self.assertIsNone(r_early)
+        # At +31 minutes (> 2 bars = 30m) with flat MFE and underwater P&L, 2-bar dead-money scratch fires
+        r_dead, _, _ = b.manage_scalp_tick(
+            dict(pos_15m), 24998.0, t_in + dt.timedelta(minutes=31), realistic=True
+        )
+        self.assertEqual(r_dead, "dead_money_scratch")
+
+        # Point 13 & 14: Daily NSE FII/DII fetch appends & deduplicates by canonical date while staying information_only
+        fake_feed = types.SimpleNamespace(fii_dii=lambda: {"date": "27-Nov-2026", "fii": -1250.4, "dii": 1890.2, "source": "nse"})
+        r1 = b.fetch_and_append_nse_fii_dii(feed=fake_feed, path=b.FII_HISTORY)
+        r2 = b.fetch_and_append_nse_fii_dii(
+            feed=types.SimpleNamespace(fii_dii=lambda: {"date": "2026-11-27", "fii": -1250.4, "dii": 1890.2, "source": "nse"}),
+            path=b.FII_HISTORY,
+        )
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["added"], 1)
+        self.assertEqual(r2["added"], 0)  # duplicate date in ISO format deduplicated cleanly!
+        self.assertTrue(r1["information_only"])

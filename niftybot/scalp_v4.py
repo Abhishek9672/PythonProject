@@ -296,7 +296,9 @@ def simulate_live_bracket_outcomes(
     idx = d.index
     day = (idx.year * 10000 + idx.month * 100 + idx.day).to_numpy()
     tmin = (idx.hour * 60 + idx.minute).to_numpy() - (9 * 60 + 15)
-    eod_cut = 360.0 if (n >= 3 and float((idx[1] - idx[0]).total_seconds()) >= 720.0) else 370.0
+    is_15m = bool(n >= 3 and float((idx[1] - idx[0]).total_seconds()) >= 720.0)
+    eod_cut = 360.0 if is_15m else 370.0
+    dead_bar = 2 if is_15m else 3
 
     T = tx * atr_pts
     S = ts * atr_pts
@@ -377,12 +379,12 @@ def simulate_live_bracket_outcomes(
             done |= pulled_back
             valid = ~done & ~np.isnan(ck)
 
-        # 5) 3-minute dead-money scratch
-        if k == 3:
+        # 5) Dead-money scratch (Point 5: 2 bars = 30m on 15m candles; 3 bars = 3m on 1m candles)
+        if k == dead_bar:
             dead = valid & (mfe < 0.35 * atr_pts) & (cls_move < 0.0)
             if dead.any():
                 out[dead] = cls_move[dead]
-                dur[dead] = 3.0
+                dur[dead] = float(dead_bar)
                 done |= dead
                 valid = ~done & ~np.isnan(ck)
 
@@ -413,12 +415,16 @@ def load_historical_related_factors(idx: pd.DatetimeIndex, nifty_df: pd.DataFram
     out = pd.DataFrame(0.0, index=idx, columns=list(RELATED_FACTOR_FEATURES))
     if not len(idx):
         return out
+    tf_m = 15 if (len(idx) >= 3 and float((idx[1] - idx[0]).total_seconds()) >= 720.0) else (
+        5 if (len(idx) >= 3 and float((idx[1] - idx[0]).total_seconds()) >= 240.0) else 1
+    )
+    close_idx = idx + pd.Timedelta(minutes=tf_m - 1) if tf_m > 1 else idx
 
     # 1) 15-Heavyweight stock volume / buyer flow / VWAP breadth (`data/history_vol/`)
     try:
         from .volume import vol_basket, vol_features, vol_to_minutes
 
-        stocks_1m = vol_basket(1)
+        stocks_1m = vol_basket(1) if tf_m == 1 else {}
         if len(stocks_1m) >= 8:
             vf = vol_features(nifty_df, stocks_1m)
             mask = vf["v_ok"].reindex(idx).fillna(0.0) > 0
@@ -433,7 +439,13 @@ def load_historical_related_factors(idx: pd.DatetimeIndex, nifty_df: pd.DataFram
                 df5 = m5_clean_session(hist5_load("^NSEI"))
                 if df5 is not None and len(df5):
                     vf5 = vol_features(df5, stocks_5m)
-                    vm1 = vol_to_minutes(vf5[["v_flow1", "v_rvol1", "v_vwap_breadth", "v_ok"]], idx, bar=5)
+                    if tf_m >= 5:
+                        vf_rs = vf5[["v_flow1", "v_rvol1", "v_vwap_breadth", "v_ok"]].resample(
+                            f"{tf_m}min", closed="left", label="left"
+                        ).agg({"v_flow1": "mean", "v_rvol1": "mean", "v_vwap_breadth": "last", "v_ok": "max"})
+                        vm1 = vf_rs.reindex(idx).fillna(0.0)
+                    else:
+                        vm1 = vol_to_minutes(vf5[["v_flow1", "v_rvol1", "v_vwap_breadth", "v_ok"]], idx, bar=5)
                     mask = vm1["v_ok"] > 0
                     out.loc[mask, "mf_stk_buy"] = vm1.loc[mask, "v_flow1"]
                     out.loc[mask, "mf_rvol"] = vm1.loc[mask, "v_rvol1"]
@@ -474,11 +486,11 @@ def load_historical_related_factors(idx: pd.DatetimeIndex, nifty_df: pd.DataFram
                 oc_all = pd.concat(oc_parts).sort_index()
                 oc_all = oc_all[~oc_all.index.duplicated(keep="last")]
                 merged = pd.merge_asof(
-                    pd.DataFrame({"t": idx}),
+                    pd.DataFrame({"t": close_idx}),
                     oc_all.reset_index().rename(columns={"index": "t"}),
                     on="t",
                     direction="backward",
-                    tolerance=pd.Timedelta(minutes=5),
+                    tolerance=pd.Timedelta(minutes=max(5, tf_m)),
                 )
                 merged.index = idx
                 for col in ("oc_pcr_dev", "oc_oi_skew", "oc_iv_chg"):
@@ -514,11 +526,11 @@ def load_historical_related_factors(idx: pd.DatetimeIndex, nifty_df: pd.DataFram
                 fl_all = pd.concat(fl_parts).sort_index()
                 fl_all = fl_all[~fl_all.index.duplicated(keep="last")]
                 merged_f = pd.merge_asof(
-                    pd.DataFrame({"t": idx}),
+                    pd.DataFrame({"t": close_idx}),
                     fl_all.reset_index().rename(columns={"index": "t"}),
                     on="t",
                     direction="backward",
-                    tolerance=pd.Timedelta(minutes=3),
+                    tolerance=pd.Timedelta(minutes=max(3, tf_m)),
                 )
                 merged_f.index = idx
                 for col in ("mf_obi", "mf_fut_oi_chg"):
@@ -667,11 +679,22 @@ def s1_profit_side_select(
         sides[s]["live_cost_pts"] = round(cost_s, 2)
 
     excl = set(exclude or ())
-    allowed = [s for s in ev_live if not sides[s].get("blocked_wrong_way") and s not in excl]
+    tradable_map = (M or {}).get("tradable_sides") or {"CALL": True, "PUT": True}
+    force_thr_override = bool(M and "_init_thr" in M and float(M.get("thr", 0.0)) <= -50.0)
+    allowed = [
+        s for s in ev_live
+        if not sides[s].get("blocked_wrong_way")
+        and (bool(tradable_map.get(s, True)) or force_thr_override)
+        and s not in excl
+    ]
     reasons: List[str] = []
     if not allowed:
-        why_none = ("no executable CE/PE quote on either side" if excl and len(excl) >= len(ev_live)
-                    else "neither CALL nor PUT is allowed (against trend structure or no executable quote)")
+        if not any(bool(tradable_map.get(s, True)) for s in ("CALL", "PUT")) and not force_thr_override:
+            why_none = "no tradable setup qualified on historical selection"
+        elif excl and len(excl) >= len(ev_live):
+            why_none = "no executable CE/PE quote on either side"
+        else:
+            why_none = "neither CALL nor PUT is allowed (against trend structure, unqualified side, or no executable quote)"
         R["ev_live"] = ev_live.get(str(R.get("best")), float(R.get("ev_best", 0.0)))
         return {"side": R.get("best"), "ok": False, "ev_live_by_side": ev_live, "reasons": [why_none]}
 
@@ -790,7 +813,9 @@ def rescore_open_position(
         held_s = (now - et).total_seconds()
     except Exception:
         held_s = 0.0
-    if held_s < 45.0:
+    pos_tf_m = int(pos.get("tf_min") or 1)
+    min_rescore_s = float(pos_tf_m * 60) if pos_tf_m >= 15 else 45.0
+    if held_s < min_rescore_s:
         return None
 
     held_side = str(pos["side"])
@@ -873,7 +898,7 @@ def scalp_trade_breakdown(df: pd.DataFrame, target_review_trades: int = 200) -> 
     }
 
 
-def s1_mono_cal(pred: np.ndarray, actual: np.ndarray) -> Tuple[List[float], List[float]]:
+def s1_mono_cal(pred: np.ndarray, actual: np.ndarray, min_bin: int = 25) -> Tuple[List[float], List[float]]:
     """Monotone non-decreasing PAVA piecewise-linear calibrator with fine tail resolution."""
     if len(pred) < 60:
         m = float(np.mean(actual)) if len(actual) else 0.0
@@ -887,7 +912,7 @@ def s1_mono_cal(pred: np.ndarray, actual: np.ndarray) -> Tuple[List[float], List
     for i in range(len(edges) - 1):
         lo, hi = edges[i], edges[i + 1]
         sel = (pred >= lo) & (pred <= hi if i == len(edges) - 2 else pred < hi)
-        if sel.sum() >= 25:
+        if sel.sum() >= min_bin:
             xs.append(float(np.mean(pred[sel])))
             ys.append(float(np.mean(actual[sel])))
             ws.append(float(sel.sum()))
@@ -920,6 +945,11 @@ def s1_gate_text(ok: bool, hold: Dict[str, Any], sel: Dict[str, Any], R: Dict[st
             f"{hold['avg_pts']:+.2f} option pts/trade (win {hold['win_pct']}%, "
             f"DSR {dsr:.3f}, 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]p)"
         )
+    if bias.get("no_tradable_setup"):
+        return "no tradable setup qualified on selection (zero setups cleared positive EV & minimum trade count)"
+    min_sel_req = int(bias.get("min_sel_trades") or 0)
+    if min_sel_req and sel.get("trades", 0) < min_sel_req:
+        return f"too few trades in selection ({sel.get('trades', 0)}, need {min_sel_req}+)"
     if peeks > 1:
         return (
             f"no proven edge: historical holdout exhausted ({peeks} peeks) — only post-freeze forward paper trades "

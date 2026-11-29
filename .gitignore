@@ -13,6 +13,7 @@ backups_live/
 # Virtual environments, caches & Python bytecode
 .venv/
 venv/
+.uv-test-venv/
 __pycache__/
 *.py[cod]
 *$py.class

@@ -70,6 +70,20 @@ class TradingScheduler:
             id="december_holiday_calendar_reminder",
             replace_existing=True,
         )
+        self.scheduler.add_job(
+            self._sync_daily_nse_fii_dii,
+            trigger=CronTrigger(day_of_week="mon-fri", hour="18,19", minute=20, timezone=_cfg.IST),
+            id="daily_nse_fii_dii_sync",
+            replace_existing=True,
+        )
+
+    @staticmethod
+    def _sync_daily_nse_fii_dii() -> None:
+        from .scalp_pipeline import fetch_and_append_nse_fii_dii
+
+        res = fetch_and_append_nse_fii_dii()
+        if res.get("ok"):
+            log.info("Daily NSE FII/DII sync: %s (%d total real rows)", res.get("date"), res.get("rows", 0))
 
     @staticmethod
     def _check_december_holiday_calendar() -> None:

@@ -72,6 +72,8 @@ def compute_sector_breadth(rows: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
 
 FII_HISTORY_COLS: Tuple[str, ...] = ("date", "fii", "dii", "source")
 VALID_FII_SOURCES: Tuple[str, ...] = ("nse", "nsdl")
+ZERO_DTE_CUTOFF_TIME = dtime(14, 0)
+ZERO_DTE_CUTOFF_TMIN = 285.0  # 14:00 IST = 285 minutes after 09:15 IST open
 
 
 def _is_invented_fii_dii_row(fii_val: float, dii_val: float) -> bool:
@@ -135,16 +137,35 @@ def ensure_fii_dii_history(
         except Exception as exc:
             log.debug("Live NSE FII/DII fetch skipped during ensure_fii_dii_history: %s", exc)
 
-    seen_dates = {r["date"] for r in cleaned_records}
+    seen_dates: set[str] = set()
+    def _canon_date(ds: str) -> str:
+        for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%m-%Y"):
+            try:
+                return datetime.strptime(ds.strip(), fmt).strftime("%Y-%m-%d")
+            except ValueError:
+                continue
+        return ds.strip()
+
+    deduped_clean: List[Dict[str, Any]] = []
+    for r_c in cleaned_records:
+        cd = _canon_date(str(r_c["date"]))
+        if cd in seen_dates:
+            continue
+        seen_dates.add(cd)
+        deduped_clean.append({**r_c, "date": cd})
+    cleaned_records = deduped_clean
+
     for item in extra_inputs:
         src_i = str(item.get("source") or "").strip().lower()
-        d_i = str(item.get("date") or "").strip()
+        d_i = _canon_date(str(item.get("date") or ""))
         if src_i not in VALID_FII_SOURCES or not d_i or d_i in seen_dates:
             continue
         try:
             f_i = round(float(item["fii"]), 2)
             d_v = round(float(item["dii"]), 2)
         except (KeyError, TypeError, ValueError):
+            continue
+        if _is_invented_fii_dii_row(f_i, d_v):
             continue
         cleaned_records.append({"date": d_i, "fii": f_i, "dii": d_v, "source": src_i})
         seen_dates.add(d_i)
@@ -165,6 +186,51 @@ def ensure_fii_dii_history(
         out_df[cols].to_csv(tmp, index=False)
         os.replace(tmp, target)
     return target
+
+
+def fetch_and_append_nse_fii_dii(
+    feed: Any = None,
+    path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Point 13: Daily real NSE `/api/fiidiiTradeReact` fetch (`source='nse'`), deduplicating by canonical date
+    so real institutional FII/DII history builds up day-by-day without ever inventing synthetic numbers."""
+    target = path or _cfg.FII_HISTORY
+    before_ctx = read_fii_dii_context(path=target, validated=False)
+    before_n = int(before_ctx.get("rows") or 0)
+    use_feed = feed
+    if use_feed is None:
+        try:
+            from .data import DataFeed
+
+            use_feed = DataFeed()
+        except Exception as exc:
+            return {"ok": False, "rows": before_n, "added": 0, "error": str(exc)}
+    if not hasattr(use_feed, "fii_dii"):
+        return {"ok": False, "rows": before_n, "added": 0, "error": "feed has no fii_dii method"}
+    latest = use_feed.fii_dii()
+    if not isinstance(latest, dict) or not latest.get("date"):
+        return {"ok": False, "rows": before_n, "added": 0, "error": "NSE FII/DII endpoint unavailable"}
+    ensure_fii_dii_history(
+        path=target,
+        real_rows=[{
+            "date": latest["date"],
+            "fii": latest["fii"],
+            "dii": latest["dii"],
+            "source": str(latest.get("source") or "nse").lower(),
+        }],
+    )
+    after_ctx = read_fii_dii_context(path=target, validated=False)
+    after_n = int(after_ctx.get("rows") or 0)
+    return {
+        "ok": True,
+        "date": str(latest.get("date")),
+        "fii": float(latest["fii"]),
+        "dii": float(latest["dii"]),
+        "source": str(latest.get("source") or "nse").lower(),
+        "rows": after_n,
+        "added": max(0, after_n - before_n),
+        "information_only": True,
+    }
 
 
 def read_fii_dii_context(path: Optional[Path] = None, validated: bool = False) -> Dict[str, Any]:
@@ -257,11 +323,11 @@ def check_scalp_event_gate(
         except Exception:
             pass
 
-    # 3) 0-DTE expiry afternoon gamma/theta trap
+    # 3) 0-DTE expiry afternoon gamma/theta trap (Point 7: unified 14:00 IST cutoff across event, session & backtest)
     oc = chain_pub or {}
     if oc.get("expiry_today") and not oc.get("expiry_rolled_0dte"):
-        if now.time() >= dtime(14, 15):
-            reasons.append("0-DTE expiry after 14:15 IST without next-week roll (extreme pin/theta risk)")
+        if now.time() >= ZERO_DTE_CUTOFF_TIME:
+            reasons.append("0-DTE expiry after 14:00 IST without next-week roll (extreme pin/theta risk)")
         elif now.time() >= dtime(13, 30):
             warnings.append("0-DTE afternoon window (theta elevated, size 0.75x)")
             size_mult = min(size_mult, 0.75)
@@ -429,10 +495,10 @@ def check_room_to_target(
     prev_day_hl: Optional[Tuple[Optional[float], Optional[float]]] = None,
     target_pts: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Item #10: Measure room to BOTH the trail-arm point and the setup target (not just 1R), because a structural
-    level between 1R and the target still caps profit."""
+    """Point 6: Block entry ONLY if a structural level sits strictly before `trail_arm_pts`.
+    Levels sitting between `trail_arm_pts` and `target_pts` emit a non-blocking warning (`warnings`)."""
     if price <= 0 or stop_pts <= 0:
-        return {"ok": True, "obstacles": [], "nearest_pts": None, "required_pts": 0.0, "detail": "room clear"}
+        return {"ok": True, "obstacles": [], "warnings": [], "nearest_pts": None, "required_pts": 0.0, "detail": "room clear"}
 
     r = reading or {}
     oc = chain_pub or {}
@@ -444,82 +510,86 @@ def check_room_to_target(
     be_buf = cost_pts / delta + 0.5
     trail_arm_pts = max(one_r, 1.0 * atr_pts, be_buf + 0.4 * atr_pts)
     tgt_p = float(target_pts) if target_pts is not None else float((r.get("setup") or {}).get("target_pts") or 0.0)
-    req_room = max(trail_arm_pts, tgt_p) if tgt_p > 0 else trail_arm_pts
+    target_cap = max(trail_arm_pts, tgt_p) if tgt_p > 0 else trail_arm_pts
     min_gap = max(2.5, 0.18 * one_r)  # Levels closer than ~2.5p are being actively broken right now
     obstacles: List[Tuple[str, float, float]] = []
+    warn_levels: List[Tuple[str, float, float]] = []
 
-    def _check_ahead(label: str, lvl: Optional[float], min_dist: float = min_gap) -> None:
+    def _check_ahead(label: str, lvl: Optional[float], min_dist: float = min_gap, warn_to_target: bool = True) -> None:
         if lvl is None or not np.isfinite(float(lvl)):
             return
         lv = float(lvl)
         dist = (lv - price) if side == "CALL" else (price - lv)
-        if min_dist < dist < req_room:
+        if min_dist < dist < trail_arm_pts:
             obstacles.append((label, round(lv, 1), round(dist, 1)))
+        elif warn_to_target and trail_arm_pts <= dist < target_cap:
+            warn_levels.append((label, round(lv, 1), round(dist, 1)))
 
-    # 1) Session VWAP (outside mean-reverting RANGE), Opening Range (up to trail-arm), & OI Walls (up to target)
+    # 1) Session VWAP (outside mean-reverting RANGE), Opening Range (up to trail-arm), & OI Walls (warn between trail-arm & target)
     reg_now = str(r.get("regime") or "UP")
     if reg_now != "RANGE":
-        _check_ahead("Session VWAP", r.get("vwap"))
-    def _check_or(label: str, lvl: Optional[float]) -> None:
-        if lvl is None or not np.isfinite(float(lvl)):
-            return
-        lv = float(lvl)
-        dist = (lv - price) if side == "CALL" else (price - lv)
-        if min_gap < dist < trail_arm_pts:
-            obstacles.append((label, round(lv, 1), round(dist, 1)))
+        _check_ahead("Session VWAP", r.get("vwap"), warn_to_target=False)
 
     if side == "CALL":
-        _check_or("Opening Range High", r.get("orh"))
+        _check_ahead("Opening Range High", r.get("orh"), warn_to_target=False)
         if not oc.get("cached"):
-            _check_ahead("Max Call-OI Wall", oc.get("call_wall"))
+            _check_ahead("Max Call-OI Wall", oc.get("call_wall"), warn_to_target=True)
     else:
-        _check_or("Opening Range Low", r.get("orl"))
+        _check_ahead("Opening Range Low", r.get("orl"), warn_to_target=False)
         if not oc.get("cached"):
-            _check_ahead("Max Put-OI Wall", oc.get("put_wall"))
+            _check_ahead("Max Put-OI Wall", oc.get("put_wall"), warn_to_target=True)
 
     # 2) Established Day High / Day Low range boundary (in non-trending regimes when peak/trough formed >=10 bars ago)
     if len(b1) >= 20:
         prior_bars = b1[:-10]
         if side == "CALL" and reg_now != "UP":
             d_hi = max(float(x["h"]) for x in prior_bars if "h" in x)
-            _check_ahead("Day High", d_hi, min_dist=max(4.0, 0.25 * one_r))
+            _check_ahead("Day High", d_hi, min_dist=max(4.0, 0.25 * one_r), warn_to_target=True)
         elif side == "PUT" and reg_now != "DOWN":
             d_lo = min(float(x["l"]) for x in prior_bars if "l" in x)
-            _check_ahead("Day Low", d_lo, min_dist=max(4.0, 0.25 * one_r))
+            _check_ahead("Day Low", d_lo, min_dist=max(4.0, 0.25 * one_r), warn_to_target=True)
 
     # 3) Yesterday High / Low
     if prev_day_hl is not None:
         pd_h, pd_l = prev_day_hl
         if side == "CALL":
-            _check_ahead("Yesterday High", pd_h)
+            _check_ahead("Yesterday High", pd_h, warn_to_target=True)
         else:
-            _check_ahead("Yesterday Low", pd_l)
+            _check_ahead("Yesterday Low", pd_l, warn_to_target=True)
 
     obstacles.sort(key=lambda x: x[2])
+    warn_levels.sort(key=lambda x: x[2])
+    warn_dicts = [{"name": x[0], "level": x[1], "dist_pts": x[2]} for x in warn_levels]
     if obstacles:
         nm, lv, ds = obstacles[0]
-        zone = (
-            f"< 1R ({one_r:.1f}p)"
-            if ds < one_r
-            else f"< trail-arm ({trail_arm_pts:.1f}p)"
-            if ds < trail_arm_pts
-            else f"between 1R & target ({req_room:.1f}p)"
-        )
+        zone = f"< 1R ({one_r:.1f}p)" if ds < one_r else f"< trail-arm ({trail_arm_pts:.1f}p)"
         return {
             "ok": False,
             "obstacles": [{"name": x[0], "level": x[1], "dist_pts": x[2]} for x in obstacles],
+            "warnings": warn_dicts,
             "nearest_pts": ds,
-            "required_pts": round(req_room, 1),
+            "required_pts": round(trail_arm_pts, 1),
+            "target_pts": round(target_cap, 1),
             "trail_arm_pts": round(trail_arm_pts, 1),
             "detail": f"{nm} {lv:,.0f} sits {ds:.1f}p ahead ({zone})",
         }
+    if warn_levels:
+        w_nm, w_lv, w_ds = warn_levels[0]
+        detail_txt = (
+            f"Clear past trail-arm ({trail_arm_pts:.1f}p); note {w_nm} {w_lv:,.0f} at {w_ds:.1f}p "
+            f"(before {target_cap:.1f}p target)"
+        )
+    else:
+        detail_txt = f"Clear ≥ {target_cap:.1f}p ahead for {side}"
     return {
         "ok": True,
         "obstacles": [],
-        "nearest_pts": None,
-        "required_pts": round(req_room, 1),
+        "warnings": warn_dicts,
+        "nearest_pts": warn_levels[0][2] if warn_levels else None,
+        "required_pts": round(trail_arm_pts, 1),
+        "target_pts": round(target_cap, 1),
         "trail_arm_pts": round(trail_arm_pts, 1),
-        "detail": f"Clear ≥ {req_room:.1f}p (trail-arm/target) ahead for {side}",
+        "detail": detail_txt,
     }
 
 
@@ -552,8 +622,8 @@ def check_session_and_expiry_window(
                 break
             except ValueError:
                 continue
-    if (dte_days is not None and dte_days == 0 and not oc.get("expiry_rolled_0dte") and now.time() >= dtime(14, 0)) or (
-        bool(oc.get("expiry_today")) and not oc.get("expiry_rolled_0dte") and now.time() >= dtime(14, 0)
+    if (dte_days is not None and dte_days == 0 and not oc.get("expiry_rolled_0dte") and now.time() >= ZERO_DTE_CUTOFF_TIME) or (
+        bool(oc.get("expiry_today")) and not oc.get("expiry_rolled_0dte") and now.time() >= ZERO_DTE_CUTOFF_TIME
     ):
         reasons.append("0-DTE contract after 14:00 IST — roll to next expiry required")
 
@@ -606,7 +676,7 @@ def historical_backtest_gate_masks(
     # 1) Weekend, scheduled macro event (`events.csv`), & 0-DTE >= 14:00 IST gate
     hols = nse_holiday_dates()
     weekday_ok = np.array([dt_v.weekday() < 5 for dt_v in dates], dtype=bool)
-    not_0dte_late = ~((np.asarray(is_expiry, float) > 0.5) & (tmin >= 285.0))  # 14:00 IST = 285m after 09:15
+    not_0dte_late = ~((np.asarray(is_expiry, float) > 0.5) & (tmin >= ZERO_DTE_CUTOFF_TMIN))
     ev_ok = np.ones(n, dtype=bool)
     try:
         idx_ns = idx.asi8
@@ -657,31 +727,31 @@ def historical_backtest_gate_masks(
         return base_gate_ok & (mins_to_sq >= req_m)
 
     def _room_masks(tx: float, ts: float) -> Tuple[np.ndarray, np.ndarray]:
+        del tx  # Point 6: Only levels strictly before `trail_arm` block entry; levels between trail_arm and target warn!
         one_r = float(ts) * atr
         trail_arm = np.maximum(one_r, np.maximum(1.0 * atr, be_buf + 0.4 * atr))
-        req_room = np.maximum(trail_arm, float(tx) * atr)
         min_gap = np.maximum(2.5, 0.18 * one_r)
         min_day_gap = np.maximum(4.0, 0.25 * one_r)
 
-        def _obs_c(lvl: np.ndarray, mg: np.ndarray, cap: np.ndarray = req_room) -> np.ndarray:
+        def _obs_c(lvl: np.ndarray, mg: np.ndarray) -> np.ndarray:
             with np.errstate(invalid="ignore"):
                 dist = lvl - c
-                return np.isfinite(lvl) & (dist > mg) & (dist < cap)
+                return np.isfinite(lvl) & (dist > mg) & (dist < trail_arm)
 
-        def _obs_p(lvl: np.ndarray, mg: np.ndarray, cap: np.ndarray = req_room) -> np.ndarray:
+        def _obs_p(lvl: np.ndarray, mg: np.ndarray) -> np.ndarray:
             with np.errstate(invalid="ignore"):
                 dist = c - lvl
-                return np.isfinite(lvl) & (dist > mg) & (dist < cap)
+                return np.isfinite(lvl) & (dist > mg) & (dist < trail_arm)
 
         blk_c = (
             (_obs_c(vwap, min_gap) & not_range_reg)
-            | _obs_c(orh, min_gap, trail_arm)
+            | _obs_c(orh, min_gap)
             | _obs_c(pdh, min_gap)
             | (_obs_c(est_dhi, min_day_gap) & not_up_reg)
         )
         blk_p = (
             (_obs_p(vwap, min_gap) & not_range_reg)
-            | _obs_p(orl, min_gap, trail_arm)
+            | _obs_p(orl, min_gap)
             | _obs_p(pdl, min_gap)
             | (_obs_p(est_dlo, min_day_gap) & not_dn_reg)
         )
@@ -1020,13 +1090,27 @@ def s1_benchmark_timeframes(
     rules: Optional[Dict[str, Any]] = None,
     timeframes: Tuple[int, ...] = (1, 5, 15),
     progress: Optional[Callable[[str], None]] = None,
+    lock_choice: bool = False,
+    force_rerun: bool = False,
 ) -> Dict[str, Any]:
-    """Item #3 & #4: Compare 1m, 5m, and 15m decision-bar scalper models against the exact option cost hurdle."""
+    """Point 11: Compare 1m, 5m, and 15m decision-bar scalper models against the exact option cost hurdle.
+    Once `lock_choice=True` locks the production choice in `scalp_tf_benchmark.json`, returns the locked
+    record without re-running to cherry-pick a winner unless `force_rerun=True`."""
+    from .scalp_v4 import load_historical_related_factors
+
+    tf_out = getattr(_cfg, "S1_TF_BENCHMARK_FILE", _cfg.BASE_DIR / "scalp_tf_benchmark.json")
+    if rules is None and not force_rerun and tf_out.exists():
+        try:
+            cached_rep = json.loads(tf_out.read_text())
+            if isinstance(cached_rep, dict) and cached_rep.get("locked") is True:
+                return cached_rep
+        except Exception:
+            pass
+
     rows: List[Dict[str, Any]] = []
     base_rules = dict(S1_RULES)
     if rules:
         base_rules.update(rules)
-    # Never increment 1m holdout peek counter during offline timeframe research comparisons
     base_rules["extra_trials"] = 0
 
     for tf in timeframes:
@@ -1038,10 +1122,12 @@ def s1_benchmark_timeframes(
         assert d_tf is not None
         bar_atr = float((d_tf["High"] - d_tf["Low"]).median()) if len(d_tf) else 0.0
         tf_rules = dict(base_rules)
+        tf_rules["tf_min"] = int(tf)
         if tf > 1:
             tf_rules["first_min"] = max(5, tf)
             tf_rules["last_min"] = 345
-        m_tf = s1_train(d_tf, b_tf, v_tf, cost=cost, rules=tf_rules)
+        rel_tf = load_historical_related_factors(d_tf.index, d_tf) if rules is None else None
+        m_tf = s1_train(d_tf, b_tf, v_tf, cost=cost, rules=tf_rules, related=rel_tf)
         if not m_tf.get("ok"):
             rows.append({
                 "tf": f"{tf}m",
@@ -1058,6 +1144,7 @@ def s1_benchmark_timeframes(
             "tf": f"{tf}m",
             "ok": True,
             "days": m_tf["days"],
+            "tradable_sides": m_tf.get("tradable_sides"),
             "median_bar_range_pts": round(bar_atr, 2),
             "option_move_per_bar_pts": round(0.5 * bar_atr, 2),
             "cost_pts": round(cost, 2),
@@ -1077,16 +1164,16 @@ def s1_benchmark_timeframes(
             "gate_ok": bool(m_tf["gate"]["ok"]),
         })
 
-    best_ok = [r for r in rows if r.get("ok")]
-    rec_tf = max(best_ok, key=lambda r: float(r.get("hold_avg_pts", -999.0)))["tf"] if best_ok else "5m"
+    best_ok = [r for r in rows if r.get("ok") and int(r.get("sel_trades", 0)) > 0] or [r for r in rows if r.get("ok")]
+    rec_tf = max(best_ok, key=lambda r: float(r.get("hold_avg_pts", -999.0)))["tf"] if best_ok else "15m"
     out = {
         "generated_at": datetime.now(IST).strftime("%Y-%m-%d %H:%M"),
         "cost_pts": round(cost, 2),
         "recommended_tf": rec_tf,
+        "locked": bool(lock_choice),
         "rows": rows,
     }
     try:
-        tf_out = getattr(_cfg, "S1_TF_BENCHMARK_FILE", _cfg.BASE_DIR / "scalp_tf_benchmark.json")
         tf_out.parent.mkdir(parents=True, exist_ok=True)
         tf_out.write_text(json.dumps(out, indent=2))
     except Exception as exc:

@@ -103,6 +103,9 @@ def main():
     sc.add_argument("--retrain", action="store_true", help="train again (refused while spec is frozen unless --unfreeze)")
     sc.add_argument("--tf", choices=["1m", "5m", "15m"], default="15m", help="decision-bar timeframe (default: 15m)")
     sc.add_argument("--compare-tf", action="store_true", help="benchmark 1m vs 5m vs 15m decision bars against option costs")
+    sc.add_argument("--lock-tf", action="store_true", help="lock the production timeframe benchmark choice once")
+    sc.add_argument("--check-stability", action="store_true", help="run 3 retrains on the same data and verify identical side/trade stability")
+    sc.add_argument("--sync-fii", action="store_true", help="fetch latest real NSE FII/DII cash row into data/fii_dii_history.csv")
     sc.add_argument("--freeze", action="store_true", help="freeze active scalp specification for 200-trade forward test")
     sc.add_argument("--unfreeze", type=str, default=None, metavar="REASON",
                     help="explicitly unfreeze scalp spec and reset forward-test trade counter")
@@ -301,30 +304,59 @@ def main():
 
     elif args.cmd == "scalp":
         from .scalp import S1_DEFAULT_TF, s1_cost_pts, s1_history, s1_train
+        from .scalp_parity import verify_retrain_stability
         from .scalp_pipeline import (
             SpecFrozenError,
             ensure_fii_dii_history,
+            fetch_and_append_nse_fii_dii,
             freeze_scalp_spec,
             s1_benchmark_text,
             s1_benchmark_timeframes,
             s1_resample_ohlcv,
             unfreeze_scalp_spec,
         )
+        from .scalp_v4 import load_historical_related_factors
 
         ensure_fii_dii_history()
+        if getattr(args, "sync_fii", False):
+            fii_res = fetch_and_append_nse_fii_dii(feed=DataFeed())
+            print(f"FII/DII sync: {json.dumps(fii_res)}")
         if getattr(args, "unfreeze", None):
             uf = unfreeze_scalp_spec(reason=str(args.unfreeze))
             print(
                 f"SPEC UNFROZEN (reset #{uf['unfreeze_count']}): forward-test counter reset at {uf['unfrozen_at']} "
                 f"({uf['unfreeze_reason']})."
             )
+        if getattr(args, "check_stability", False):
+            tf_min_st = int(args.tf.rstrip("m"))
+            d_n = s1_resample_ohlcv(s1_history(YF["nifty"]), tf_min_st) if tf_min_st > 1 else s1_history(YF["nifty"])
+            d_b = s1_resample_ohlcv(s1_history(YF["banknifty"]), tf_min_st) if tf_min_st > 1 else s1_history(YF["banknifty"])
+            d_v = s1_resample_ohlcv(s1_history(YF["vix"]), tf_min_st) if tf_min_st > 1 else s1_history(YF["vix"])
+            if d_n is None or not len(d_n):
+                sys.exit("No 1-minute Nifty history found — run: python nifty50_bot.py history-1m")
+            rel_st = load_historical_related_factors(d_n.index, d_n)
+            st_rules = {
+                "tf_min": tf_min_st,
+                "first_min": max(5, tf_min_st) if tf_min_st > 1 else 5,
+                "last_min": 345 if tf_min_st >= 15 else 355,
+            }
+            stab = verify_retrain_stability(d_n, d_b, d_v, cost=s1_cost_pts(), rules=st_rules, related=rel_st, runs=3)
+            print(json.dumps(stab, indent=2, default=str))
+            if not stab.get("stable"):
+                sys.exit("STABILITY CHECK FAILED: retrain outputs differed across runs")
+            return
         if getattr(args, "compare_tf", False):
             d_n = s1_history(YF["nifty"])
             d_b = s1_history(YF["banknifty"])
             d_v = s1_history(YF["vix"])
             if d_n is None or not len(d_n):
                 sys.exit("No 1-minute Nifty history found — run: python nifty50_bot.py history-1m")
-            rep = s1_benchmark_timeframes(d_n, d_b, d_v, cost=s1_cost_pts(), progress=lambda m: print("  " + m))
+            rep = s1_benchmark_timeframes(
+                d_n, d_b, d_v, cost=s1_cost_pts(),
+                progress=lambda m: print("  " + m),
+                lock_choice=bool(getattr(args, "lock_tf", False)),
+                force_rerun=bool(getattr(args, "lock_tf", False)),
+            )
             print(s1_benchmark_text(rep))
         elif getattr(args, "tf", S1_DEFAULT_TF) != S1_DEFAULT_TF:
             tf_min = int(args.tf.rstrip("m"))
