@@ -99,8 +99,11 @@ def main():
     vt.add_argument("--minutes", type=int, choices=[1, 5], default=5,
                     help="1 = minute-by-minute money flow (needs history-volume --minutes 1)")
     sub.add_parser("flow-test", help="does the recorded live money flow predict the next 1 / 30 minutes?")
-    sc = sub.add_parser("scalp", help="1-minute scalp model: honest test report and the reading now")
+    sc = sub.add_parser("scalp", help="1-minute / 5-minute / 15-minute scalp model: honest test report and reading")
     sc.add_argument("--retrain", action="store_true", help="train again even if the saved model is current")
+    sc.add_argument("--tf", choices=["1m", "5m", "15m"], default="1m", help="decision-bar timeframe (1m, 5m, 15m)")
+    sc.add_argument("--compare-tf", action="store_true", help="benchmark 1m vs 5m vs 15m decision bars against option costs")
+    sc.add_argument("--freeze", action="store_true", help="freeze active scalp specification for 200-trade forward test")
     db = sub.add_parser("dashboard", help="FastAPI + React 4-Workspace Terminal: http://127.0.0.1:8050")
     db.add_argument("--host", default="127.0.0.1")
     db.add_argument("--port", type=int, default=8050)
@@ -295,18 +298,50 @@ def main():
               if R.get("ok") else "MONEY-FLOW TEST: " + R["reason"])
 
     elif args.cmd == "scalp":
-        print("Training / loading the 1-minute scalp model (first run on 5 years takes a few minutes)...")
-        M = s1_get_model(args.retrain, progress=lambda m: print("  " + m))
-        R = None
-        if M.get("ok"):
-            eng = ScalpEngine(DataFeed())
-            eng.M = M
-            eng.load_tails()
-            now = datetime.now(IST)
-            fr = eng.frames(now, forming=False)
-            if fr["nifty"] is not None and len(fr["nifty"]):
-                R = s1_reading(M, fr["nifty"].tail(375 * 4), fr["bank"], fr["vix"], now)
-        print(s1_text(M, R))
+        from .scalp import s1_cost_pts, s1_history, s1_train
+        from .scalp_pipeline import (
+            ensure_fii_dii_history,
+            freeze_scalp_spec,
+            s1_benchmark_text,
+            s1_benchmark_timeframes,
+            s1_resample_ohlcv,
+        )
+
+        ensure_fii_dii_history()
+        if getattr(args, "compare_tf", False):
+            d_n = s1_history(YF["nifty"])
+            d_b = s1_history(YF["banknifty"])
+            d_v = s1_history(YF["vix"])
+            if d_n is None or not len(d_n):
+                sys.exit("No 1-minute Nifty history found — run: python nifty50_bot.py history-1m")
+            rep = s1_benchmark_timeframes(d_n, d_b, d_v, cost=s1_cost_pts(), progress=lambda m: print("  " + m))
+            print(s1_benchmark_text(rep))
+        elif getattr(args, "tf", "1m") != "1m":
+            tf_min = int(args.tf.rstrip("m"))
+            print(f"Training & auditing {args.tf} decision-bar scalp model on 5-year history...")
+            d_n = s1_resample_ohlcv(s1_history(YF["nifty"]), tf_min)
+            d_b = s1_resample_ohlcv(s1_history(YF["banknifty"]), tf_min)
+            d_v = s1_resample_ohlcv(s1_history(YF["vix"]), tf_min)
+            if d_n is None or not len(d_n):
+                sys.exit("No 1-minute Nifty history found — run: python nifty50_bot.py history-1m")
+            M_tf = s1_train(d_n, d_b, d_v, cost=s1_cost_pts(), progress=lambda m: print("  " + m))
+            print(s1_text(M_tf).replace("SCALP 1-MIN", f"SCALP {args.tf.upper()}"))
+        else:
+            print("Training / loading the 1-minute scalp model (first run on 5 years takes a few minutes)...")
+            M = s1_get_model(args.retrain, progress=lambda m: print("  " + m))
+            R = None
+            if M.get("ok"):
+                eng = ScalpEngine(DataFeed())
+                eng.M = M
+                eng.load_tails()
+                now = datetime.now(IST)
+                fr = eng.frames(now, forming=False)
+                if fr["nifty"] is not None and len(fr["nifty"]):
+                    R = s1_reading(M, fr["nifty"].tail(375 * 4), fr["bank"], fr["vix"], now)
+            print(s1_text(M, R))
+            if getattr(args, "freeze", False) and M.get("ok"):
+                fz = freeze_scalp_spec(M)
+                print(f"\nSPEC FROZEN: {fz['version']} ({fz['spec_id']}) at {fz['frozen_since']} -> target {fz['target_trades']} forward trades.")
 
     elif args.cmd == "dashboard":
         from .api_server import run_fastapi_server

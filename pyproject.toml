@@ -69,6 +69,7 @@ files = [
     "niftybot/portfolio_risk.py",
     "niftybot/docgen.py",
     "niftybot/scalp_v4.py",
+    "niftybot/scalp_pipeline.py",
     "niftybot/watchdog.py",
     "niftybot/context_filter.py",
     "niftybot/schemas.py",
@@ -77,4 +78,5 @@ files = [
     "niftybot/api_server.py",
     "niftybot/worker_service.py",
     "tests/test_modern_stack.py",
+    "tests/test_audit_waves_1_to_3.py",
 ]

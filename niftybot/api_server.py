@@ -2,7 +2,7 @@
 
 Wraps the core trading, scalping, reconciliation, and health functions behind typed FastAPI
 routes, streams low-latency SSE frames (`/api/stream`), and serves the compiled React+TS+Vite
-4-workspace frontend (`frontend/dist`) with automatic fallback to `web/dashboard.html`."""
+4-workspace frontend (`frontend/dist/index.html`)."""
 from __future__ import annotations
 
 import argparse

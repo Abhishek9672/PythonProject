@@ -35,10 +35,10 @@ from .config import (
     IST,
     KILL_FILE,
     RISK_LOCK_FILE,
+    ROOT_DIR,
     SCALP_ENTRY_END,
     SCALP_ENTRY_START,
     TRADE_LOG,
-    WEB_DIR,
     YF,
     rebind,
     today_ist,
@@ -75,7 +75,12 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 # LOCAL DASHBOARD  (http://127.0.0.1:8050 - only this computer can open it)
 # ---------------------------------------------------------------------------
-DASH_HTML_FILE = WEB_DIR / "dashboard.html"
+DASH_HTML_FILE = ROOT_DIR / "frontend" / "dist" / "index.html"
+_FALLBACK_SPA_HTML = (
+    b"<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+    b"<title>NIFTY 50 Pro Terminal</title></head>"
+    b"<body><div id='root'>Run npm --prefix frontend run build</div></body></html>"
+)
 _DASH_START_T = time.time()
 _DASH = {"version": 0, "struct": None, "error": None, "status": "starting", "live": None, "next": None,
          "overnight": None, "overnight_error": None, "bot": None, "history": None, "stale": False,
@@ -98,11 +103,14 @@ _METRICS = {"sse_clients": 0, "scalp_ms": 0.0, "ticks": 0, "pushes": 0, "client_
 
 
 def _html_bytes(accept_gzip: bool = False) -> tuple[bytes, bool]:
-    """Serve dashboard.html from RAM, auto-reloading only when file mtime changes."""
-    st = DASH_HTML_FILE.stat()
-    if _HTML_CACHE["mtime"] != st.st_mtime_ns:
-        raw = DASH_HTML_FILE.read_bytes()
-        _HTML_CACHE.update(mtime=st.st_mtime_ns, raw=raw, gz=gzip.compress(raw, compresslevel=6))
+    """Serve compiled React SPA (`frontend/dist/index.html`) from RAM, auto-reloading when mtime changes."""
+    if DASH_HTML_FILE.exists():
+        st = DASH_HTML_FILE.stat()
+        if _HTML_CACHE["mtime"] != st.st_mtime_ns:
+            raw = DASH_HTML_FILE.read_bytes()
+            _HTML_CACHE.update(mtime=st.st_mtime_ns, raw=raw, gz=gzip.compress(raw, compresslevel=6))
+    elif _HTML_CACHE["mtime"] != -2:
+        _HTML_CACHE.update(mtime=-2, raw=_FALLBACK_SPA_HTML, gz=gzip.compress(_FALLBACK_SPA_HTML, compresslevel=6))
     if accept_gzip and _HTML_CACHE["gz"]:
         return _HTML_CACHE["gz"], True
     return _HTML_CACHE["raw"], False

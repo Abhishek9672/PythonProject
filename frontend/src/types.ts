@@ -302,6 +302,57 @@ export interface ContextAuditSummary {
   auto_demote: boolean;
 }
 
+export interface BackendDecisionSummary {
+  state: "BUY CALL" | "BUY PUT" | "WAIT";
+  reason: string;
+  trigger: string;
+}
+
+export interface PipelineStageItem {
+  num: number;
+  id: string;
+  label: string;
+  ok: boolean;
+  summary: string;
+}
+
+export interface SixStagePipeline {
+  ok: boolean;
+  blocked_stage?: string | null;
+  stages: PipelineStageItem[];
+}
+
+export interface DayContextData {
+  score: number;
+  bias: "CALL" | "PUT" | "NEUTRAL";
+  vix: number;
+  vix_regime: string;
+  size_mult: number;
+  fii_5d_cr: number;
+  dii_5d_cr: number;
+  notes: string[];
+  summary: string;
+}
+
+export interface SpecFreezeStatus {
+  frozen: boolean;
+  spec_matches: boolean;
+  spec_id: string;
+  version: string;
+  config_id: string;
+  frozen_since: string;
+  frozen_date: string;
+  days_elapsed: number;
+  target_trades: number;
+  forward_trades: number;
+  forward_exec_trades: number;
+  forward_calls: number;
+  forward_puts: number;
+  forward_net_rs: number;
+  progress_pct: number;
+  ready_for_review: boolean;
+}
+
 export interface ScalpState {
   status: string;
   open: boolean;
@@ -315,6 +366,10 @@ export interface ScalpState {
   signal: ScalpReading | null;
   live: ScalpReading | null;
   position: ScalpPosition | null;
+  decision?: BackendDecisionSummary;
+  pipeline?: SixStagePipeline;
+  day_context?: DayContextData;
+  spec_freeze?: SpecFreezeStatus;
   portfolio?: PortfolioExposure;
   ticket_gates?: ServerTicketGates;
   context?: ContextVerdict;

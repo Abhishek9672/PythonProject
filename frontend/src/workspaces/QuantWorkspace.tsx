@@ -75,6 +75,38 @@ export function QuantWorkspace({
           </span>
         </div>
         <div className="card-body tabular">
+          {D?.spec_freeze && (
+            <div className="pos-box" style={{ marginBottom: 12 }} data-testid="spec-freeze-card">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <strong style={{ fontSize: 12.5 }}>
+                  Forward-Test Gate ({D.spec_freeze.forward_trades} / {D.spec_freeze.target_trades} trades)
+                </strong>
+                <span className={`chip ${D.spec_freeze.frozen ? "ok" : "warn"}`}>
+                  {D.spec_freeze.frozen
+                    ? `Frozen since ${D.spec_freeze.frozen_date}`
+                    : "Spec modified"}
+                </span>
+              </div>
+              <div className="meter-track" style={{ marginTop: 8 }}>
+                <div
+                  className="meter-fill"
+                  style={{
+                    width: `${Math.max(3, D.spec_freeze.progress_pct)}%`,
+                    background: D.spec_freeze.ready_for_review ? "var(--up)" : "var(--accent)",
+                  }}
+                />
+              </div>
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, marginTop: 5 }} className="mut">
+                <span>
+                  {D.spec_freeze.version} · {D.spec_freeze.forward_calls}C / {D.spec_freeze.forward_puts}P
+                </span>
+                <span>
+                  {D.spec_freeze.days_elapsed}d elapsed · Net {fmtRs(D.spec_freeze.forward_net_rs)}
+                </span>
+              </div>
+            </div>
+          )}
+
           <div className="why-note" style={{ marginBottom: 12 }}>{M?.gate?.why || "Model not trained"}</div>
           {M?.report?.bias_audit && (
             <table className="wrap-table">

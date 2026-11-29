@@ -151,6 +151,30 @@ export function ScalpTicket({
 
         <ContextFilterCard context={D?.context} />
 
+        {/* Ordered 6-Stage Trade Pipeline Checklist (Items #12 & #51) */}
+        {D?.pipeline?.stages && D.pipeline.stages.length > 0 && (
+          <details className="details-popover tabular" open={Boolean(D?.open)} data-testid="six-stage-pipeline">
+            <summary>
+              <span>6-Stage Trade Pipeline</span>
+              <span className={D.pipeline.ok ? "up" : "mut"}>
+                {D.pipeline.stages.filter((s) => s.ok).length} / {D.pipeline.stages.length} passed
+              </span>
+            </summary>
+            <div className="details-popover-body">
+              {D.pipeline.stages.map((st) => (
+                <div key={st.id} className="popover-row" style={{ alignItems: "flex-start", gap: 8 }}>
+                  <span className={st.ok ? "up" : "warn"} style={{ fontWeight: 700, whiteSpace: "nowrap" }}>
+                    {st.ok ? "✓" : "✗"} {st.num}. {st.label}
+                  </span>
+                  <span className="mut" style={{ textAlign: "right", fontSize: 11.5 }}>
+                    {st.summary}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </details>
+        )}
+
         {/* Collapse noisy red ✗ gate chips when market is closed; show full grid during market hours */}
         {gates.sessionOk ? (
           <div className="gate-grid" id="ticketGates">

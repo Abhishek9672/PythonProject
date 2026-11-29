@@ -192,7 +192,21 @@ export function OptionsWorkspace({ D, S, gates, pos30Act }: OptionsWorkspaceProp
           <div className="why-note">
             <strong style={{ color: "var(--ink)" }}>50-Stock Cash &amp; Futures Flow:</strong>{" "}
             {D?.flow?.lean?.label || (D?.open ? "Standby" : "Market closed — resumes 09:15 IST")} · Breadth{" "}
-            {D?.flow?.adv ?? "—"} advancing / {D?.flow?.dec ?? "—"} declining
+            {D?.flow?.adv ?? "—"} advancing / {D?.flow?.dec ?? "—"} declining ·{" "}
+            <span>
+              OBI {D?.flow?.obi != null ? fmtSgn(Number(D.flow.obi), 2) : "—"}{" "}
+              <InfoTip text="Order-Book Imbalance (OBI): waiting buy vs sell quantity in Nifty futures (+0.15+ = buyers stacked, −0.15− = sellers stacked)." />
+            </span>
+            {D?.flow?.sectors && (
+              <div className="mut tabular" style={{ marginTop: 6, fontSize: 11.5 }}>
+                <strong>Sector Breadth:</strong>{" "}
+                Financials {D.flow.sectors.financials?.adv ?? 0}/{D.flow.sectors.financials?.total ?? 0} (
+                {D.flow.sectors.financials?.lean || "NEUTRAL"}) · IT {D.flow.sectors.it?.adv ?? 0}/
+                {D.flow.sectors.it?.total ?? 0} ({D.flow.sectors.it?.lean || "NEUTRAL"}) · Top-10 Heavyweights{" "}
+                {D.flow.sectors.top10?.adv ?? 0}/{D.flow.sectors.top10?.total ?? 0} (
+                {D.flow.sectors.top10?.lean || "NEUTRAL"})
+              </div>
+            )}
           </div>
         </div>
       </section>

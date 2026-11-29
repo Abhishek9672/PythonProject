@@ -37,6 +37,7 @@ MODULES = (
     "volume",
     "flow",
     "context_filter",
+    "scalp_pipeline",
     "portfolio_risk",
     "scalp_engine",
     "docgen",

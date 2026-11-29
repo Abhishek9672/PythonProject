@@ -227,12 +227,13 @@ class TestMasterChecklistItems1To32(Base):
         self.assertIn("paper", rec["paper_vs_backtest"])
         self.assertIn("backtest_holdout", rec["paper_vs_backtest"])
 
-        # Items 29-32: UI has sharedRiskBar, ticketGates, honest labels, and zero "inf " latency abbreviation
-        html = (ROOT / "web" / "dashboard.html").read_text()
-        self.assertIn('id="sharedRiskBar"', html)
-        self.assertIn('id="ticketGates"', html)
-        self.assertIn("Edge unproven", html)
-        self.assertNotIn(" · inf ", html)
+        # Items 29-32 & #47: React SPA has sharedRiskBar, ticketGates, honest labels, and legacy web/dashboard.html is retired
+        self.assertFalse((ROOT / "web" / "dashboard.html").exists(), "Legacy web/dashboard.html must be removed (#47)")
+        fe_src = "\n".join(p.read_text() for p in sorted((ROOT / "frontend" / "src").rglob("*.tsx")))
+        self.assertIn('id="sharedRiskBar"', fe_src)
+        self.assertIn('id="ticketGates"', fe_src)
+        self.assertIn("Shadow mode", fe_src)
+        self.assertNotIn(" · inf ", fe_src)
 
     def test_review_a1_to_a7_nonblocking_lock_reservations_backtest_holidays_stale_pos_watchdog_kill(self):
         import fcntl

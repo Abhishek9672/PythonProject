@@ -9,10 +9,12 @@
    per-exit-reason paper attribution (`scalp_trade_breakdown`)."""
 from __future__ import annotations
 
+import json
 import logging
-from datetime import datetime
+import os
+from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -528,11 +530,89 @@ def load_historical_related_factors(idx: pd.DatetimeIndex, nifty_df: pd.DataFram
     return out.replace([np.inf, -np.inf], 0.0).fillna(0.0)
 
 
+SPARSE_OC_FEATURES = ("oc_pcr_dev", "oc_oi_skew", "oc_iv_chg")
+SPARSE_FLOW_FEATURES = ("mf_obi", "mf_fut_oi_chg")
+
+
+def active_related_features(
+    min_recorded_days: int = 60,
+    oc_dir: Optional[Path] = None,
+    flow_dir: Optional[Path] = None,
+    related_df: Optional[pd.DataFrame] = None,
+) -> Tuple[List[str], List[str]]:
+    """Item #16: Keep sparse option-chain (`oc_*`) and order-book/flow (`mf_obi`, `mf_fut_oi_chg`) columns
+    OUT of the trained feature vector until `>= min_recorded_days` exist on disk (unless an explicit non-zero
+    `related_df` is supplied in controlled tests), preventing 99.8%-zero train vs non-zero live shift."""
+    use_oc = oc_dir if oc_dir is not None else (BASE_DIR / "option_chain")
+    use_fl = flow_dir if flow_dir is not None else (BASE_DIR / "flow")
+    oc_days = len(list(use_oc.glob("*.csv"))) if use_oc.exists() else 0
+    fl_days = len(list(use_fl.glob("*.csv"))) if use_fl.exists() else 0
+
+    def _has_coverage(cols: Tuple[str, ...], disk_days: int) -> bool:
+        if disk_days >= min_recorded_days:
+            return True
+        if related_df is not None:
+            present = [c for c in cols if c in related_df.columns]
+            if present:
+                nz_frac = float((related_df[present].abs().sum(axis=1) > 1e-8).mean())
+                if nz_frac >= 0.25:
+                    return True
+        return False
+
+    oc_ok = _has_coverage(SPARSE_OC_FEATURES, oc_days)
+    fl_ok = _has_coverage(SPARSE_FLOW_FEATURES, fl_days)
+    enabled: List[str] = ["mf_stk_buy", "mf_rvol", "mf_vwap_br"]
+    gated: List[str] = []
+    for c in SPARSE_FLOW_FEATURES:
+        (enabled if fl_ok else gated).append(c)
+    for c in SPARSE_OC_FEATURES:
+        (enabled if oc_ok else gated).append(c)
+    return enabled, gated
+
+
+def s1_option_ev(
+    exp_nifty_pts: Any,
+    atr_pts: Any,
+    hold_min: float,
+    cost_pts: float,
+    delta: float = 0.5,
+    is_expiry: Any = 0.0,
+    iv_chg: Any = 0.0,
+) -> Any:
+    """Item #10: Second-order option expected profit incorporating Delta, Gamma convexity, Theta decay, and Vega*dIV.
+    Works identically on NumPy arrays (in `s1_train`) and scalars (in `s1_reading`)."""
+    d_move = np.asarray(exp_nifty_pts, dtype=float)
+    atr_a = np.maximum(np.asarray(atr_pts, dtype=float), 1.0)
+    exp_f = np.asarray(is_expiry, dtype=float)
+    iv_a = np.clip(np.asarray(iv_chg, dtype=float), -3.0, 3.0)
+
+    # ATM Gamma rises on expiry day (~0.0028 vs ~0.0014 normal DTE); scales inversely with 1m ATR
+    gamma_est = np.where(exp_f > 0.5, 0.022, 0.012) / np.maximum(atr_a, 4.0)
+    # Expected squared excursion for surviving holds: E[dS^2] ~ (E[dS])^2 + Var_path
+    hold_frac = max(1.0, float(hold_min)) / 60.0
+    sigma_path = 0.35 * atr_a * np.sqrt(max(1.0, float(hold_min)) / 5.0)
+    gamma_gain = 0.5 * gamma_est * (d_move * d_move + 0.30 * sigma_path * sigma_path)
+    gamma_gain = np.minimum(gamma_gain, 0.35 * np.abs(d_move) + 1.2)
+
+    # ATM Theta drag (pts/hour): ~3.6 pts/hr normal session, ~10.5 pts/hr on 0-DTE weekly expiry
+    theta_hr = np.where(exp_f > 0.5, 10.5, 3.6)
+    # Effective hold time averages ~55% of max bracket `hold_min` due to stop/trail/target exits
+    theta_drag = theta_hr * (0.55 * hold_frac)
+
+    # Vega adjustment when live IV change is observed (~0.18 option pts per 1 vol-pt shift on short-dated ATM)
+    vega_adj = 0.18 * iv_a
+
+    val = delta * d_move + gamma_gain - theta_drag + vega_adj - float(cost_pts)
+    return float(val) if np.ndim(exp_nifty_pts) == 0 else val
+
+
 def build_live_related_factor_row(
     chain_pub: Optional[Dict[str, Any]] = None,
     flow_pub: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, float]:
-    """Extract live related-factor values from `OptionChainWatch.public()` and `FlowWatch.public()`."""
+    """Extract live related-factor values from `OptionChainWatch.public()` and `FlowWatch.public()`.
+    Item #29: `mf_vwap_br` strictly uses turnover-weighted session-VWAP breadth (`vwap_breadth`),
+    matching `volume.py:v_vwap_breadth` (`[-0.5, +0.5]`) rather than prev-close advance/decline counts."""
     row = {k: 0.0 for k in RELATED_FACTOR_FEATURES}
     if flow_pub:
         if flow_pub.get("obi") is not None:
@@ -544,10 +624,8 @@ def build_live_related_factor_row(
         bs = w1.get("buy_share") if w1.get("buy_share") is not None else w5.get("buy_share")
         if bs is not None:
             row["mf_stk_buy"] = float(np.clip((float(bs) - 0.5) * 2.0, -1.0, 1.0))
-        adv = flow_pub.get("adv")
-        dec = flow_pub.get("dec")
-        if adv is not None and dec is not None and (int(adv) + int(dec)) > 0:
-            row["mf_vwap_br"] = float(np.clip(int(adv) / max(1, int(adv) + int(dec)) - 0.5, -0.5, 0.5))
+        if flow_pub.get("vwap_breadth") is not None:
+            row["mf_vwap_br"] = float(np.clip(float(flow_pub["vwap_breadth"]), -0.5, 0.5))
         oi_chg = w5.get("oi_chg")
         b_sign = w30.get("buildup_sign") or 1.0
         if oi_chg is not None:
@@ -1096,21 +1174,435 @@ def archive_invalid_manual_rows(
     return archived_n, kept_n, arch_path
 
 
+def s1_score_batch(M: Dict[str, Any], X: np.ndarray, reg_at: np.ndarray) -> Dict[str, np.ndarray]:
+    """Item #30: Vectorized batch scorer implementing the EXACT equations of `s1_reading` row-by-row,
+    allowing unit tests to verify zero train-vs-live mathematical divergence."""
+    from .intraday_model import m5_apply_cal
+
+    n = len(X)
+    reg_models = M.get("regime_models") or {}
+    gbdt_spec = M.get("gbdt") or {}
+
+    def _lin(spec: Dict[str, Any], ym_k: str = "ym", w_k: str = "w") -> np.ndarray:
+        mu = np.asarray(spec["mu"], float)
+        sd = np.asarray(spec["sd"], float)
+        w = np.asarray(spec[w_k], float)
+        return float(spec[ym_k]) + ((X - mu) / sd) @ w
+
+    reg_mat = np.full((n, 5), np.nan)
+    has_reg = np.zeros(n, dtype=bool)
+    for rg, rspec in reg_models.items():
+        m_rg = reg_at == rg
+        if m_rg.any() and len(rspec.get("mu", ())) == X.shape[1]:
+            mu_r = np.asarray(rspec["mu"], float)
+            sd_r = np.asarray(rspec["sd"], float)
+            W_r = np.asarray(rspec["w"], float)
+            ym_r = np.asarray(rspec["ym"], float)
+            reg_mat[m_rg] = ym_r + ((X[m_rg] - mu_r) / sd_r) @ W_r
+            has_reg |= m_rg
+
+    md = M["models"]["dir"]
+    raw_dir = _lin(md)
+    raw_dir = np.where(has_reg, 0.25 * raw_dir + 0.75 * reg_mat[:, 4], raw_dir)
+    if "dir" in gbdt_spec:
+        raw_dir = raw_dir + FastHistGBDT.predict_from_dict(gbdt_spec["dir"], X)
+    p_up = np.array([m5_apply_cal(float(v), tuple(md["cal"])) for v in np.clip(raw_dir, 0.01, 0.99)])
+
+    out: Dict[str, np.ndarray] = {"p_up": p_up}
+    for idx_s, (name, key) in enumerate((("CALL", "long"), ("PUT", "short"))):
+        mm = M["models"][key]
+        raw_pts = _lin(mm, "ym", "w")
+        raw_win = _lin(mm, "ym_win", "w_win")
+        raw_pts = np.where(has_reg, 0.25 * raw_pts + 0.75 * reg_mat[:, idx_s], raw_pts)
+        raw_win = np.where(has_reg, 0.25 * raw_win + 0.75 * reg_mat[:, 2 + idx_s], raw_win)
+        if key in gbdt_spec:
+            g_scale = float(mm.get("gbdt_scale", 1.0))
+            raw_pts = raw_pts + g_scale * FastHistGBDT.predict_from_dict(gbdt_spec[key], X)
+        out[f"{name}_exp_nifty"] = np.interp(raw_pts, mm["kx"], mm["ky"])
+        out[f"{name}_p_win"] = np.array([
+            m5_apply_cal(float(v), tuple(mm["cal_win"])) for v in np.clip(raw_win, 0.01, 0.99)
+        ])
+    return out
+
+
+# ---------------------------------------------------------------- practice scalps (STRICTLY RESEARCH-ONLY)
+S1_PRACTICE: Dict[str, Any] = {
+    "on": True,
+    "research_only": True,   # Never an execution candidate; never influences capital or sizing
+    "mode": "sniper",        # Item #15: switched default from losing 'trend' (-1.65p/tr) to positive-EV 'sniper'
+    "min_ev": -1.5,
+    "min_lean": 0.05,
+    "room_x_cost": 2.0,
+    "gap_min": 5,
+    "tested": {
+        "trend": "8-9 trades a day, 41% won, -1.65 option pts per trade (high-frequency trend stream)",
+        "model": "model side after expected-profit check + 30-min/flow confirmation",
+        "sniper": "positive-EV calibrated setups aligned with 30-min view or institutional money flow",
+    },
+}
+
+S1_PAPER_RISK: Dict[str, float] = {"daily_loss_pct": 2.0, "max_consecutive_losses": 3}
+
+
+def s1_practice_check(
+    R: Dict[str, Any],
+    view30: Optional[str] = None,
+    flow_label: Optional[str] = None,
+    last_entry: Optional[datetime] = None,
+    now: Optional[datetime] = None,
+    first_min: int = 5,
+    last_min: int = 355,
+) -> Dict[str, Any]:
+    """Should a PRACTICE scalp open now? Every check is listed with its numbers."""
+    P = S1_PRACTICE
+    now = now or datetime.now(IST)
+    sd = R["sides"]
+    mode = str(P.get("mode", "trend"))
+    trend = mode == "trend"
+    model_side = "CALL" if sd["CALL"]["p_win"] >= sd["PUT"]["p_win"] else "PUT"
+    best_ev_side = str(R.get("best", model_side))
+    if trend:
+        side = {"UP": "CALL", "DOWN": "PUT"}.get(str(R.get("regime")), model_side)
+    elif mode == "sniper":
+        side = best_ev_side
+    else:
+        side = model_side
+    other = "PUT" if side == "CALL" else "CALL"
+    lean = float(sd[side]["p_win"]) - float(sd[other]["p_win"])
+    hh, mm = (int(x) for x in str(R["bar"]).split(":"))
+    tmin = hh * 60 + mm - (9 * 60 + 15)
+    room = 0.5 * float(R["next1"]["move_pts"]) * float(np.sqrt(float(R["setup"]["hold"])))
+    if view30 in ("CALL", "PUT"):
+        conf_ok, conf_txt = view30 == side, f"30-min view {view30}"
+    elif flow_label and flow_label != "MIXED":
+        fs = "CALL" if flow_label.startswith("BUYERS") else "PUT"
+        conf_ok, conf_txt = fs == side, f"money flow {flow_label.lower()}"
+    else:
+        conf_ok, conf_txt = False, "no 30-min view or money-flow lean"
+    gap = None if last_entry is None else (now - last_entry).total_seconds() / 60.0
+    checks: List[Dict[str, Any]] = [
+        {"name": "time", "ok": first_min <= tmin <= last_min, "detail": "9:20 AM - 3:10 PM"},
+        {
+            "name": "profit room",
+            "ok": room >= float(P["room_x_cost"]) * float(R["cost_pts"]),
+            "detail": f"normal {R['setup']['hold']}-min move pays {room:.1f} pts vs cost {R['cost_pts']:.1f}",
+        },
+    ]
+    if R.get("both_blocked") or sd[side].get("blocked_wrong_way"):
+        checks.append({"name": "wrong-way guard", "ok": False, "detail": f"{side} blocked against trend/VWAP structure"})
+    if trend:
+        checks += [
+            {
+                "name": "trend",
+                "ok": R.get("regime") in ("UP", "DOWN"),
+                "detail": f"market {R.get('regime')} -> {side}"
+                if R.get("regime") in ("UP", "DOWN")
+                else f"market {R.get('regime')} - no trend to follow",
+            },
+            {"name": "confirmation", "ok": conf_ok, "detail": conf_txt},
+            {
+                "name": "spacing",
+                "ok": gap is None or gap >= float(P["gap_min"]),
+                "detail": "first today" if gap is None else f"{gap:.0f} min since last",
+            },
+            {
+                "name": "expected profit",
+                "ok": True,
+                "info": True,
+                "detail": f"{sd[side]['ev']:+.1f} pts, win {sd[side]['p_win'] * 100:.0f}% (shown, not a filter)",
+            },
+        ]
+    elif mode == "sniper":
+        checks += [
+            {
+                "name": "positive EV",
+                "ok": float(sd[side]["ev"]) >= 0.0,
+                "detail": f"{sd[side]['ev']:+.2f} pts after costs (needs +0.00)",
+            },
+            {"name": "confirmation", "ok": conf_ok, "detail": conf_txt},
+            {
+                "name": "spacing",
+                "ok": gap is None or gap >= float(P["gap_min"]),
+                "detail": "first today" if gap is None else f"{gap:.0f} min since last",
+            },
+        ]
+    else:
+        checks += [
+            {
+                "name": "expected profit",
+                "ok": float(sd[side]["ev"]) >= float(P["min_ev"]),
+                "detail": f"{sd[side]['ev']:+.1f} pts (needs {P['min_ev']:+.1f})",
+            },
+            {
+                "name": "clear lean",
+                "ok": lean >= float(P["min_lean"]),
+                "detail": f"{side} {sd[side]['p_win'] * 100:.0f}% vs {other} {sd[other]['p_win'] * 100:.0f}%",
+            },
+            {"name": "confirmation", "ok": conf_ok, "detail": conf_txt},
+            {
+                "name": "spacing",
+                "ok": gap is None or gap >= float(P["gap_min"]),
+                "detail": "first today" if gap is None else f"{gap:.0f} min since last",
+            },
+        ]
+    return {"ok": all(c["ok"] for c in checks), "side": side, "time": R["bar"], "mode": mode, "checks": checks}
+
+
+def sync_write_open_pos(
+    pos: Optional[Dict[str, Any]],
+    unrealised_rs: float,
+    open_pos_file: Path,
+    db_file: Path,
+) -> None:
+    """Item #43: Persist open execution scalp position transactionally in SQLite (`ExecDB`) + mirror JSON file."""
+    import time as _t
+
+    from .execdb import ExecDB
+
+    now_t = _t.time()
+    if not pos or pos.get("kind") not in ("signal", "manual"):
+        open_pos_file.unlink(missing_ok=True)
+        with ExecDB(db_file) as db:
+            db.upsert_scalp_open_pos(None, 0.0, ts=now_t, file_mtime_ns=None)
+        return
+    open_pos_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"pos": pos, "unrealised_rs": round(float(unrealised_rs), 2), "ts": now_t}
+    tmp = open_pos_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, default=str))
+    os.replace(tmp, open_pos_file)
+    mtime_ns = open_pos_file.stat().st_mtime_ns
+    with ExecDB(db_file) as db:
+        db.upsert_scalp_open_pos(pos, unrealised_rs, ts=now_t, file_mtime_ns=mtime_ns)
+
+
+def sync_read_open_pos(
+    open_pos_file: Path,
+    db_file: Path,
+    is_reg_fn: Callable[[Any], bool],
+    day: Optional[date] = None,
+    now_ts: Optional[float] = None,
+    max_age_s: float = 30.0,
+) -> Tuple[Optional[Dict[str, Any]], float]:
+    """Item #43: Read open execution scalp position from SQLite (`ExecDB`), syncing any direct file edits."""
+    import time as _t
+
+    from .execdb import ExecDB
+
+    raw: Optional[Dict[str, Any]] = None
+    with ExecDB(db_file) as db:
+        rec_m = db.get_meta("scalp_open_pos_mtime")
+        if open_pos_file.exists():
+            cur_m = str(open_pos_file.stat().st_mtime_ns)
+            if rec_m != cur_m:
+                f_raw = json.loads(open_pos_file.read_text())
+                db.upsert_scalp_open_pos(
+                    f_raw.get("pos"),
+                    float(f_raw.get("unrealised_rs") or 0.0),
+                    ts=float(f_raw.get("ts") or 0.0),
+                    file_mtime_ns=int(cur_m),
+                )
+        elif rec_m:
+            db.upsert_scalp_open_pos(None, 0.0, file_mtime_ns=None)
+            return None, 0.0
+        raw = db.fetch_scalp_open_pos()
+
+    if not raw:
+        return None, 0.0
+    pos = raw.get("pos")
+    if not isinstance(pos, dict) or pos.get("kind") not in ("signal", "manual"):
+        return None, 0.0
+    if int(pos.get("valid", 1)) == 0:
+        return None, 0.0
+    et = str(pos.get("entry_time") or "")
+    if day is not None and et[:10] != str(day):
+        return None, 0.0
+    if et and not is_reg_fn(et):
+        return None, 0.0
+    ref_ts = float(now_ts if now_ts is not None else _t.time())
+    file_ts = float(raw.get("ts") or 0.0)
+    age_s = max(0.0, ref_ts - file_ts) if file_ts > 0 else (max_age_s + 1.0)
+    is_stale = age_s > max_age_s
+    pos_out = {**pos, "stale_open_pos": is_stale, "age_s": round(age_s, 1)}
+    unreal = 0.0 if is_stale else float(raw.get("unrealised_rs") or 0.0)
+    return pos_out, unreal
+
+
+def load_scalp_trades_synced(
+    cols: List[str],
+    trades_file: Path,
+    db_file: Path,
+    is_reg_fn: Callable[[Any], bool],
+    oc_prem_fn: Callable[[str, str, str], Optional[float]],
+    size_fn: Callable[..., Dict[str, Any]],
+    lot_sz: int,
+    strict: bool = False,
+) -> pd.DataFrame:
+    """Item #43: Canonical SQLite `scalp_trades` reader with seamless bidirectional CSV sync."""
+    from .execdb import ExecDB
+
+    def _normalize_df(t: pd.DataFrame) -> pd.DataFrame:
+        had_valid = "valid" in t.columns
+        t = t.reindex(columns=cols)
+        if not had_valid or t["valid"].isna().any():
+            na_v = t["valid"].isna()
+            t.loc[na_v, "valid"] = t.loc[na_v, "entry_time"].map(is_reg_fn).astype(int)
+        old = t["lots"].isna()
+        if old.any():
+            for i in t.index[old]:
+                r = t.loc[i]
+                cost = 0.5 * float(r["nifty_pts"]) - float(r["option_pts"])
+                et = str(r["entry_time"])
+                prem = oc_prem_fn(et[:10], et[11:16], str(r["side"]))
+                z = size_fn(abs(float(r["entry"]) - float(r["stop"])), cost, prem, drawdown_pct=0.0)
+                n = max(1, z["lots"])
+                t.loc[i, ["lots", "premium", "used", "rs"]] = [
+                    n, z["premium"], z["premium"] * lot_sz * n, round(float(r["option_pts"]) * lot_sz * n, 0),
+                ]
+        return t
+
+    if trades_file.exists():
+        try:
+            csv_df = pd.read_csv(trades_file)
+        except Exception:
+            if strict:
+                raise
+            return pd.DataFrame(columns=cols)
+        if strict:
+            for req_c in ("kind", "entry_time", "option_pts"):
+                if req_c not in csv_df.columns:
+                    raise ValueError(f"S1_TRADES_FILE missing required column {req_c!r}")
+            if len(csv_df) and pd.to_numeric(csv_df["option_pts"], errors="coerce").isna().all():
+                raise ValueError("S1_TRADES_FILE has non-numeric option_pts")
+    else:
+        csv_df = None
+
+    try:
+        with ExecDB(db_file) as db:
+            rec_m = db.get_meta("scalp_trades_csv_mtime")
+            if csv_df is not None:
+                cur_m = str(trades_file.stat().st_mtime_ns)
+                if rec_m != cur_m:
+                    norm_csv = _normalize_df(csv_df)
+                    recs = norm_csv.where(pd.notna(norm_csv), None).to_dict("records")
+                    db.replace_scalp_trades(recs, cols, csv_mtime_ns=int(cur_m))
+            elif rec_m:
+                db.replace_scalp_trades([], cols, csv_mtime_ns=0)
+                db.set_meta("scalp_trades_csv_mtime", "")
+                return pd.DataFrame(columns=cols)
+            rows = db.fetch_scalp_trades(cols)
+        if not rows:
+            return pd.DataFrame(columns=cols)
+        return _normalize_df(pd.DataFrame(rows, columns=cols))
+    except Exception:
+        if strict:
+            raise
+        return _normalize_df(csv_df) if csv_df is not None else pd.DataFrame(columns=cols)
+
+
+def build_scalp_today_report(t: pd.DataFrame, account: Dict[str, Any], day: date) -> Dict[str, Any]:
+    """Compute unified shared-pool `ScalpPaper.today(day)` summary across execution and research books."""
+    out: Dict[str, Any] = {"account": account}
+    if not len(t):
+        return out
+    t = t.sort_values("entry_time")
+    v_col = pd.to_numeric(t["valid"], errors="coerce").fillna(1).astype(int) == 1
+    exec_valid = t[t["kind"].isin(["signal", "manual"]) & v_col]
+    shared_exec_before = (
+        float(pd.to_numeric(exec_valid.loc[exec_valid["entry_time"].astype(str).str[:10] < str(day), "rs"], errors="coerce").fillna(0.0).sum())
+        if len(exec_valid)
+        else 0.0
+    )
+    shared_exec_today_rs = (
+        float(pd.to_numeric(exec_valid.loc[exec_valid["entry_time"].astype(str).str[:10] == str(day), "rs"], errors="coerce").fillna(0.0).sum())
+        if len(exec_valid)
+        else 0.0
+    )
+
+    for kind in ("signal", "manual", "practice", "shadow"):
+        allk = t[t["kind"] == kind]
+        if kind in ("signal", "manual") and len(allk):
+            allk = allk[pd.to_numeric(allk["valid"], errors="coerce").fillna(1).astype(int) == 1]
+        k = allk[allk["entry_time"].astype(str).str[:10] == str(day)]
+        if not len(allk):
+            continue
+        if kind in ("signal", "manual"):
+            other_today_before = shared_exec_today_rs - float(k["rs"].sum())
+            start = float(account["capital"]) + shared_exec_before + other_today_before
+        else:
+            before = float(allk.loc[allk["entry_time"].astype(str).str[:10] < str(day), "rs"].sum())
+            start = float(account["capital"]) + before
+        bal = start + k["rs"].cumsum()
+        peak = np.maximum.accumulate(np.r_[start, bal.to_numpy()])
+        dd = float((np.r_[start, bal.to_numpy()] - peak).min()) if len(k) else 0.0
+        gains = float(k.loc[k["rs"] > 0, "rs"].sum()) if len(k) else 0.0
+        losses = float(abs(k.loc[k["rs"] <= 0, "rs"].sum())) if len(k) else 0.0
+        pf = round(gains / losses, 2) if losses > 0 else (99.0 if gains > 0 else 0.0)
+        rows = k.assign(
+            balance=bal.round(0),
+            entry_time=k["entry_time"].astype(str).str[11:16],
+            exit_time=k["exit_time"].astype(str).str[11:16],
+        )
+        out[kind] = {
+            "trades": int(len(k)),
+            "wins": int((k["rs"] > 0).sum()),
+            "win_pct": round(float((k["rs"] > 0).mean() * 100), 1) if len(k) else 0.0,
+            "profit_factor": pf,
+            "option_pts": round(float(k["option_pts"].sum()), 1),
+            "rs": round(float(k["rs"].sum()), 0),
+            "rs_lot": round(float(k["rs_lot"].sum()), 0),
+            "start": round(start, 0),
+            "balance": round(start + float(k["rs"].sum()), 0),
+            "portfolio_equity": round(float(account["portfolio_equity"]), 0),
+            "pct": round(float(k["rs"].sum()) / float(account["capital"]) * 100, 2) if account["capital"] else 0.0,
+            "best": round(float(k["rs"].max()), 0) if len(k) else 0.0,
+            "worst": round(float(k["rs"].min()), 0) if len(k) else 0.0,
+            "max_dd": round(dd, 0),
+            "curve": [round(float(x), 0) for x in np.r_[start, bal.to_numpy()][-30:]],
+            "all_time": {
+                "trades": int(len(allk)),
+                "rs": round(float(allk["rs"].sum()), 0),
+                "since": str(allk["entry_time"].astype(str).str[:10].min()),
+                "balance": round(
+                    float(account["portfolio_equity"]) if kind in ("signal", "manual") else float(account["capital"]) + float(allk["rs"].sum()),
+                    0,
+                ),
+            },
+            "last": rows.iloc[::-1][["side", "entry_time", "exit_time", "reason", "lots", "option_pts", "rs", "balance"]]
+            .head(15)
+            .to_dict("records"),
+        }
+    out["breakdown"] = scalp_trade_breakdown(exec_valid)
+    out.update(build_daily_and_recent_summary(t, day))
+    return out
+
+
 __all__ = [
     "FastHistGBDT",
     "RELATED_FACTOR_FEATURES",
+    "S1_PAPER_RISK",
+    "S1_PRACTICE",
+    "SPARSE_FLOW_FEATURES",
+    "SPARSE_OC_FEATURES",
+    "active_related_features",
     "apply_open_position_action",
     "archive_invalid_manual_rows",
     "build_daily_and_recent_summary",
     "build_live_related_factor_row",
+    "build_scalp_today_report",
     "enrich_open_position_status",
     "load_historical_related_factors",
+    "load_scalp_trades_synced",
     "rescore_open_position",
     "s1_gate_text",
     "s1_mono_cal",
+    "s1_option_ev",
+    "s1_practice_check",
+    "s1_score_batch",
     "s1_write_bar_log",
     "scalp_trade_breakdown",
     "simulate_live_bracket_outcomes",
+    "sync_read_open_pos",
+    "sync_write_open_pos",
     "wrong_way_masks",
     "wrong_way_reason",
 ]

@@ -25,6 +25,7 @@ from .execdb import STOP_REQUESTED
 from .logs import log
 from .optionchain import measured_option_cost
 from .scalp import S1_SYMS, _daycode, _merge_prefer, _shift, s1_clean, s1_features, s1_history
+from .scalp_pipeline import angel_nfo_futures_quote, compute_sector_breadth
 from .volume import vol_verdict, vt_walk
 
 FLOW_DIR = BASE_DIR / "flow"
@@ -162,6 +163,7 @@ class FlowTracker:
     def __init__(self):
         self.prev: dict = {}                # symbol -> (vol, ltp)
         self.sign: dict = {}                # symbol -> last non-zero tick direction
+        self._vwap_acc: dict = {}           # symbol -> [cum_turnover_rs, cum_vol] for exact session VWAP breadth
         self.stk = deque()                  # (t, buy_rs, sell_rs)
         self.fut = deque()                  # (t, buy_qty, sell_qty)
         self.oi = deque()                   # (t, oi, fut_price)
@@ -188,9 +190,15 @@ class FlowTracker:
         buy = sell = 0.0
         for sym, r in rows.items():
             p = self.prev.get(sym)
-            if p is not None:
+            if p is None:
+                v0 = max(0.0, float(r["vol"] or 0.0))
+                self._vwap_acc[sym] = [v0 * float(r["ltp"]), v0]
+            else:
                 dv = r["vol"] - p[0]
                 if dv > 0:
+                    acc = self._vwap_acc.setdefault(sym, [0.0, 0.0])
+                    acc[0] += dv * float(r["ltp"])
+                    acc[1] += dv
                     sg = np.sign(r["ltp"] - p[1]) or self.sign.get(sym, 0)
                     if sg:
                         self.sign[sym] = sg
@@ -204,6 +212,16 @@ class FlowTracker:
                         sell += rs / 2
             self.prev[sym] = (r["vol"], r["ltp"])
         self.stk.append((t, buy, sell))
+        vw_num = vw_den = 0.0
+        for sym, r in rows.items():
+            acc = self._vwap_acc.get(sym)
+            if acc and acc[1] > 0:
+                svwap = acc[0] / acc[1]
+                w_s = acc[0]
+                vw_den += w_s
+                if float(r["ltp"]) > svwap:
+                    vw_num += w_s
+        vwap_br = round(vw_num / vw_den - 0.5, 4) if vw_den > 0 else None
         tot = sum(r["ffmc"] for r in rows.values()) or 0.0
         if idx_px and tot:
             contrib = sorted(((s, idx_px * r["ffmc"] / tot * r["pchg"] / 100) for s, r in rows.items()),
@@ -212,6 +230,7 @@ class FlowTracker:
             contrib = []
         self.snap.update(spot=idx_px, adv=sum(1 for r in rows.values() if r["pchg"] > 0),
                          dec=sum(1 for r in rows.values() if r["pchg"] < 0), n_stocks=len(rows),
+                         vwap_breadth=vwap_br, sectors=compute_sector_breadth(rows),
                          movers=[{"sym": s, "pts": round(v, 1)} for s, v in contrib[:5]])
         self._trim(t)
         self.updated = t
@@ -250,12 +269,25 @@ class FlowTracker:
             if len(done):
                 seen[sym] = done.index[-1]
             o = float(d["Open"].iloc[0])
-            rows[sym] = {"pchg": (float(d["Close"].iloc[-1]) / o - 1) * 100 if o else 0.0}
+            v_col = d["Volume"].clip(lower=0).to_numpy(float) if "Volume" in d.columns else np.ones(len(d))
+            c_col = d["Close"].to_numpy(float)
+            tp_col = ((d["High"] + d["Low"] + d["Close"]) / 3.0).to_numpy(float) if "High" in d.columns else c_col
+            v_sum = float(v_col.sum())
+            vw_last = float((tp_col * v_col).sum() / v_sum) if v_sum > 0 else float(c_col[-1])
+            turn_s = float((c_col * v_col).sum())
+            rows[sym] = {
+                "pchg": (float(c_col[-1]) / o - 1) * 100 if o else 0.0,
+                "above_vwap": float(c_col[-1]) > vw_last,
+                "turnover": turn_s,
+            }
         for k in sorted(adds):
             self.stk.append((k, adds[k][0], adds[k][1]))
         if rows:
+            w_tot = sum(r["turnover"] for r in rows.values())
+            vw_br = round(sum(r["turnover"] for r in rows.values() if r["above_vwap"]) / w_tot - 0.5, 4) if w_tot > 0 else 0.0
             self.snap.update(adv=sum(1 for r in rows.values() if r["pchg"] > 0),
                              dec=sum(1 for r in rows.values() if r["pchg"] < 0), n_stocks=len(rows),
+                             vwap_breadth=vw_br, sectors=compute_sector_breadth(rows),
                              breadth_basis="since today's open")
         self._trim(t)
         self.updated = t
@@ -511,9 +543,13 @@ class FlowWatch:
             self.error.pop("options", None)
         elif self.chain is not None:
             self.error["options"] = (getattr(self.chain, "error", None) or "option chain not loaded yet")[:140]
-        # futures order book: NSE retired the page (404) - try once a day
+        # futures order book: Angel One SmartAPI NFO depth first when configured (#42), else NSE (unless 404 today)
         today = datetime.fromtimestamp(now, IST).date()
-        if self.fut_off_day != today:
+        ang_fut = angel_nfo_futures_quote(spot=self.T.snap.get("spot"), angel=getattr(self, "angel", None), today=today)
+        if ang_fut is not None:
+            self.T.on_futures(ang_fut, now)
+            self.error.pop("futures", None)
+        elif self.fut_off_day != today:
             try:
                 self.T.on_futures(self.futures_json(), now)
                 self.error.pop("futures", None)

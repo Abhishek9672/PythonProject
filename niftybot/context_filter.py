@@ -536,15 +536,16 @@ def resolve_llm_backend(
     if mode == "api":
         return ("anthropic_api", api_key) if api_key else ("deterministic", "")
 
-    # `auto` mode: prefer Claude Code Pro subscription CLI first (unless an explicit API test transport was injected)
+    # `auto` mode: prefer injected test runner first; for automated headless runs prefer ANTHROPIC_API_KEY
+    # when configured (Item #41), falling back to local Claude Code CLI (`claude -p`) or deterministic engine.
     if has_claude_runner:
         return "claude_code", "claude"
+    if api_key:
+        return "anthropic_api", api_key
     if not has_http_post:
         found_bin = finder(e)
         if found_bin:
             return "claude_code", found_bin
-    if api_key:
-        return "anthropic_api", api_key
     return "deterministic", ""
 
 
@@ -615,8 +616,8 @@ def call_anthropic_analyst(
     timeout_s: float = 4.5,
     http_post: Optional[Callable[..., Any]] = None,
 ) -> ContextVerdictModel:
-    """Call Anthropic Claude Messages API (only when explicitly opting into API-key billing)."""
-    use_model = model or os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-20250514")
+    """Call Anthropic Claude Messages API (defaulting to current Sonnet 4.5 model, Item #41)."""
+    use_model = model or os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-5-20250929")
     payload = {
         "model": use_model,
         "max_tokens": 450,
@@ -1107,6 +1108,21 @@ def persist_closed_scalp(
     pd.DataFrame([row]).reindex(columns=cols).to_csv(
         trades_file, mode="a", header=not trades_file.exists(), index=False
     )
+    try:
+        from .execdb import ExecDB
+
+        mtime_ns = trades_file.stat().st_mtime_ns if trades_file.exists() else None
+        with ExecDB(_cfg.DB_FILE) as db:
+            # Ensure prior CSV rows are synced first if SQLite was empty on a test-seeded file
+            prev_m = db.get_meta("scalp_trades_csv_mtime")
+            if prev_m is None and trades_file.exists():
+                full_df = pd.read_csv(trades_file).reindex(columns=cols)
+                recs = full_df.where(pd.notna(full_df), None).to_dict("records")
+                db.replace_scalp_trades(recs, cols, csv_mtime_ns=mtime_ns)
+            else:
+                db.insert_scalp_trade(row, cols, csv_mtime_ns=mtime_ns)
+    except Exception as exc_db:
+        log.debug("SQLite scalp_trades sync skipped: %s", exc_db)
     if (
         int(row.get("valid", 0)) == 1
         and closed_pos.get("kind") in ("signal", "shadow", "manual")

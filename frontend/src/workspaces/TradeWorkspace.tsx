@@ -217,7 +217,18 @@ export function TradeWorkspace({
           {/* 4. UNIFIED LEDGER + RECENT TRADES ON MAIN TAB (NO FAKE SHADOW POOL BALANCE) */}
           <section className="card">
             <div className="sec-bar">
-              <span className="sec-title">Paper Scalps &amp; Recent Trade Tape</span>
+              <div>
+                <span className="sec-title">Paper Scalps &amp; Recent Trade Tape</span>
+                {D?.spec_freeze && (
+                  <div className="sec-sub tabular">
+                    Spec {D.spec_freeze.version} frozen since {D.spec_freeze.frozen_date} · Forward proof{" "}
+                    <strong>
+                      {D.spec_freeze.forward_trades} / {D.spec_freeze.target_trades} trades
+                    </strong>{" "}
+                    ({D.spec_freeze.progress_pct}%)
+                  </div>
+                )}
+              </div>
               <span className="sec-sub tabular">
                 Unified Portfolio Equity ₹{Math.round(sharedEq).toLocaleString("en-IN")} (1 Shared Pool)
               </span>

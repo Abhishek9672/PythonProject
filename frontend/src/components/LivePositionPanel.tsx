@@ -1,5 +1,6 @@
 import { fmtRs, fmtSgn, pnlCls } from "../gates";
 import type { ScalpPosition } from "../types";
+import { InfoTip } from "./InfoTip";
 
 interface LivePositionPanelProps {
   P: ScalpPosition;
@@ -133,6 +134,9 @@ export function LivePositionPanel({ P, nowMs, scalpAct }: LivePositionPanelProps
                   <span className="rev-dot" />
                   <span>{s.label}</span>
                   <span className="mut mono">({s.detail})</span>
+                  {s.id === "depth" && (
+                    <InfoTip text="Order-Book Imbalance (OBI): waiting buy vs sell quantity in Nifty futures; flips when opposite depth ≥ 0.18." />
+                  )}
                 </span>
               ))}
             </div>

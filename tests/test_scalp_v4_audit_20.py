@@ -33,7 +33,7 @@ class TestScalpV4TwentyPointFixes(Base):
 
         M = b.s1_train(d2, cost=1.8, rules=SMALL)
         self.assertTrue(M["ok"])
-        self.assertEqual(M["version"], "s1-v4")
+        self.assertEqual(M["version"], b.S1_VERSION)
         self.assertTrue(M["validation"]["live_exits_matched"])
         self.assertIn("CALL", M["setups_by_side"])
         self.assertIn("PUT", M["setups_by_side"])

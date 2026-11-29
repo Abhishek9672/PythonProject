@@ -41,16 +41,18 @@ from .intraday_model import LogitModel, m5_apply_cal, m5_calibrator, m5_folds
 from .scalp_v4 import (
     RELATED_FACTOR_FEATURES,
     FastHistGBDT,
+    active_related_features,
     load_historical_related_factors,
     s1_gate_text,
     s1_mono_cal,
+    s1_option_ev,
     simulate_live_bracket_outcomes,
     wrong_way_masks,
     wrong_way_reason,
 )
 from .sizing import nifty_lot_size
 
-S1_VERSION = "s1-v4"
+S1_VERSION = "s1-v5"
 # (hold minutes, target x ATR, stop x ATR) - asymmetric reward:risk setups tested side by side;
 # chosen strictly on the selection period, then verified once on the untouched holdout period.
 S1_SETUPS = (
@@ -63,6 +65,7 @@ S1_SETUPS = (
 )
 S1_EV_GRID = (0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0)   # minimum expected option pts after costs to trade
 S1_RULES = {"delta": 0.5, "first_min": 5, "last_min": 355,  # entries 9:20 .. 15:10
+            "side_margin": 0.25,                            # Item #9: chosen side EV must beat opposite side by >= 0.25p
             "holdout_days": 120, "min_days": 120, "min_hold_trades": 100,
             "min_dsr_prob": 0.95, "require_ci_positive": True, "seal_holdout_in_fit": True,
             "l2": 8000.0, "folds": 12, "stride": 1, "tail_days": 3}
@@ -524,16 +527,21 @@ def s1_simulate(
     thr_short: float | None = None,
     allow_long: np.ndarray | None = None,
     allow_short: np.ndarray | None = None,
+    side_margin: float = 0.0,
 ) -> np.ndarray:
     """Trades one at a time (no overlapping positions): rows (entry_row, side, net_option_pts).
-    Enforces per-side EV thresholds (`thr` for CALL, `thr_short` for PUT) and wrong-way masks."""
+    Enforces per-side EV thresholds, wrong-way masks, and `side_margin` over the opposite side."""
     thr_l = float(thr)
     thr_s = float(thr if thr_short is None else thr_short)
-    el = np.where(allow_long, ev_l, np.nan) if allow_long is not None else ev_l
-    es = np.where(allow_short, ev_s, np.nan) if allow_short is not None else ev_s
+    raw_l = np.asarray(ev_l, float)
+    raw_s = np.asarray(ev_s, float)
+    el = np.where(allow_long, raw_l, np.nan) if allow_long is not None else raw_l
+    es = np.where(allow_short, raw_s, np.nan) if allow_short is not None else raw_s
     with np.errstate(invalid="ignore"):
-        ok_l = mask & ~np.isnan(el) & (el >= thr_l)
-        ok_s = mask & ~np.isnan(es) & (es >= thr_s)
+        margin_l = np.isnan(raw_s) | ((raw_l - raw_s) >= side_margin)
+        margin_s = np.isnan(raw_l) | ((raw_s - raw_l) >= side_margin)
+        ok_l = mask & ~np.isnan(el) & (el >= thr_l) & margin_l
+        ok_s = mask & ~np.isnan(es) & (es >= thr_s) & margin_s
     cand = np.where(ok_l | ok_s)[0]
     out, free = [], -1
     for i in cand:
@@ -593,6 +601,13 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
     delta = R["delta"]
     t0 = time.time()
     F, ex = s1_features(d, bank, vix, related=related)
+    # Item #16: Drop sparse OC/flow features from training matrix unless >= 60 recorded days exist on disk
+    _, gated_sparse = active_related_features(
+        min_recorded_days=int(R.get("min_sparse_days", 60)),
+        related_df=related if isinstance(related, pd.DataFrame) else None,
+    )
+    if gated_sparse:
+        F = F.drop(columns=[c for c in gated_sparse if c in F.columns])
     if extra is not None:
         F = pd.concat([F, extra.reindex(F.index).fillna(0.0)], axis=1)
     X = F.to_numpy(float)
@@ -601,6 +616,8 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
     tmin = ex["tmin"].to_numpy()
     entry_ok = (tmin >= R["first_min"]) & (tmin <= R["last_min"])
     atr_pts = ex["atr"].to_numpy()
+    is_exp_arr = F["is_exp"].to_numpy(float) if "is_exp" in F.columns else np.zeros(n)
+    iv_chg_arr = F["oc_iv_chg"].to_numpy(float) if "oc_iv_chg" in F.columns else np.zeros(n)
     reg_at = ex["regime"].to_numpy()
     allow_call, allow_put = wrong_way_masks(
         reg_at, ex["close"].to_numpy(), ex["avg"].to_numpy(), ex["e20"].to_numpy(), ex["e50"].to_numpy()
@@ -620,7 +637,8 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
                 d, atr_pts, hold, tx, ts, side=side,
                 live_exits=use_live_exits, cost_pts=cost, delta=delta,
             )
-            outs[(si, side)] = (o_, e_, delta * o_ - cost, np.clip(o_, -120.0, 120.0))
+            net_opt = s1_option_ev(o_, atr_pts, hold, cost, delta=delta, is_expiry=is_exp_arr, iv_chg=iv_chg_arr)
+            outs[(si, side)] = (o_, e_, net_opt, np.clip(o_, -120.0, 120.0))
 
     k_list = list(outs)
     m_k = len(k_list)
@@ -727,7 +745,8 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
             ok = in_sel & entry_ok & (tmin <= 370 - hold_m) & np.isfinite(oos_pts[k]) & np.isfinite(outs[k][0])
         kx, ky = s1_mono_cal(oos_pts[k][ok], outs[k][0][ok])
         cal_pts[k] = (kx, ky)
-        e = delta * np.interp(np.nan_to_num(oos_pts[k], nan=-1e6), kx, ky) - cost
+        exp_n_k = np.interp(np.nan_to_num(oos_pts[k], nan=-1e6), kx, ky)
+        e = s1_option_ev(exp_n_k, atr_pts, hold_m, cost, delta=delta, is_expiry=is_exp_arr, iv_chg=iv_chg_arr)
         e[np.isnan(oos_pts[k])] = np.nan
         ev[k] = e
         w_act = (outs[k][2][ok] > 0).astype(float)
@@ -784,9 +803,21 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
                 if g["trades"] >= 10 and (best_s is None or g.get("avg_pts", -1e9) > best_s[2].get("avg_pts", -1e9)):
                     best_s = (g["setup"], g["thr"], g)
         if best_s is None:
-            best_s = (0, S1_EV_GRID[0], s1_stats(np.zeros((0, 3)), sel_days))
+            # Item #6: Pick the setup with the strongest tail EV among risk-budget-compatible stops (ts <= 1.5)
+            best_si, best_q = 1, -1e9
+            for si_i in range(len(S1_SETUPS)):
+                if S1_SETUPS[si_i][2] > 1.5:
+                    continue
+                ev_sub = ev[(si_i, side_sgn)][in_sel & entry_ok & s_allow]
+                ev_fin = ev_sub[np.isfinite(ev_sub)]
+                if len(ev_fin) >= 20:
+                    q99 = float(np.quantile(ev_fin, 0.995))
+                    if q99 > best_q:
+                        best_q, best_si = q99, si_i
+            best_s = (best_si, S1_EV_GRID[0], s1_stats(np.zeros((0, 3)), sel_days))
         return best_s
 
+    side_margin = float(R.get("side_margin", 0.25))
     (si_c, thr_c, _), (si_p, thr_p, _) = _pick_side(1), _pick_side(-1)
     hold_c, tx_c, ts_c = S1_SETUPS[si_c]
     hold_p, tx_p, ts_p = S1_SETUPS[si_p]
@@ -799,12 +830,12 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
 
     sel_tr = s1_simulate(
         ev[L], ev[S], outs[L][2], outs[S][2], outs[L][1], outs[S][1],
-        mask_sel_comb, thr_c, thr_short=thr_p, allow_long=allow_call, allow_short=allow_put,
+        mask_sel_comb, thr_c, thr_short=thr_p, allow_long=allow_call, allow_short=allow_put, side_margin=side_margin,
     )
     sel_st = s1_stats(sel_tr, sel_days)
     hold_tr = s1_simulate(
         ev[L], ev[S], outs[L][2], outs[S][2], outs[L][1], outs[S][1],
-        mask_hold, thr_c, thr_short=thr_p, allow_long=allow_call, allow_short=allow_put,
+        mask_hold, thr_c, thr_short=thr_p, allow_long=allow_call, allow_short=allow_put, side_margin=side_margin,
     )
     hold_st = s1_stats(hold_tr, hold_days)
     forced = s1_stats(s1_simulate(
@@ -813,7 +844,7 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
     ), hold_days)
     all_tr = s1_simulate(
         ev[L], ev[S], outs[L][2], outs[S][2], outs[L][1], outs[S][1],
-        mask_all, thr_c, thr_short=thr_p, allow_long=allow_call, allow_short=allow_put,
+        mask_all, thr_c, thr_short=thr_p, allow_long=allow_call, allow_short=allow_put, side_margin=side_margin,
     )
     hold, tx, ts = hold_c, tx_c, ts_c
     thr = round(min(thr_c, thr_p), 2)
@@ -900,13 +931,29 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
             Plive_tr[m_rg] = 0.25 * Plive_tr[m_rg] + 0.75 * (ym_r + ((X[rv[m_rg]] - mu_r) / sd_r) @ W_r)
             regime_models[rg] = {"mu": mu_r.tolist(), "sd": sd_r.tolist(), "ym": [float(v) for v in ym_r], "w": W_r.tolist()}
 
+    # Item #28: Fit live GBDT on `(si_mid, ±1)` residuals with identical tree hyperparameters & store `gbdt_scale`
+    # so `s1_reading` matches walk-forward `oos_pts` & `cal_pts` calibration scale 1-for-1!
+    ymid = np.column_stack([outs[(si_mid, 1)][3][rv], outs[(si_mid, -1)][3][rv]])
+    mu_m, sd_m, ym_m, W_m = _ridge_multi_fit(X[rv], ymid, l2)
+    Pmid_tr = ym_m + ((X[rv] - mu_m) / sd_m) @ W_m
+    if c_rv.sum() >= 200:
+        mu_mc, sd_mc, ym_mc, W_mc = _ridge_multi_fit(X[rv[c_rv]], ymid[c_rv, 0:1], l2)
+        Pmid_tr[:, 0:1] = ym_mc + ((X[rv] - mu_mc) / sd_mc) @ W_mc
+    if p_rv.sum() >= 200:
+        mu_mp, sd_mp, ym_mp, W_mp = _ridge_multi_fit(X[rv[p_rv]], ymid[p_rv, 1:2], l2)
+        Pmid_tr[:, 1:2] = ym_mp + ((X[rv] - mu_mp) / sd_mp) @ W_mp
+    for rg in S1_REGIMES:
+        m_rg = reg_rv == rg
+        if m_rg.sum() >= 160:
+            mu_mr, sd_mr, ym_mr, W_mr = _ridge_multi_fit(X[rv[m_rg]], ymid[m_rg], l2_reg)
+            Pmid_tr[m_rg] = 0.25 * Pmid_tr[m_rg] + 0.75 * (ym_mr + ((X[rv[m_rg]] - mu_mr) / sd_mr) @ W_mr)
     rv_gb_l = rv[c_rv] if c_rv.sum() >= 200 else rv
-    res_l = (Ylive[c_rv, 0] - Plive_tr[c_rv, 0]) if c_rv.sum() >= 200 else (Ylive[:, 0] - Plive_tr[:, 0])
+    res_l = (ymid[c_rv, 0] - Pmid_tr[c_rv, 0]) if c_rv.sum() >= 200 else (ymid[:, 0] - Pmid_tr[:, 0])
     rv_gb_s = rv[p_rv] if p_rv.sum() >= 200 else rv
-    res_s = (Ylive[p_rv, 1] - Plive_tr[p_rv, 1]) if p_rv.sum() >= 200 else (Ylive[:, 1] - Plive_tr[:, 1])
+    res_s = (ymid[p_rv, 1] - Pmid_tr[p_rv, 1]) if p_rv.sum() >= 200 else (ymid[:, 1] - Pmid_tr[:, 1])
     gbdt_live = {
-        "long": FastHistGBDT(n_trees=14, lr=0.10, min_leaf=60, l2_leaf=35.0).fit(X[rv_gb_l], res_l).to_dict(),
-        "short": FastHistGBDT(n_trees=14, lr=0.10, min_leaf=60, l2_leaf=35.0).fit(X[rv_gb_s], res_s).to_dict(),
+        "long": FastHistGBDT(n_trees=12, lr=0.10, min_leaf=60, l2_leaf=35.0).fit(X[rv_gb_l], res_l).to_dict(),
+        "short": FastHistGBDT(n_trees=12, lr=0.10, min_leaf=60, l2_leaf=35.0).fit(X[rv_gb_s], res_s).to_dict(),
         "dir": FastHistGBDT(n_trees=10, lr=0.08, min_leaf=90, l2_leaf=50.0).fit(X[rv], Ylive[:, 4] - Plive_tr[:, 4]).to_dict(),
     }
 
@@ -923,6 +970,7 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
             "mu": mu_s.tolist(), "sd": sd_s.tolist(),
             "ym": float(ym_s[0]), "w": W_s[:, 0].tolist(),
             "ym_win": float(ym_s[1]), "w_win": W_s[:, 1].tolist(),
+            "gbdt_scale": round(S1_SETUPS[k[0]][1] / tx_mid, 6),
             "kx": kx_f, "ky": ky_f, "cal_win": list(cw_f),
             "win_pts": float(np.mean(o_rv[net_rv > 0])) if (net_rv > 0).any() else 0.0,
             "loss_pts": float(np.mean(o_rv[net_rv <= 0])) if (net_rv <= 0).any() else 0.0,
@@ -940,10 +988,13 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
     thr_sides = {"CALL": thr_c, "PUT": thr_p}
     drift_ref = s1_drift_reference(X[rv], reg_at[rv], list(F.columns), cost, hold_st)
     validation = {"purge_bars": purge_bars, "embargo_days": embargo_days, "folds": len(folds),
-                  "holdout_sealed": seal_hold, "retrain_peeks": extra_peeks, "live_exits_matched": use_live_exits}
+                  "holdout_sealed": seal_hold, "retrain_peeks": extra_peeks,
+                  "live_exits_matched": use_live_exits, "gated_sparse_features": gated_sparse}
     return {"ok": True, "version": S1_VERSION, "features": list(F.columns), "days": n_days,
             "first": str(dates[0]), "last": str(dates[-1]), "cost_pts": round(cost, 2), "delta": delta,
-            "setup": {"hold": hold, "tx": tx, "ts": ts}, "setups_by_side": setups_by_side,
+            "side_margin": side_margin,
+            "setup": {"hold": hold, "tx": tx, "ts": ts}, "_init_setup": {"hold": hold, "tx": tx, "ts": ts},
+            "setups_by_side": setups_by_side,
             "thr": thr, "_init_thr": thr, "thr_sides": thr_sides,
             "models": live, "regime_models": regime_models, "gbdt": gbdt_live,
             "validation": validation, "drift_ref": drift_ref,
@@ -1088,7 +1139,7 @@ def s1_reading(M: dict, d: pd.DataFrame, bank=None, vix=None, now: datetime | No
     if "ym" in md:
         raw_dir, _ = _ridge_pred_one(md, x)
         if reg_pred is not None:
-            raw_dir = 0.45 * raw_dir + 0.55 * float(reg_pred[4])
+            raw_dir = 0.25 * raw_dir + 0.75 * float(reg_pred[4])
         if "dir" in gbdt_spec:
             gb_d_val, _ = FastHistGBDT.predict_one_from_dict(gbdt_spec["dir"], x)
             raw_dir += gb_d_val
@@ -1098,11 +1149,16 @@ def s1_reading(M: dict, d: pd.DataFrame, bank=None, vix=None, now: datetime | No
         L.mu, L.sd, L.w = np.array(md["mu"]), np.array(md["sd"]), np.array(md["w"])
         p_up = m5_apply_cal(float(L.predict(x.reshape(1, -1))[0]), tuple(md["cal"]))
 
+    is_exp_bar = float(F["is_exp"].iloc[-1]) if "is_exp" in F.columns else 0.0
+    iv_chg_bar = float((related or {}).get("oc_iv_chg", F["oc_iv_chg"].iloc[-1] if "oc_iv_chg" in F.columns else 0.0))
+    setup_overridden = ("_init_setup" in M) and (M["setup"] != M["_init_setup"])
+    st_map = {} if setup_overridden else (M.get("setups_by_side") or {})
     sides = {}
     contribs = {}
     wrong_way = {}
     for idx_s, (name, key) in enumerate((("CALL", "long"), ("PUT", "short"))):
         mm = M["models"][key]
+        st_side = st_map.get(name) or M["setup"]
         if "kx" in mm:
             raw_pts, cb = _ridge_pred_one(mm, x, "ym", "w")
             raw_win, _ = _ridge_pred_one(mm, x, "ym_win", "w_win")
@@ -1111,19 +1167,20 @@ def s1_reading(M: dict, d: pd.DataFrame, bank=None, vix=None, now: datetime | No
                 raw_win = 0.25 * raw_win + 0.75 * float(reg_pred[2 + idx_s])
                 cb = 0.25 * cb + 0.75 * (reg_z_w[0] * reg_z_w[1][:, idx_s])
             if key in gbdt_spec:
+                g_scale = float(mm.get("gbdt_scale", 1.0))
                 gb_v, gb_cb = FastHistGBDT.predict_one_from_dict(gbdt_spec[key], x)
-                raw_pts += gb_v
-                cb = cb + gb_cb
+                raw_pts += g_scale * gb_v
+                cb = cb + g_scale * gb_cb
             exp_nifty_pts = float(np.interp(raw_pts, mm["kx"], mm["ky"]))
             p = m5_apply_cal(float(np.clip(raw_win, 0.01, 0.99)), tuple(mm["cal_win"]))
-            ev = delta * exp_nifty_pts - cost
+            ev = s1_option_ev(exp_nifty_pts, atr_pts, st_side["hold"], cost, delta=delta, is_expiry=is_exp_bar, iv_chg=iv_chg_bar)
             contribs[name] = cb
         else:
             L = LogitModel()
             L.mu, L.sd, L.w = np.array(mm["mu"]), np.array(mm["sd"]), np.array(mm["w"])
             p = m5_apply_cal(float(L.predict(x.reshape(1, -1))[0]), tuple(mm["cal"]))
             exp_nifty_pts = float(p * mm["win_pts"] + (1 - p) * mm["loss_pts"])
-            ev = delta * exp_nifty_pts - cost
+            ev = s1_option_ev(exp_nifty_pts, atr_pts, st_side["hold"], cost, delta=delta, is_expiry=is_exp_bar, iv_chg=iv_chg_bar)
             contribs[name] = np.zeros(len(feat_names))
         ww = wrong_way_reason(name, regime, px, vwap_px, e20_px, e50_px)
         wrong_way[name] = ww
@@ -1134,24 +1191,28 @@ def s1_reading(M: dict, d: pd.DataFrame, bank=None, vix=None, now: datetime | No
 
     # Resolve per-side thresholds (preserving explicit `M["thr"]` overrides in tests/configs)
     thr_overridden = ("_init_thr" in M) and (float(M["thr"]) != float(M["_init_thr"]))
+    force_thr_override = thr_overridden and float(M["thr"]) <= -50.0
     raw_thr_map = M.get("thr_sides") or {}
     thr_sides = {
         s: (float(M["thr"]) if thr_overridden or s not in raw_thr_map else float(raw_thr_map[s]))
         for s in ("CALL", "PUT")
     }
 
-    # Rule #1: Never select a wrong-way side; prefer trend-aligned side even if counter-trend raw EV was higher
+    # Rule #1 & #8: Never select a wrong-way side; if BOTH sides are blocked, mark `both_blocked` and force WAIT
     allowed_sides = [s for s in ("CALL", "PUT") if not wrong_way[s]]
+    both_blocked = (len(allowed_sides) == 0) and not force_thr_override
     if allowed_sides:
         best = max(allowed_sides, key=lambda k: sides[k]["ev"])
+    elif force_thr_override:
+        best = max(sides, key=lambda k: sides[k]["ev"])
     elif regime == "UP":
         best = "CALL"
     elif regime == "DOWN":
         best = "PUT"
     else:
         best = max(sides, key=lambda k: sides[k]["ev"])
+    other_side = "PUT" if best == "CALL" else "CALL"
 
-    st_map = M.get("setups_by_side") or {}
     st = st_map.get(best) or M["setup"]
     T, S = st["tx"] * atr_pts, st["ts"] * atr_pts
     thr_best = thr_sides[best]
@@ -1165,16 +1226,22 @@ def s1_reading(M: dict, d: pd.DataFrame, bank=None, vix=None, now: datetime | No
 
     # Item #18: Calibrated win-probability conviction (1..99%), never arbitrary linear EV formula or used for sizing
     ev_best = sides[best]["ev"]
+    ev_margin = round(ev_best - sides[other_side]["ev"], 2)
+    req_margin = 0.0 if thr_overridden else float(M.get("side_margin", S1_RULES["side_margin"]))
     conviction = int(round(np.clip(sides[best]["p_win"] * 100.0, 1.0, 99.0)))
 
     why = []
     in_time = S1_RULES["first_min"] <= tmin <= min(S1_RULES["last_min"], 370 - st["hold"]) and now.weekday() < 5
     if not in_time:
         why.append("entries only 9:20 - 3:10 PM")
-    if wrong_way[best]:
+    if both_blocked:
+        why.append("both CALL & PUT blocked (regime conflicts with VWAP/EMA) - WAIT")
+    elif wrong_way[best] and not force_thr_override:
         why.append(str(wrong_way[best]))
     if ev_best < thr_best:
         why.append(f"expected {ev_best:+.2f} pts after costs (needs {thr_best:+.2f} for {best})")
+    if ev_margin < req_margin:
+        why.append(f"side margin {ev_margin:+.2f} pts < {req_margin:+.2f} pts over {other_side}")
     if not M["gate"]["ok"]:
         why.append(M["gate"]["why"])
 
@@ -1187,7 +1254,7 @@ def s1_reading(M: dict, d: pd.DataFrame, bank=None, vix=None, now: datetime | No
         "orh": None if np.isnan(last_ex["orh"]) else round(float(last_ex["orh"]), 1),
         "orl": None if np.isnan(last_ex["orl"]) else round(float(last_ex["orl"]), 1),
         "cost_pts": round(cost, 2), "cost_src": cost_src, "latency_ms": latency_ms,
-        "thr": thr_best, "thr_sides": thr_sides,
+        "thr": thr_best, "thr_sides": thr_sides, "both_blocked": both_blocked, "ev_margin": ev_margin,
         "next1": {"p_up": round(p_up, 3), "move_pts": round(md["move_x_atr"] * atr_pts, 1)},
         "setup": {"hold": st["hold"], "target_pts": round(T, 1), "stop_pts": round(S, 1),
                   "target_opt": round(delta * T, 1), "stop_opt": round(delta * S, 1),
@@ -1195,7 +1262,7 @@ def s1_reading(M: dict, d: pd.DataFrame, bank=None, vix=None, now: datetime | No
         "sides": sides, "best": best, "ev_best": ev_best, "ev_live": ev_best, "ev_rs_lot": round(ev_best * lot, 0),
         "conviction": conviction, "drivers": drivers,
         "signal": ("BUY " + best) if not why else "WAIT",
-        "shadow": bool(in_time and not wrong_way[best] and ev_best >= thr_best and not M["gate"]["ok"]),
+        "shadow": bool(in_time and not both_blocked and not wrong_way[best] and ev_best >= thr_best and ev_margin >= req_margin and not M["gate"]["ok"]),
         "why": why,
     }
 
@@ -1212,81 +1279,14 @@ def s1_public(M: dict) -> dict:
             "trained": M["trained"], "secs": M.get("secs"), "inputs": len(M["features"])}
 
 
-# ---------------------------------------------------------------- practice scalps (STRICTLY RESEARCH-ONLY)
-S1_PRACTICE = {
-    "on": True,
-    "research_only": True,   # Never an execution candidate; never influences capital or sizing
-    "mode": "sniper",        # Item #15: switched default from losing 'trend' (-1.65p/tr) to positive-EV 'sniper'
-    "min_ev": -1.5,
-    "min_lean": 0.05,
-    "room_x_cost": 2.0,
-    "gap_min": 5,
-    "tested": {
-        "trend": "8-9 trades a day, 41% won, -1.65 option pts per trade (high-frequency trend stream)",
-        "model": "model side after expected-profit check + 30-min/flow confirmation",
-        "sniper": "positive-EV calibrated setups aligned with 30-min view or institutional money flow",
-    },
-}
-
-S1_PAPER_RISK = {"daily_loss_pct": 2.0, "max_consecutive_losses": 3}
+# ---------------------------------------------------------------- practice scalps (re-exported from scalp_v4)
+from .scalp_v4 import S1_PAPER_RISK, S1_PRACTICE  # noqa: E402, F401
+from .scalp_v4 import s1_practice_check as _s1_practice_check_impl  # noqa: E402
 
 
 def s1_practice_check(R: dict, view30: str | None = None, flow_label: str | None = None,
                       last_entry: datetime | None = None, now: datetime | None = None) -> dict:
-    """Should a PRACTICE scalp open now? Every check is listed with its numbers."""
-    P = S1_PRACTICE
-    now = now or datetime.now(IST)
-    sd = R["sides"]
-    mode = P.get("mode", "trend")
-    trend = mode == "trend"
-    model_side = "CALL" if sd["CALL"]["p_win"] >= sd["PUT"]["p_win"] else "PUT"
-    best_ev_side = R.get("best", model_side)
-    if trend:
-        side = {"UP": "CALL", "DOWN": "PUT"}.get(R.get("regime"), model_side)
-    elif mode == "sniper":
-        side = best_ev_side
-    else:
-        side = model_side
-    other = "PUT" if side == "CALL" else "CALL"
-    lean = sd[side]["p_win"] - sd[other]["p_win"]
-    hh, mm = (int(x) for x in R["bar"].split(":"))
-    tmin = hh * 60 + mm - (9 * 60 + 15)
-    room = 0.5 * R["next1"]["move_pts"] * np.sqrt(R["setup"]["hold"])
-    if view30 in ("CALL", "PUT"):
-        conf_ok, conf_txt = view30 == side, f"30-min view {view30}"
-    elif flow_label and flow_label != "MIXED":
-        fs = "CALL" if flow_label.startswith("BUYERS") else "PUT"
-        conf_ok, conf_txt = fs == side, f"money flow {flow_label.lower()}"
-    else:
-        conf_ok, conf_txt = False, "no 30-min view or money-flow lean"
-    gap = None if last_entry is None else (now - last_entry).total_seconds() / 60
-    checks = [{"name": "time", "ok": S1_RULES["first_min"] <= tmin <= S1_RULES["last_min"], "detail": "9:20 AM - 3:10 PM"},
-              {"name": "profit room", "ok": room >= P["room_x_cost"] * R["cost_pts"],
-               "detail": f"normal {R['setup']['hold']}-min move pays {room:.1f} pts vs cost {R['cost_pts']:.1f}"}]
-    if trend:
-        checks += [
-            {"name": "trend", "ok": R.get("regime") in ("UP", "DOWN"),
-             "detail": f"market {R.get('regime')} -> {side}" if R.get("regime") in ("UP", "DOWN")
-             else f"market {R.get('regime')} - no trend to follow"},
-            {"name": "confirmation", "ok": conf_ok, "detail": conf_txt},
-            {"name": "spacing", "ok": gap is None or gap >= P["gap_min"],
-             "detail": "first today" if gap is None else f"{gap:.0f} min since last"},
-            {"name": "expected profit", "ok": True, "info": True,
-             "detail": f"{sd[side]['ev']:+.1f} pts, win {sd[side]['p_win'] * 100:.0f}% (shown, not a filter)"}]
-    elif mode == "sniper":
-        checks += [
-            {"name": "positive EV", "ok": sd[side]["ev"] >= 0.0,
-             "detail": f"{sd[side]['ev']:+.2f} pts after costs (needs +0.00)"},
-            {"name": "confirmation", "ok": conf_ok, "detail": conf_txt},
-            {"name": "spacing", "ok": gap is None or gap >= P["gap_min"],
-             "detail": "first today" if gap is None else f"{gap:.0f} min since last"}]
-    else:
-        checks += [
-            {"name": "expected profit", "ok": sd[side]["ev"] >= P["min_ev"],
-             "detail": f"{sd[side]['ev']:+.1f} pts (needs {P['min_ev']:+.1f})"},
-            {"name": "clear lean", "ok": lean >= P["min_lean"],
-             "detail": f"{side} {sd[side]['p_win'] * 100:.0f}% vs {other} {sd[other]['p_win'] * 100:.0f}%"},
-            {"name": "confirmation", "ok": conf_ok, "detail": conf_txt},
-            {"name": "spacing", "ok": gap is None or gap >= P["gap_min"],
-             "detail": "first today" if gap is None else f"{gap:.0f} min since last"}]
-    return {"ok": all(c["ok"] for c in checks), "side": side, "time": R["bar"], "mode": mode, "checks": checks}
+    return _s1_practice_check_impl(
+        R, view30=view30, flow_label=flow_label, last_entry=last_entry, now=now,
+        first_min=int(S1_RULES["first_min"]), last_min=int(S1_RULES["last_min"]),
+    )

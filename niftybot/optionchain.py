@@ -154,9 +154,17 @@ def oc_summary(js: dict, spot: float | None = None, now: datetime | None = None)
     return out
 
 
-def oc_fetch(feed) -> dict:
-    """NSE's newer option-chain API first (needs an expiry), then the older one."""
+def oc_fetch(feed, spot: float | None = None, angel=None) -> dict:
+    """Angel One SmartAPI NFO first when configured (#42), then NSE's v3 option-chain API, then legacy NSE."""
     errors = []
+    try:
+        from .scalp_pipeline import angel_nfo_option_chain
+
+        ang_js = angel_nfo_option_chain(spot, angel=angel)
+        if ang_js and ((ang_js.get("records") or {}).get("data")):
+            return ang_js
+    except Exception as e_ang:
+        errors.append(f"angel: {e_ang}")
     try:
         info = feed.nse_json("/api/option-chain-contract-info?symbol=NIFTY")
         exps = sorted((e for e in (info or {}).get("expiryDates") or [] if _parse_exp(e) and _parse_exp(e) >= today_ist()),
@@ -328,8 +336,9 @@ class OptionChainWatch:
     """Fetches the Nifty option chain every minute while the market is open and records it."""
     EVERY = 60.0
 
-    def __init__(self, feed, spot=None, stop=None, on_update=None):
+    def __init__(self, feed, spot=None, stop=None, on_update=None, angel=None):
         self.feed, self.spot, self.stop = feed, spot or (lambda: None), stop or STOP_REQUESTED
+        self.angel = angel
         self.on_update = on_update or (lambda s: None)
         self.last: dict | None = None
         self.prev: dict | None = None
@@ -339,8 +348,9 @@ class OptionChainWatch:
 
     def once(self, now: datetime | None = None) -> dict | None:
         now = now or datetime.now(IST)
-        js = oc_fetch(self.feed)
-        S = oc_summary(js, self.spot(), now)
+        cur_spot = self.spot()
+        js = oc_fetch(self.feed, spot=cur_spot, angel=self.angel)
+        S = oc_summary(js, cur_spot, now)
         if S is None:
             raise RuntimeError("option chain reply had no usable rows")
         if self.last:

@@ -263,10 +263,12 @@ class TestOptionChain(Base):
 
 class TestScalpPage(Base):
     def test_page_has_scalp_card(self):
-        html = (ROOT / "web" / "dashboard.html").read_text()
-        for k in ('id="scalpTop"', 'addEventListener("scalp"', "/api/scalp", "renderScalp", "Paper scalps", "P&L ₹", "Balance ₹"):
-            self.assertIn(k, html)
-        self.assertNotIn("innerHTML", html)
+        fe_src = "\n".join(
+            p.read_text() for p in sorted((ROOT / "frontend" / "src").rglob("*")) if p.suffix in (".ts", ".tsx")
+        )
+        for k in ('addEventListener("scalp"', "/api/scalp", "Scalp Execution Ticket", "Paper Scalps", "P&amp;L ₹", "Equity"):
+            self.assertIn(k, fe_src)
+        self.assertNotIn("dangerouslySetInnerHTML", fe_src)
         self.assertIn("scalp", sys.modules["niftybot"].MODULES)
         self.assertIn("optionchain", sys.modules["niftybot"].MODULES)
 
@@ -566,9 +568,9 @@ class TestMoneyFlow(Base):
         self.assertIn("MONEY FLOW", R["verdict"])
 
     def test_page_and_engine_show_flow(self):
-        html = (ROOT / "web" / "dashboard.html").read_text()
-        for k in ('id="scalpFlow"', "renderFlow", "Money flow · live", "Not tested yet"):
-            self.assertIn(k, html)
+        fe_src = "\n".join(p.read_text() for p in sorted((ROOT / "frontend" / "src").rglob("*.tsx")))
+        for k in ("50-Stock Cash &amp; Futures Flow", "Sector Breadth", "OBI"):
+            self.assertIn(k, fe_src)
         eng = b.ScalpEngine(None)
         eng.flow = types.SimpleNamespace(public=lambda: {"lean": {"label": "MIXED"}})
         self.assertEqual(eng.state()["flow"]["lean"]["label"], "MIXED")
@@ -634,9 +636,9 @@ class TestPracticeScalps(Base):
         self.assertIn("checks", st["practice"]["check"])
 
     def test_page_shows_practice(self):
-        html = (ROOT / "web" / "dashboard.html").read_text()
-        for k in ("Practice scalps", "only after the profit check", "PRACTICE "):
-            self.assertIn(k, html)
+        fe_src = "\n".join(p.read_text() for p in sorted((ROOT / "frontend" / "src").rglob("*.tsx")))
+        for k in ("Practice Stream", "Research Only", "practice_mode"):
+            self.assertIn(k, fe_src)
 
 
 class TestPracticeTrend(TestPracticeScalps):

@@ -320,17 +320,12 @@ def is_regular_session_timestamp(ts_val: object) -> bool:
 
 
 def s1_write_open_pos(pos: dict | None, unrealised_rs: float = 0.0) -> None:
-    """Persist open execution scalp position atomically on disk so the isolated order-bot subprocess
-    shares live scalp exposure, open risk, and unrealized P&L."""
+    """Persist open execution scalp position atomically in SQLite (`ExecDB`) + mirror file."""
     try:
-        if not pos or pos.get("kind") not in ("signal", "manual"):
-            S1_OPEN_POS_FILE.unlink(missing_ok=True)
-            return
-        S1_OPEN_POS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"pos": pos, "unrealised_rs": round(float(unrealised_rs), 2), "ts": time.time()}
-        tmp = S1_OPEN_POS_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, default=str))
-        os.replace(tmp, S1_OPEN_POS_FILE)
+        from . import config as _c
+        from .scalp_v4 import sync_write_open_pos
+
+        sync_write_open_pos(pos, unrealised_rs, S1_OPEN_POS_FILE, _c.DB_FILE)
     except Exception as e:
         log.warning("Could not persist open scalp position %s: %s", S1_OPEN_POS_FILE, e)
 
@@ -348,29 +343,14 @@ def shift_expiry_for_holidays(d: date, holidays: set[date] | None = None) -> dat
 
 def s1_read_open_pos(day: date | None = None, now_ts: float | None = None,
                      max_age_s: float = S1_OPEN_POS_MAX_AGE_S) -> tuple[dict | None, float]:
-    """Read cross-process open execution scalp position from disk if opened during today's regular session.
-    If the file timestamp is older than `max_age_s` (~30s, e.g. after a dashboard crash), keeps counting
-    the position's open risk/outlay while zeroing out stale unrealized P&L."""
-    if not S1_OPEN_POS_FILE.exists():
-        return None, 0.0
-    raw = json.loads(S1_OPEN_POS_FILE.read_text())
-    pos = raw.get("pos")
-    if not isinstance(pos, dict) or pos.get("kind") not in ("signal", "manual"):
-        return None, 0.0
-    if int(pos.get("valid", 1)) == 0:
-        return None, 0.0
-    et = str(pos.get("entry_time") or "")
-    if day is not None and et[:10] != str(day):
-        return None, 0.0
-    if et and not is_regular_session_timestamp(et):
-        return None, 0.0
-    ref_ts = float(now_ts if now_ts is not None else time.time())
-    file_ts = float(raw.get("ts") or 0.0)
-    age_s = max(0.0, ref_ts - file_ts) if file_ts > 0 else (max_age_s + 1.0)
-    is_stale = age_s > max_age_s
-    pos_out = {**pos, "stale_open_pos": is_stale, "age_s": round(age_s, 1)}
-    unreal = 0.0 if is_stale else float(raw.get("unrealised_rs") or 0.0)
-    return pos_out, unreal
+    """Read cross-process open execution scalp position from SQLite (`ExecDB`) with file sync."""
+    from . import config as _c
+    from .scalp_v4 import sync_read_open_pos
+
+    return sync_read_open_pos(
+        S1_OPEN_POS_FILE, _c.DB_FILE, is_regular_session_timestamp,
+        day=day, now_ts=now_ts, max_age_s=max_age_s,
+    )
 
 
 def write_risk_reservation(approval_id: str, book: str, asset: str, symbol: str, qty: int,

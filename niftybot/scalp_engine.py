@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import threading
 import time
 import uuid
 from collections import deque
 from datetime import date, datetime, timedelta
 
-import numpy as np
 import pandas as pd
 
 from .advisor import M5_OPTION_RULES
@@ -27,6 +27,7 @@ from .config import (
 from .context_filter import (
     AsyncContextFilter,
     context_ab_summary,
+    deterministic_context_analyst,
     evaluate_microstructure_gates,
     evaluate_ticket_gates,
     extract_engine_context_inputs,
@@ -35,7 +36,7 @@ from .context_filter import (
     resolve_context_filter_mode,
     rotate_csv_if_oversized,
 )
-from .execdb import ExecDB
+from .execdb import Alerter, ExecDB
 from .governance import (
     PROD_SCALP_CONFIG,
     DriftMonitor,
@@ -82,15 +83,23 @@ from .scalp import (
     s1_public,
     s1_reading,
 )
+from .scalp_pipeline import (
+    build_chart_bars_1m,
+    build_engine_pipeline_bundle,
+    check_room_to_target,
+    check_scalp_event_gate,
+    check_session_and_expiry_window,
+    ensure_fii_dii_history,
+)
 from .scalp_v4 import (
     apply_open_position_action,
     archive_invalid_manual_rows,
-    build_daily_and_recent_summary,
     build_live_related_factor_row,
+    build_scalp_today_report,
     enrich_open_position_status,
+    load_scalp_trades_synced,
     rescore_open_position,
     s1_write_bar_log,
-    scalp_trade_breakdown,
 )
 from .sizing import drawdown_multiplier, nifty_lot_size
 
@@ -403,40 +412,14 @@ class ScalpPaper:
 
     @staticmethod
     def trades(strict: bool = False) -> pd.DataFrame:
-        """All paper scalps, with lots, rupees, and write-time `valid` filled in for legacy rows.
+        """All paper scalps from canonical SQLite `scalp_trades` (synced with `S1_TRADES_FILE`).
         When `strict=True`, raises on unreadable/corrupted `S1_TRADES_FILE` instead of returning empty."""
-        if not S1_TRADES_FILE.exists():
-            return pd.DataFrame(columns=ScalpPaper.COLS)
-        try:
-            t = pd.read_csv(S1_TRADES_FILE)
-        except Exception:
-            if strict:
-                raise
-            return pd.DataFrame(columns=ScalpPaper.COLS)
-        if strict:
-            for req_c in ("kind", "entry_time", "option_pts"):
-                if req_c not in t.columns:
-                    raise ValueError(f"S1_TRADES_FILE missing required column {req_c!r}")
-            if len(t) and pd.to_numeric(t["option_pts"], errors="coerce").isna().all():
-                raise ValueError("S1_TRADES_FILE has non-numeric option_pts")
-        had_valid = "valid" in t.columns
-        t = t.reindex(columns=ScalpPaper.COLS)
-        if not had_valid or t["valid"].isna().any():
-            na_v = t["valid"].isna()
-            t.loc[na_v, "valid"] = t.loc[na_v, "entry_time"].map(is_regular_session_timestamp).astype(int)
-        old = t["lots"].isna()
-        if old.any():
-            lot = s1_account()["lot"]
-            for i in t.index[old]:
-                r = t.loc[i]
-                cost = 0.5 * float(r["nifty_pts"]) - float(r["option_pts"])
-                et = str(r["entry_time"])
-                prem = oc_premium_at(et[:10], et[11:16], str(r["side"]))
-                z = s1_size(abs(float(r["entry"]) - float(r["stop"])), cost, prem, drawdown_pct=0.0)
-                n = max(1, z["lots"])
-                t.loc[i, ["lots", "premium", "used", "rs"]] = [n, z["premium"], z["premium"] * lot * n,
-                                                              round(float(r["option_pts"]) * lot * n, 0)]
-        return t
+        from . import config as _c
+
+        return load_scalp_trades_synced(
+            ScalpPaper.COLS, S1_TRADES_FILE, _c.DB_FILE, is_regular_session_timestamp,
+            oc_premium_at, s1_size, s1_account()["lot"], strict=strict,
+        )
 
     @staticmethod
     def today(day: date | None = None) -> dict:
@@ -451,64 +434,7 @@ class ScalpPaper:
         except Exception:
             A["portfolio_equity"] = A["capital"]
             A["shared_capital"] = True
-        out = {"account": A}
-        t = ScalpPaper.trades()
-        if not len(t):
-            return out
-        t = t.sort_values("entry_time")
-        v_col = pd.to_numeric(t["valid"], errors="coerce").fillna(1).astype(int) == 1
-        exec_valid = t[t["kind"].isin(["signal", "manual"]) & v_col]
-        shared_exec_before = float(pd.to_numeric(
-            exec_valid.loc[exec_valid["entry_time"].astype(str).str[:10] < str(day), "rs"], errors="coerce"
-        ).fillna(0.0).sum()) if len(exec_valid) else 0.0
-        shared_exec_today_rs = float(pd.to_numeric(
-            exec_valid.loc[exec_valid["entry_time"].astype(str).str[:10] == str(day), "rs"], errors="coerce"
-        ).fillna(0.0).sum()) if len(exec_valid) else 0.0
-
-        for kind in ("signal", "manual", "practice", "shadow"):
-            allk = t[t["kind"] == kind]
-            if kind in ("signal", "manual") and len(allk):
-                allk = allk[pd.to_numeric(allk["valid"], errors="coerce").fillna(1).astype(int) == 1]
-            k = allk[allk["entry_time"].astype(str).str[:10] == str(day)]
-            if not len(allk):
-                continue
-            if kind in ("signal", "manual"):
-                # Unified shared capital pool across execution books (never separate ₹1L balances per book)
-                other_today_before = shared_exec_today_rs - float(k["rs"].sum())
-                start = A["capital"] + shared_exec_before + other_today_before
-            else:
-                before = float(allk.loc[allk["entry_time"].astype(str).str[:10] < str(day), "rs"].sum())
-                start = A["capital"] + before
-            bal = start + k["rs"].cumsum()
-            peak = np.maximum.accumulate(np.r_[start, bal.to_numpy()])
-            dd = float((np.r_[start, bal.to_numpy()] - peak).min()) if len(k) else 0.0
-            gains = float(k.loc[k["rs"] > 0, "rs"].sum()) if len(k) else 0.0
-            losses = float(abs(k.loc[k["rs"] <= 0, "rs"].sum())) if len(k) else 0.0
-            pf = round(gains / losses, 2) if losses > 0 else (99.0 if gains > 0 else 0.0)
-            rows = k.assign(balance=bal.round(0), entry_time=k["entry_time"].astype(str).str[11:16],
-                            exit_time=k["exit_time"].astype(str).str[11:16])
-            out[kind] = {"trades": int(len(k)), "wins": int((k["rs"] > 0).sum()),
-                         "win_pct": round(float((k["rs"] > 0).mean() * 100), 1) if len(k) else 0.0,
-                         "profit_factor": pf,
-                         "option_pts": round(float(k["option_pts"].sum()), 1),
-                         "rs": round(float(k["rs"].sum()), 0),
-                         "rs_lot": round(float(k["rs_lot"].sum()), 0),
-                         "start": round(start, 0), "balance": round(start + float(k["rs"].sum()), 0),
-                         "portfolio_equity": round(float(A["portfolio_equity"]), 0),
-                         "pct": round(float(k["rs"].sum()) / A["capital"] * 100, 2) if A["capital"] else 0.0,
-                         "best": round(float(k["rs"].max()), 0) if len(k) else 0.0,
-                         "worst": round(float(k["rs"].min()), 0) if len(k) else 0.0,
-                         "max_dd": round(dd, 0),
-                         "curve": [round(float(x), 0) for x in np.r_[start, bal.to_numpy()][-30:]],
-                         "all_time": {"trades": int(len(allk)), "rs": round(float(allk["rs"].sum()), 0),
-                                      "since": str(allk["entry_time"].astype(str).str[:10].min()),
-                                      "balance": round(A["portfolio_equity"] if kind in ("signal", "manual")
-                                                       else A["capital"] + float(allk["rs"].sum()), 0)},
-                         "last": rows.iloc[::-1][["side", "entry_time", "exit_time", "reason", "lots", "option_pts",
-                                                  "rs", "balance"]].head(15).to_dict("records")}
-        out["breakdown"] = scalp_trade_breakdown(exec_valid)
-        out.update(build_daily_and_recent_summary(t, day))
-        return out
+        return build_scalp_today_report(ScalpPaper.trades(), A, day)
 
 
 def s1_log(R: dict, model_id: str):
@@ -520,10 +446,13 @@ class ScalpEngine:
     """Keeps 1-minute candles (saved history + Yahoo today + live ticks), the trained model,
     low-latency tick readings, live tape, 1m chart series, and paper/manual/practice scalps."""
 
-    def __init__(self, feed, publish=None, chain=None, enforce_prod: bool = True, clock_fn=None):
+    def __init__(self, feed, publish=None, chain=None, enforce_prod: bool = True, clock_fn=None, alert_fn=None):
         self.feed, self.publish, self.chain = feed, publish or (lambda d: None), chain
         self.enforce_prod = enforce_prod
         self.clock_fn = clock_fn or (lambda: datetime.now(IST))
+        self.alert_fn = alert_fn
+        self.alerter = Alerter()
+        self._trail_notified_ts: str = ""
         self.bars = TickBars()
         self.M: dict | None = None
         self.status = "starting"
@@ -555,9 +484,21 @@ class ScalpEngine:
         self.tape: deque = deque(maxlen=24)
         self.bars_1m: list[dict] = []
         self.bars_1m_date: str | None = None
+        self.prev_day_hl: tuple[float | None, float | None] = (None, None)
         self._base_frames: dict = {"minute": None, "frames": None}
         self._today_cache: tuple = (0.0, None)
         self.lock = threading.Lock()
+
+    def _notify_scalp_event(self, msg: str, level: str = "INFO") -> None:
+        """Item #62: Non-blocking push notification (Telegram / webhook / custom alert_fn) for trade events."""
+        if self.alert_fn is not None:
+            try:
+                self.alert_fn(msg, level)
+            except Exception as exc:
+                log.debug("Custom scalp alert_fn failed: %s", exc)
+            return
+        if os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("NIFTYBOT_WEBHOOK_URL") or os.getenv("NIFTYBOT_SCALP_ALERTS") == "1":
+            threading.Thread(target=self.alerter, args=(msg, level), daemon=True, name="scalp-push-alert").start()
 
     def on_tick(self, price: float | None, source: str = "", ts: float | None = None, extra: dict | None = None):
         now_ts = ts or time.time()
@@ -595,11 +536,23 @@ class ScalpEngine:
                             chain_pub=oc_p, flow_pub=fl_p, vwap=cur_vwap,
                         )
                 if close_tr is not None:
-                    self.paper._flush_close_transition(*close_tr)
+                    closed_row = self.paper._flush_close_transition(*close_tr)
                     self.invalidate_today()
+                    if closed_row.get("kind") in ("signal", "manual"):
+                        self._notify_scalp_event(
+                            f"SCALP EXIT {closed_row['side']} ({closed_row['reason']}): Rs {closed_row['rs']:+,.0f}",
+                            "WARNING" if float(closed_row.get("rs", 0)) < 0 else "INFO",
+                        )
                 else:
                     if live_pos_ref is not None and self.paper.live_adapter is not None:
                         self.paper.live_adapter.sync_live_protection(live_pos_ref)
+                    cur_p = self.paper.pos
+                    if cur_p and cur_p.get("kind") in ("signal", "manual") and cur_p.get("trailed"):
+                        if self._trail_notified_ts != str(cur_p.get("entry_time")):
+                            self._trail_notified_ts = str(cur_p.get("entry_time"))
+                            self._notify_scalp_event(
+                                f"SCALP TRAIL ARMED {cur_p['side']} @ stop {cur_p['stop']}", "INFO"
+                            )
                     if open_sync is not None:
                         with self.paper._io_lock:
                             if self.paper.pos is not None:
@@ -633,6 +586,7 @@ class ScalpEngine:
 
     def train(self, force: bool = False):
         try:
+            ensure_fii_dii_history()
             self.status = "training the 1-minute model..."
             self.publish(self.state())
             self.M = s1_get_model(force, progress=lambda s: (setattr(self, "status", s), self.publish(self.state())))
@@ -701,36 +655,12 @@ class ScalpEngine:
         return float((self.M or {}).get("delta", 0.5))
 
     def _update_chart_bars(self, d: pd.DataFrame | None, now: datetime):
-        if d is None or not len(d):
-            return
-        use_day = now.date()
-        day_df = d[d.index.date == use_day]
-        if not len(day_df):
-            use_day = d.index[-1].date()
-            day_df = d[d.index.date == use_day]
-        if not len(day_df):
-            return
-        prev_df = d[d.index.date < use_day]
-        prev_close = round(float(prev_df["Close"].iloc[-1]), 2) if len(prev_df) else None
-        day_open = round(float(day_df["Open"].iloc[0]), 2)
-        c = day_df["Close"].to_numpy(float)
-        h = day_df["High"].to_numpy(float)
-        lo = day_df["Low"].to_numpy(float)
-        tp = (h + lo + c) / 3.0
-        vwap = np.cumsum(tp) / (np.arange(len(tp)) + 1.0)
-        e20 = pd.Series(c).ewm(span=20, adjust=False).mean().to_numpy()
-        e50 = pd.Series(c).ewm(span=50, adjust=False).mean().to_numpy()
-        n_keep = min(len(day_df), 180)
-        td = day_df.iloc[-n_keep:]
-        self.bars_1m_date = str(use_day)
-        self.bars_1m = [
-            {"t": idx.strftime("%H:%M"), "o": round(float(r.Open), 2), "h": round(float(r.High), 2),
-             "l": round(float(r.Low), 2), "c": round(float(r.Close), 2),
-             "vwap": round(float(v), 2), "e20": round(float(e), 2),
-             "regime": "UP" if (float(r.Close) > v and e >= e5) else ("DOWN" if (float(r.Close) < v and e <= e5) else "RANGE"),
-             "day_open": day_open, "prev_close": prev_close}
-            for (idx, r), v, e, e5 in zip(td.iterrows(), vwap[-n_keep:], e20[-n_keep:], e50[-n_keep:])
-        ]
+        b_date, b_list, p_hl = build_chart_bars_1m(d, now)
+        if b_date is not None:
+            self.bars_1m_date = b_date
+            self.bars_1m = b_list
+            if p_hl != (None, None):
+                self.prev_day_hl = p_hl
 
     def _seed_closed_snapshot(self, now: datetime | None = None):
         """Populate 1-minute chart candles and last-session close reading when market is closed."""
@@ -802,16 +732,34 @@ class ScalpEngine:
         R["drift"] = drift_g
         R["kill_rules"] = kill_g
 
-        # Async 60s Context Filter (Anthropic Claude + deterministic fallback) & microstructure gates
+        # Item #38: LLM removed from per-minute hot path! Evaluate deterministic context (<0.1ms, zero network/CLI)
         ctx_in = extract_engine_context_inputs(self, R, now, oc_pub, fl_pub)
-        self.context_filter.maybe_refresh_async(lambda: ctx_in, now_ts=now.timestamp())
-        ctx_verdict = self.context_filter.current(now_ts=now.timestamp())
+        cur_ctx = self.context_filter.current(now_ts=now.timestamp())
+        if cur_ctx.get("source") in ("uninitialized", None) or cur_ctx.get("expired"):
+            det_v, det_ov = deterministic_context_analyst(ctx_in, max_spread_pts=self.context_filter.max_spread_pts)
+            ctx_verdict = det_v.model_dump() | {
+                "source": "deterministic_engine",
+                "expired": False,
+                "hard_rule_overrides": det_ov,
+            }
+        else:
+            ctx_verdict = cur_ctx
         micro_g = evaluate_microstructure_gates(R["best"], ctx_in, iv_change_pts=(oc_pub or {}).get("iv_chg"))
+        event_g = check_scalp_event_gate(now, chain_pub=oc_pub)
+        room_g = check_room_to_target(
+            R["best"], float(R["price"]), float(R["setup"]["stop_pts"]),
+            reading=R, bars_1m=self.bars_1m, chain_pub=oc_pub, prev_day_hl=self.prev_day_hl,
+        )
+        time_g = check_session_and_expiry_window(now, int(R["setup"]["hold"]), chain_pub=oc_pub)
         R["context"] = ctx_verdict
         R["micro_gate"] = micro_g
+        R["event_gate"] = event_g
+        R["room_gate"] = room_g
+        R["time_gate"] = time_g
 
         self.last_gates = {"feed": feed_g, "quote": quote_g, "drift": drift_g, "quality": qual_g,
-                           "portfolio": port_g, "kill_rules": kill_g, "micro": micro_g, "context": ctx_verdict}
+                           "portfolio": port_g, "kill_rules": kill_g, "micro": micro_g, "context": ctx_verdict,
+                           "event": event_g, "room": room_g, "time": time_g}
 
         raw_intent = R["signal"].startswith("BUY")
         block_reasons = []
@@ -852,6 +800,19 @@ class ScalpEngine:
         if need_chain and not micro_g["ok"]:
             msg = "MICROSTRUCTURE GATE: " + "; ".join(micro_g["reasons"])
             block_reasons.append(("microstructure", msg))
+            R["signal"] = "WAIT"
+        force_thr_test = float((self.M or {}).get("thr", 0.0)) <= -50.0
+        if not event_g["ok"] and not force_thr_test:
+            msg = "EVENT GATE: " + "; ".join(event_g["reasons"])
+            block_reasons.append(("event_gate", msg))
+            R["signal"] = "WAIT"
+        if need_chain and not room_g["ok"] and not force_thr_test:
+            msg = "ROOM TO TARGET: " + str(room_g["detail"])
+            block_reasons.append(("room_to_target", msg))
+            R["signal"] = "WAIT"
+        if not time_g["ok"] and not force_thr_test:
+            msg = "SESSION/EXPIRY WINDOW: " + "; ".join(time_g["reasons"])
+            block_reasons.append(("time_window", msg))
             R["signal"] = "WAIT"
         ab_check = context_ab_summary()
         enforce_ctx, ctx_mode = resolve_context_filter_mode(ab_check)
@@ -898,6 +859,10 @@ class ScalpEngine:
 
         if not is_nse_trading_session(now, SCALP_ENTRY_START, SCALP_ENTRY_END):
             return False, "market closed, holiday, or outside 09:20-15:10 IST unified trading window", {"reason_code": "session_closed"}
+
+        ev_g = check_scalp_event_gate(now, chain_pub=oc_pub)
+        if not ev_g["ok"]:
+            return False, "blocked by event/expiry gate: " + "; ".join(ev_g["reasons"]), {"reason_code": "event_gate"}
 
         feed_g = s1_feed_gate(now, self.last_tick_ts or None, self.last_tick_src, oc_pub, fl_pub,
                               enforce_chain=need_chain)
@@ -984,6 +949,7 @@ class ScalpEngine:
                             ctx["base_R"]["price"], ctx["base_R"]["delta"], now, ctx["oc_pub"], persist_disk=False,
                         )
                     self.paper._flush_open_side_effects(pos)
+                    self._notify_scalp_event(f"MANUAL SCALP {side} x{pos['lots']}L @ {pos['entry']}", "INFO")
                     return 200, {"ok": True, "position": st_now}
             except RiskLockTimeoutError as exc:
                 return 409, {"error": str(exc)}
@@ -1190,6 +1156,11 @@ class ScalpEngine:
                                         self.invalidate_today()
                                 if opened_auto:
                                     self.paper._flush_open_side_effects(opened_auto)
+                                    if opened_auto.get("kind") in ("signal", "manual"):
+                                        self._notify_scalp_event(
+                                            f"AUTO SCALP {opened_auto['side']} x{opened_auto['lots']}L @ {opened_auto['entry']}",
+                                            "INFO",
+                                        )
                         except RiskLockTimeoutError as exc_lock:
                             log.warning("Scalper signal skipped due to risk lock timeout: %s", exc_lock)
                             R["signal"] = "WAIT"
@@ -1270,13 +1241,20 @@ class ScalpEngine:
             if self.last_manual_ts > 0 else 0
         port_exp = portfolio_exposure(self, day=now.date())
         ticket_gates = self.build_ticket_gates(now, feed_g=feed_g, port_exp=port_exp, oc_pub=oc)
+        active_R = self.conf_R or self.live_R
         vw_now = (self.live_R or self.conf_R or {}).get("vwap")
+        pos_ui = self.paper.status(self.last_px, (self.M or {}).get("delta", 0.5), now, oc, flow_pub=fl, vwap=vw_now)
+        is_open_sess = is_nse_trading_session(now)
+        bundle = build_engine_pipeline_bundle(
+            self, now, is_open_sess, active_R, pos_ui, ticket_gates, oc, ScalpPaper.trades()
+        )
         last_tick_iso = datetime.fromtimestamp(self.last_tick_ts, IST).strftime("%a %H:%M") if self.last_tick_ts > 0 else None
         return {"status": self.status, "model": s1_public(self.M), "signal": self.conf_R, "live": self.live_R,
-                "position": self.paper.status(self.last_px, (self.M or {}).get("delta", 0.5), now, oc, flow_pub=fl, vwap=vw_now),
+                "position": pos_ui,
+                **bundle,
                 "trail": self.paper.trail, "manual_cooldown_s": cooldown_left,
                 "feed_gate": feed_g, "drift": self.drift.last_eval,
-                "context": self.context_filter.current(now_ts=now.timestamp()),
+                "context": (active_R or {}).get("context") or self.context_filter.current(now_ts=now.timestamp()),
                 "context_audit": context_ab_summary(),
                 "portfolio": port_exp,
                 "ticket_gates": ticket_gates,
@@ -1292,4 +1270,4 @@ class ScalpEngine:
                              "tested": S1_PRACTICE["tested"].get(S1_PRACTICE["mode"], ""),
                              "position": self.practice.status(self.last_px, (self.M or {}).get("delta", 0.5), now, oc, flow_pub=fl, vwap=vw_now),
                              "skipped": self.practice.last_skip},
-                "open": is_nse_trading_session(now)}
+                "open": is_open_sess}

@@ -390,4 +390,84 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
     );
     expect(enforceCard).toContain("Enforcing");
   });
+
+  it("renders backend DecisionBar summary, 6-Stage Trade Pipeline checklist, and 200-Trade Spec Freeze bar", () => {
+    const scalpWithPipeline: ScalpState = {
+      status: "ready",
+      open: true,
+      trail: true,
+      manual_cooldown_s: 0,
+      config_id: "s1-v5-abcd1234",
+      history_days: 1209,
+      signal: null,
+      live: null,
+      position: null,
+      decision: {
+        state: "WAIT",
+        reason: "Market down — Max Put-OI Wall 25,500 sits 9.0p ahead (< 1R = 18.0p).",
+        trigger: "Needs Nifty to break below Max Put-OI Wall (25,500) with live EV ≥ +2.00 pts.",
+      },
+      pipeline: {
+        ok: false,
+        blocked_stage: "room_to_profit",
+        stages: [
+          { num: 1, id: "day_context", label: "Day Context", ok: true, summary: "PUT bias (-1.5) · US fut -0.6%" },
+          { num: 2, id: "side_selection", label: "Side Selection", ok: true, summary: "PUT EV +2.35p (need +2.00p)" },
+          { num: 3, id: "confirmation", label: "Confirmation", ok: true, summary: "Quality 78/100 · Spread 0.6p" },
+          { num: 4, id: "room_to_profit", label: "Room to Profit", ok: false, summary: "Max Put-OI Wall 25,500 sits 9.0p ahead" },
+          { num: 5, id: "risk_and_size", label: "Risk & Size", ok: true, summary: "Size mult 1.0x · Within risk cap" },
+          { num: 6, id: "in_trade_mgmt", label: "In-Trade Mgmt", ok: true, summary: "1×ATR trail armed" },
+        ],
+      },
+      spec_freeze: {
+        frozen: true,
+        spec_matches: true,
+        spec_id: "spec-v5",
+        version: "s1-v5",
+        config_id: "s1-v5-abcd1234",
+        frozen_since: "2026-11-29 15:00:00",
+        frozen_date: "2026-11-29",
+        days_elapsed: 4,
+        target_trades: 200,
+        forward_trades: 28,
+        forward_exec_trades: 0,
+        forward_calls: 15,
+        forward_puts: 13,
+        forward_net_rs: 1840,
+        progress_pct: 14.0,
+        ready_for_review: false,
+      },
+    };
+    const gates = evaluateTicketGates(scalpWithPipeline);
+    const tradeHtml = renderToStaticMarkup(
+      <TradeWorkspace
+        D={scalpWithPipeline}
+        S={{ horizons: [] }}
+        R={null}
+        C={null}
+        P={null}
+        M={{ ok: true }}
+        bars={[]}
+        chartTf="1m"
+        setChartTf={() => {}}
+        theme="dark"
+        livePrice={25509}
+        sseConnected={true}
+        sharedEq={100000}
+        edgeProven={false}
+        gates={gates}
+        armed={null}
+        cancelArm={() => {}}
+        nowMs={1000}
+        armManual={async () => {}}
+        confirmManual={async () => {}}
+        scalpAct={async () => {}}
+      />,
+    );
+    expect(tradeHtml).toContain("Max Put-OI Wall 25,500 sits 9.0p ahead");
+    expect(tradeHtml).toContain("6-Stage Trade Pipeline");
+    expect(tradeHtml).toContain("5 / 6 passed");
+    expect(tradeHtml).toContain("Spec s1-v5 frozen since 2026-11-29");
+    expect(tradeHtml).toContain("28 / 200 trades");
+  });
 });

@@ -34,7 +34,7 @@ ALLOWED_TRANSITIONS = {
     "CANCEL_PENDING": {"CANCEL_PENDING", "CANCELLED", "COMPLETE", "UNKNOWN"},
     "UNKNOWN": set(ORDER_STATES),            # resolved later from the broker's records
 }
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 class ExecDB:
@@ -64,6 +64,16 @@ class ExecDB:
             ts TEXT, approval_id TEXT, asset TEXT, symbol TEXT, qty INTEGER, ok INTEGER, detail TEXT);
         CREATE TABLE IF NOT EXISTS snapshots(ts TEXT, kind TEXT, data TEXT);
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS scalp_trades(
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT, side TEXT, entry_time TEXT, entry REAL, target REAL, stop REAL, exit_by TEXT,
+            exit_time TEXT, exit REAL, reason TEXT, nifty_pts REAL, option_pts REAL, rs_lot REAL,
+            regime TEXT, ev REAL, lots REAL, premium REAL, used REAL, rs REAL, config_id TEXT,
+            quality_score REAL, fill_ratio REAL, slippage_pts REAL, spread_pts REAL, valid INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS scalp_open_pos(
+            slot TEXT PRIMARY KEY, pos_json TEXT, unrealised_rs REAL, ts REAL
+        );
         """)
         self._migrate()
 
@@ -224,6 +234,85 @@ class ExecDB:
             old.unlink()
         return dest
 
+    # ---- Transactional Scalp Trade & Open Position Store (Item #43) ----
+    def get_meta(self, key: str) -> str | None:
+        r = self.con.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return str(r[0]) if r and r[0] is not None else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        self.con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, value))
+
+    def insert_scalp_trade(self, row: dict, cols: list[str], csv_mtime_ns: int | None = None) -> None:
+        placeholders = ",".join("?" * len(cols))
+        col_list = ",".join(cols)
+        vals = tuple(None if row.get(c) == "" else row.get(c) for c in cols)
+        self.con.execute("BEGIN IMMEDIATE")
+        try:
+            self.con.execute(f"INSERT INTO scalp_trades({col_list}) VALUES ({placeholders})", vals)
+            if csv_mtime_ns is not None:
+                self.con.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES ('scalp_trades_csv_mtime', ?)",
+                    (str(csv_mtime_ns),),
+                )
+            self.con.execute("COMMIT")
+        except Exception:
+            self.con.execute("ROLLBACK")
+            raise
+
+    def replace_scalp_trades(self, rows: list[dict], cols: list[str], csv_mtime_ns: int | None = None) -> None:
+        placeholders = ",".join("?" * len(cols))
+        col_list = ",".join(cols)
+        self.con.execute("BEGIN IMMEDIATE")
+        try:
+            self.con.execute("DELETE FROM scalp_trades")
+            if rows:
+                batch = [tuple(None if r.get(c) == "" else r.get(c) for c in cols) for r in rows]
+                self.con.executemany(f"INSERT INTO scalp_trades({col_list}) VALUES ({placeholders})", batch)
+            if csv_mtime_ns is not None:
+                self.con.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES ('scalp_trades_csv_mtime', ?)",
+                    (str(csv_mtime_ns),),
+                )
+            self.con.execute("COMMIT")
+        except Exception:
+            self.con.execute("ROLLBACK")
+            raise
+
+    def fetch_scalp_trades(self, cols: list[str]) -> list[dict]:
+        col_list = ",".join(cols)
+        cur = self.con.execute(f"SELECT {col_list} FROM scalp_trades ORDER BY seq ASC")
+        return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+    def upsert_scalp_open_pos(
+        self, pos: dict | None, unrealised_rs: float = 0.0, ts: float | None = None, file_mtime_ns: int | None = None
+    ) -> None:
+        use_ts = float(ts if ts is not None else time.time())
+        self.con.execute("BEGIN IMMEDIATE")
+        try:
+            if pos is None:
+                self.con.execute("DELETE FROM scalp_open_pos WHERE slot='exec'")
+            else:
+                self.con.execute(
+                    "INSERT OR REPLACE INTO scalp_open_pos(slot, pos_json, unrealised_rs, ts) VALUES ('exec', ?, ?, ?)",
+                    (json.dumps(pos, default=str), round(float(unrealised_rs), 2), use_ts),
+                )
+            self.con.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('scalp_open_pos_mtime', ?)",
+                ("" if file_mtime_ns is None else str(file_mtime_ns),),
+            )
+            self.con.execute("COMMIT")
+        except Exception:
+            self.con.execute("ROLLBACK")
+            raise
+
+    def fetch_scalp_open_pos(self) -> dict | None:
+        r = self.con.execute(
+            "SELECT pos_json, unrealised_rs, ts FROM scalp_open_pos WHERE slot='exec'"
+        ).fetchone()
+        if not r or not r[0]:
+            return None
+        return {"pos": json.loads(r[0]), "unrealised_rs": float(r[1] or 0.0), "ts": float(r[2] or 0.0)}
+
 
 # ---------------------------------------------------------------------------
 # ALERTS (log + Mac notification + optional Telegram)
@@ -261,6 +350,13 @@ class Alerter:
                               data={"chat_id": chat, "text": f"[{level}] {msg}"}, timeout=10)
             except Exception as e:
                 log.warning("Telegram alert failed: %s", e)
+        webhook = os.getenv("NIFTYBOT_WEBHOOK_URL")
+        if webhook:
+            try:
+                import requests
+                requests.post(webhook, json={"level": level, "text": msg}, timeout=8)
+            except Exception as e:
+                log.warning("Webhook alert failed: %s", e)
 
 
 class HoldingsUnavailable(Exception):

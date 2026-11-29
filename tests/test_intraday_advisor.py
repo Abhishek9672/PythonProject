@@ -281,9 +281,11 @@ class TestDashboard(Base):
 
     def test_server_serves_page_and_state_on_localhost_only(self):
         self.assertIn('"127.0.0.1"', PKG_SOURCE.split("def run_dashboard")[1][:220])
-        html = (Path(b.__file__).parent / "web" / "dashboard.html").read_text()
-        self.assertIn("/api/state", html)
-        self.assertNotIn("innerHTML", html)              # headlines are inserted as text, never as HTML
+        fe_src = "\n".join(
+            p.read_text() for p in sorted((ROOT / "frontend" / "src").rglob("*")) if p.suffix in (".ts", ".tsx")
+        )
+        self.assertIn("/api/state", fe_src)
+        self.assertNotIn("dangerouslySetInnerHTML", fe_src)  # headlines are rendered as React text, never raw HTML
 
 
 class TestNewsList(Base):
@@ -487,12 +489,11 @@ class TestPaperPosition(Base):
         self.assertEqual(len(pd.read_csv(b.M5_TRADES_FILE)), 1)
 
     def test_post_needs_page_token(self):
-        b.DASH_HTML_FILE.exists() or self.skipTest("no page")
         api_src = (ROOT / "niftybot" / "api_server.py").read_text()
         self.assertIn('alias="X-Token"', api_src)
         self.assertIn("_verify_csrf_token(x_token)", api_src)
-        html = (Path(b.__file__).parent / "web" / "dashboard.html").read_text()
-        self.assertIn('"X-Token":state.token', html)
+        fe_api = (ROOT / "frontend" / "src" / "api.ts").read_text()
+        self.assertIn('"X-Token"', fe_api)
 
 
 class TestSessionClean(Base):
@@ -700,8 +701,8 @@ class TestRealTime(Base):
         src = PKG_SOURCE
         self.assertIn('"/api/stream"', src)
         self.assertIn("text/event-stream", src)
-        html = (Path(b.__file__).parent / "web" / "dashboard.html").read_text()
-        self.assertIn('new EventSource("/api/stream")', html)
+        fe_api = (ROOT / "frontend" / "src" / "api.ts").read_text()
+        self.assertIn('new EventSource("/api/stream")', fe_api)
 
     def test_now_model_in_reading(self):
         df = five_min(days=30)
