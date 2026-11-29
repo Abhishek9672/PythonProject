@@ -71,6 +71,14 @@ class ExecDB:
             regime TEXT, ev REAL, lots REAL, premium REAL, used REAL, rs REAL, config_id TEXT,
             quality_score REAL, fill_ratio REAL, slippage_pts REAL, spread_pts REAL, valid INTEGER
         );
+        CREATE TABLE IF NOT EXISTS scalp_trades_archive(
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT, side TEXT, entry_time TEXT, entry REAL, target REAL, stop REAL, exit_by TEXT,
+            exit_time TEXT, exit REAL, reason TEXT, nifty_pts REAL, option_pts REAL, rs_lot REAL,
+            regime TEXT, ev REAL, lots REAL, premium REAL, used REAL, rs REAL, config_id TEXT,
+            quality_score REAL, fill_ratio REAL, slippage_pts REAL, spread_pts REAL, valid INTEGER,
+            archived_at TEXT
+        );
         CREATE TABLE IF NOT EXISTS scalp_open_pos(
             slot TEXT PRIMARY KEY, pos_json TEXT, unrealised_rs REAL, ts REAL
         );
@@ -283,6 +291,37 @@ class ExecDB:
         cur = self.con.execute(f"SELECT {col_list} FROM scalp_trades ORDER BY seq ASC")
         return [dict(zip(cols, r)) for r in cur.fetchall()]
 
+    def archive_invalid_manual_scalp_trades(self, cols: list[str], archived_at: str) -> tuple[int, int]:
+        """Point 20: Move off-hours `valid == 0` manual rows from `scalp_trades` into `scalp_trades_archive`."""
+        col_list = ",".join(cols)
+        self.con.execute("BEGIN IMMEDIATE")
+        try:
+            rows = self.con.execute(
+                f"SELECT {col_list} FROM scalp_trades WHERE kind='manual' AND COALESCE(valid, 1) = 0 ORDER BY seq ASC"
+            ).fetchall()
+            archived_n = len(rows)
+            if archived_n > 0:
+                arch_cols = f"{col_list},archived_at"
+                placeholders = ",".join("?" * (len(cols) + 1))
+                batch = [(*r, archived_at) for r in rows]
+                self.con.executemany(
+                    f"INSERT INTO scalp_trades_archive({arch_cols}) VALUES ({placeholders})", batch
+                )
+                self.con.execute("DELETE FROM scalp_trades WHERE kind='manual' AND COALESCE(valid, 1) = 0")
+            kept_row = self.con.execute("SELECT COUNT(*) FROM scalp_trades").fetchone()
+            kept_n = int(kept_row[0]) if kept_row else 0
+            self.con.execute("COMMIT")
+            return archived_n, kept_n
+        except Exception:
+            self.con.execute("ROLLBACK")
+            raise
+
+    def fetch_archived_scalp_trades(self, cols: list[str]) -> list[dict]:
+        arch_cols = [*cols, "archived_at"]
+        col_list = ",".join(arch_cols)
+        cur = self.con.execute(f"SELECT {col_list} FROM scalp_trades_archive ORDER BY seq ASC")
+        return [dict(zip(arch_cols, r)) for r in cur.fetchall()]
+
     def upsert_scalp_open_pos(
         self, pos: dict | None, unrealised_rs: float = 0.0, ts: float | None = None, file_mtime_ns: int | None = None
     ) -> None:
@@ -296,10 +335,6 @@ class ExecDB:
                     "INSERT OR REPLACE INTO scalp_open_pos(slot, pos_json, unrealised_rs, ts) VALUES ('exec', ?, ?, ?)",
                     (json.dumps(pos, default=str), round(float(unrealised_rs), 2), use_ts),
                 )
-            self.con.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES ('scalp_open_pos_mtime', ?)",
-                ("" if file_mtime_ns is None else str(file_mtime_ns),),
-            )
             self.con.execute("COMMIT")
         except Exception:
             self.con.execute("ROLLBACK")

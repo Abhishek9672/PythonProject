@@ -59,6 +59,12 @@ export function ScalpTicket({
     ? Math.min(100, Math.max(4, Math.round(((P.rs + stopCapRs) / gaugeSpan) * 100)))
     : 0;
 
+  const activeTf = R?.tf || M?.tf || D?.spec_freeze?.tf || "15m";
+  const specId = D?.spec_freeze?.spec_id || M?.spec_id || D?.config_id || "unverified";
+  const isSpecFrozen = Boolean(D?.spec_freeze?.frozen);
+  const dayCtx = D?.day_context;
+  const dayCtxInfoOnly = dayCtx ? dayCtx.validated !== true : true;
+
   const sigLabel = !M?.ok
     ? "Calibrating…"
     : D?.drift?.shadow_active
@@ -68,7 +74,12 @@ export function ScalpTicket({
   return (
     <section className="card">
       <div className="sec-bar">
-        <span className="sec-title">Scalp Execution Ticket</span>
+        <div>
+          <span className="sec-title">Scalp Execution Ticket</span>
+          <div className="sec-sub mono" data-testid="ticket-spec-meta">
+            {activeTf} bars · Spec #{specId.slice(0, 12)} ({isSpecFrozen ? "Frozen" : "Unfrozen"})
+          </div>
+        </div>
         <span className={`chip ${edgeProven ? "ok" : "warn"}`}>
           {edgeProven ? "Edge proven" : "Shadow mode"}
         </span>
@@ -78,7 +89,9 @@ export function ScalpTicket({
         <div className="sig-box">
           <div>
             <div className="mut" style={{ fontSize: 11.5, fontWeight: 600 }}>
-              {D?.open ? `Live Bar · ${C?.bar || R?.bar || "—"}` : `Last Session Close · ${C?.bar || R?.bar || "—"}`}
+              {D?.open
+                ? `Live ${activeTf} Bar · ${C?.bar || R?.bar || "—"}`
+                : `Last ${activeTf} Close · ${C?.bar || R?.bar || "—"}`}
             </div>
             <div
               className={`sig-big ${
@@ -99,7 +112,20 @@ export function ScalpTicket({
           </div>
         </div>
 
-        {/* Secondary probabilities tucked into one clean details popover instead of competing on screen */}
+        {/* Point 24: Explicitly label Day Context & FII bias as Information Only until validated on history */}
+        {dayCtx && (
+          <div className="why-note tabular" data-testid="day-context-banner">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, marginBottom: 2 }}>
+              <strong style={{ color: "var(--ink)" }}>Day Context &amp; FII Flow</strong>
+              <span className={`chip ${dayCtxInfoOnly ? "warn" : "ok"}`} style={{ fontSize: 10, padding: "1px 6px", margin: 0 }}>
+                {dayCtxInfoOnly ? "Information only · Unvalidated" : "Validated"}
+              </span>
+            </div>
+            <div>{dayCtx.summary}</div>
+          </div>
+        )}
+
+        {/* Point 26 & Point 8: Single confidence number above — popover shows EV & quote points without competing % or next1 */}
         {R && (
           <details className="details-popover tabular">
             <summary>
@@ -110,23 +136,17 @@ export function ScalpTicket({
             </summary>
             <div className="details-popover-body">
               <div className="popover-row">
-                <span>▲ CALL Win / EV</span>
+                <span>▲ CALL Net EV</span>
                 <span>
-                  {Math.round(R.sides.CALL.p_win * 100)}% · {fmtSgn(R.sides.CALL.ev, 2)}p
-                  {R.sides.CALL.blocked_wrong_way ? " (Blocked against trend)" : ""}
+                  {fmtSgn(R.sides.CALL.ev, 2)}p (Exp Nifty {fmtSgn(R.sides.CALL.exp_nifty_pts, 1)}p)
+                  {R.sides.CALL.blocked_wrong_way ? " · Blocked against trend" : ""}
                 </span>
               </div>
               <div className="popover-row">
-                <span>▼ PUT Win / EV</span>
+                <span>▼ PUT Net EV</span>
                 <span>
-                  {Math.round(R.sides.PUT.p_win * 100)}% · {fmtSgn(R.sides.PUT.ev, 2)}p
-                  {R.sides.PUT.blocked_wrong_way ? " (Blocked against trend)" : ""}
-                </span>
-              </div>
-              <div className="popover-row">
-                <span>1-Min Next Candle Up</span>
-                <span>
-                  {Math.round(R.next1.p_up * 100)}% (±{R.next1.move_pts}p typical)
+                  {fmtSgn(R.sides.PUT.ev, 2)}p (Exp Nifty {fmtSgn(R.sides.PUT.exp_nifty_pts, 1)}p)
+                  {R.sides.PUT.blocked_wrong_way ? " · Blocked against trend" : ""}
                 </span>
               </div>
               {R.quality && (

@@ -41,7 +41,7 @@ function initialBool(key: string, fallback: boolean): boolean {
 export function App() {
   const qc = useQueryClient();
   const [tab, setTab] = useState<WorkspaceTab>("trade");
-  const [chartTf, setChartTf] = useState<"1m" | "5m">("1m");
+  const [chartTf, setChartTf] = useState<"1m" | "5m" | "15m">("15m");
   const [theme, setTheme] = useState<"dark" | "light">(initialTheme);
   const [railCollapsed, setRailCollapsed] = useState<boolean>(() => initialBool("nifty50_rail_collapsed", false));
   const [alertsOn, setAlertsOn] = useState<boolean>(() => initialBool("nifty50_alerts_on", true));
@@ -215,10 +215,30 @@ export function App() {
 
   const cap = port?.capital ?? 100000;
   const sharedEq = port?.portfolio_equity_rs ?? cap + (port?.net_today_rs || 0);
-  const edgeProven = Boolean(M?.ok && M?.gate?.ok);
+  const edgeProven = Boolean((M?.ok && M?.gate?.ok) || D?.spec_freeze?.forward_gate?.ok);
   const isLiveMoney = H?.mode === "LIVE";
   const modeKind = isLiveMoney ? "live" : edgeProven ? "paper" : "shadow";
   const modeLabel = isLiveMoney ? "LIVE · REAL MONEY" : edgeProven ? "PAPER · SIMULATED ₹" : "SHADOW · ZERO CAPITAL";
+
+  const activeTf = R?.tf || M?.tf || D?.spec_freeze?.tf || "15m";
+  const lastTickTime = D?.last_tick_label || R?.bar || C?.bar || "15:29";
+  const isLiveFresh = Boolean(D?.open && gates.feedOk && sseOn);
+  const statusPillCls = stateQ.data?.error
+    ? "err"
+    : isLiveFresh
+      ? "live"
+      : D?.open && !gates.feedOk
+        ? "err"
+        : "";
+  const statusPillText = stateQ.data?.error
+    ? "Feed Error"
+    : isLiveFresh
+      ? "Market Open · Live"
+      : D?.open
+        ? `last tick ${lastTickTime} · feed stale`
+        : stateQ.data || D
+          ? `last tick ${lastTickTime} · feed idle`
+          : "Connecting…";
 
   const degradedReasons = [
     ...(D?.feed_gate?.degraded ? D.feed_gate.reasons || [] : []),
@@ -235,7 +255,7 @@ export function App() {
             <div style={{ fontSize: 11.5, fontWeight: 650, color: "var(--muted)" }}>NIFTY 50 · Pro Terminal</div>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <span className="spot-px mono">{spotPrice ? spotPrice.toFixed(1) : "—"}</span>
-              {liveTick.chg !== 0 && D?.open && (
+              {liveTick.chg !== 0 && isLiveFresh && (
                 <span className={`spot-chg mono ${pnlCls(liveTick.chg)}`}>
                   {liveTick.chg > 0 ? "▲ " : "▼ "}
                   {fmtSgn(liveTick.chg, 2)}
@@ -244,18 +264,18 @@ export function App() {
             </div>
           </div>
 
+          {/* Point 28: Equity lives solely in RiskStrip so there is only ONE equity figure on screen */}
           <div className="hdr-kv tabular">
             <div><span className="k">Regime</span><span className={`v ${R?.regime === "UP" ? "up" : R?.regime === "DOWN" ? "down" : ""}`}>{R?.regime || "—"}</span></div>
             <div><span className="k">VWAP Δ</span><span className={`v ${R?.vwap ? pnlCls(R.price - R.vwap) : ""}`}>{R?.vwap ? `${fmtSgn(R.price - R.vwap, 1)}p` : "—"}</span></div>
-            <div><span className="k">1m ATR / Cost</span><span className="v">{R ? `${R.atr_pts}p / ${R.live_cost_pts ?? R.cost_pts}p` : "—"}</span></div>
-            <div><span className="k">Equity</span><span className={`v ${pnlCls(sharedEq - cap)}`}>₹{Math.round(sharedEq).toLocaleString("en-IN")}</span></div>
+            <div><span className="k">{activeTf} ATR / Cost</span><span className="v">{R ? `${R.atr_pts}p / ${R.live_cost_pts ?? R.cost_pts}p` : "—"}</span></div>
           </div>
         </div>
 
         <div className="hdr-controls">
           <span className={`mode-badge ${modeKind}`} data-testid="execution-mode-badge">{modeLabel}</span>
-          <span className={`status-pill ${stateQ.data?.error ? "err" : D?.open ? "live" : ""}`}>
-            <span>●</span><span>{D?.open ? "Market Open" : stateQ.data ? "Market Closed" : "Connecting…"}</span>
+          <span className={`status-pill ${statusPillCls}`} data-testid="header-feed-status">
+            <span>●</span><span>{statusPillText}</span>
           </span>
           <button className={`btn alert-toggle ${alertsOn ? "on" : ""}`} onClick={toggleAlerts} title="Sound + browser notification alerts on entry, exit, trail arm, and 2-of-3 reversal">
             {alertsOn ? "🔔 Alerts" : "🔕 Muted"}
@@ -272,6 +292,7 @@ export function App() {
           <div>
             <button
               className="rail-collapse-btn"
+              aria-expanded={!railCollapsed}
               onClick={() => setRailCollapsed((c) => !c)}
               title={railCollapsed ? "Expand sidebar" : "Collapse sidebar for wider chart & position panel"}
             >

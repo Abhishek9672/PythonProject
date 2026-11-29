@@ -83,7 +83,7 @@ def generate_system_docs(out_path: Optional[Path] = None) -> Tuple[Path, str]:
 | **Frontend Tech Stack** | `React 18` + `TypeScript` + `Vite` + `Lightweight Charts` + `TanStack Query` (4 Workspaces) |
 | **Deployment Targets** | Multi-stage `Dockerfile` + `docker-compose.yml` + `systemd` (`niftybot-api` & `niftybot-worker` + `timer`) |
 | **Git Commit SHA** | `{gov_any.git_head_commit()}` |
-| **Scalper Model Version** | `{s1_ver}` |
+| **Scalper Model Version** | `{s1_ver}` · Active TF `{M.get('tf', sc_any.S1_DEFAULT_TF)}` · Spec ID `{M.get('spec_id', sc_any.s1_spec_hash())}` |
 | **Production Config Fingerprint** | `{cfg_id}` |
 | **1-Minute Feature Count** | `{len(s1_feats)}` strictly causal features |
 | **Discovered Automated Tests** | `{n_tests}` unit & integration tests |

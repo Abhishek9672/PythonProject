@@ -49,6 +49,8 @@ export interface PortfolioExposure {
   reserved_value_rs?: number;
   all_time_realised_rs?: number;
   portfolio_equity_rs?: number;
+  change_vs_capital_rs?: number;
+  change_vs_day_open_rs?: number;
   realised_today_rs?: number;
   unrealised_rs?: number;
   net_today_rs: number;
@@ -66,6 +68,8 @@ export interface PortfolioExposure {
 
 export interface ScalpReading {
   bar: string;
+  tf?: "1m" | "5m" | "15m" | string;
+  tf_min?: number;
   time?: string;
   session_date?: string;
   price: number;
@@ -94,6 +98,7 @@ export interface ScalpReading {
   };
   setup: {
     hold: number;
+    hold_min?: number;
     target_pts: number;
     stop_pts: number;
     target_opt?: number;
@@ -281,6 +286,9 @@ export interface NewsWireItem {
   side: string;
   title: string;
   age_min?: number;
+  classification_source?: string;
+  india_relevant?: boolean;
+  information_only?: boolean;
 }
 
 export interface SwingPositionRow {
@@ -325,6 +333,12 @@ export interface SixStagePipeline {
 export interface DayContextData {
   score: number;
   bias: "CALL" | "PUT" | "NEUTRAL";
+  raw_bias?: "CALL" | "PUT" | "NEUTRAL";
+  validated?: boolean;
+  information_only?: boolean;
+  validation_reason?: string;
+  gift_gap_pct?: number | null;
+  fii_source?: string;
   vix: number;
   vix_regime: string;
   size_mult: number;
@@ -334,10 +348,21 @@ export interface DayContextData {
   summary: string;
 }
 
+export interface ForwardBreakdownBucket {
+  trades: number;
+  win_pct?: number;
+  avg_pts?: number;
+  total_rs?: number;
+}
+
 export interface SpecFreezeStatus {
   frozen: boolean;
   spec_matches: boolean;
   spec_id: string;
+  tf?: string;
+  git_commit?: string;
+  commit_matches?: boolean;
+  unfreeze_count?: number;
   version: string;
   config_id: string;
   frozen_since: string;
@@ -351,6 +376,20 @@ export interface SpecFreezeStatus {
   forward_net_rs: number;
   progress_pct: number;
   ready_for_review: boolean;
+  forward_gate?: {
+    ok: boolean;
+    trades: number;
+    min_trades: number;
+    dsr_prob: number;
+    min_dsr_prob: number;
+    ci95_pts: [number, number];
+    why: string;
+  };
+  forward_breakdown?: {
+    by_side?: Record<string, ForwardBreakdownBucket>;
+    by_regime?: Record<string, ForwardBreakdownBucket>;
+    by_exit_reason?: Record<string, ForwardBreakdownBucket>;
+  };
 }
 
 export interface ScalpState {
@@ -390,18 +429,22 @@ export interface ScalpState {
   model?: {
     ok: boolean;
     version?: string;
+    tf?: string;
+    tf_min?: number;
+    spec_id?: string;
     reason?: string;
     days?: number;
     trained?: string;
     inputs?: number;
     thr?: number;
     config_id?: string;
-    setup?: { tx: number; ts: number; hold: number };
+    setup?: { tx: number; ts: number; hold: number; hold_min?: number };
     gate?: { ok: boolean; why: string };
-    validation?: { purge_bars?: number; embargo_days?: number; folds?: number };
+    validation?: { purge_bars?: number; embargo_days?: number; folds?: number; holdout_exhausted?: boolean };
     report?: Record<string, any>;
   };
   today?: Record<string, any>;
+  skipped?: { time?: string; side?: string; kind?: string; why?: string; risk_1lot?: number } | null;
   chain?: Record<string, any> | null;
   flow?: Record<string, any> | null;
   tape?: Array<{ t: string; p: number; d: number; src: string }>;

@@ -448,20 +448,20 @@ class TestScalpAccount(Base):
                  25754.8, "stop", -54.25, -28.91, -1879.0, "VOLATILE", 0.78],
                 ["shadow", "CALL", "2026-11-26 09:48:01", 25746.25, 25805.65, 25706.65, "", "2026-11-26 09:52:12",
                  25825.5, "target", 79.25, 37.98, 2469.0, "VOLATILE", 0.6]]
-        pd.DataFrame(rows, columns=old_cols).to_csv(b.S1_TRADES_FILE, index=False)
+        b.ScalpPaper.seed_trades(pd.DataFrame(rows, columns=old_cols))
         b.oc_record({"time": "09:47:00", "ce": 201.4, "pe": 220.0, "cost_pts": 1.7}, dt.date(2026, 11, 26))
         T = b.ScalpPaper.today(dt.date(2026, 11, 26))["shadow"]
         self.assertEqual([r["lots"] for r in T["last"]], [1, 1])
         self.assertEqual(T["rs"], -1879 + 2469)
         self.assertEqual(T["balance"], 100000 - 1879 + 2469)
         self.assertEqual(T["max_dd"], -1879)
-        # the next trade saved migrates the file to the new columns
+        # the next trade saved persists cleanly in SQLite with full schema
         P = b.ScalpPaper()
         now = dt.datetime(2026, 11, 26, 11, 0, tzinfo=b.IST)
         P.open({"signal": "WAIT", "shadow": True, "best": "CALL", "price": 25800.0, "cost_pts": 2.0, "regime": "UP",
                 "ev_best": 0.5, "setup": {"hold": 5, "target_pts": 30.0, "stop_pts": 20.0}}, now, premium=200.0)
         P.on_tick(25780.0, now + dt.timedelta(minutes=1))
-        self.assertEqual(b.S1_TRADES_FILE.read_text().splitlines()[0].strip().split(","), b.ScalpPaper.COLS)
+        self.assertEqual(list(b.ScalpPaper.trades(strict=True).columns), b.ScalpPaper.COLS)
         self.assertEqual(b.ScalpPaper.today(now.date())["shadow"]["trades"], 3)
 
 
@@ -585,11 +585,11 @@ class TestPracticeScalps(Base):
         b.S1_PRACTICE["mode"] = "sniper"
         super().tearDown()
 
-    def reading(self, p_call=0.40, p_put=0.30, ev_call=-1.0, ev_put=-2.0, bar="11:00", move=8.0, cost=1.6):
+    def reading(self, p_call=0.40, p_put=0.30, ev_call=-1.0, ev_put=-2.0, bar="11:00", target_opt=15.0, cost=1.6):
         return {"signal": "WAIT", "shadow": False, "best": "CALL", "price": 25900.0, "bar": bar, "cost_pts": cost,
-                "regime": "UP", "ev_best": max(ev_call, ev_put), "next1": {"p_up": 0.5, "move_pts": move},
+                "regime": "UP", "atr_pts": 10.0, "ev_best": max(ev_call, ev_put), "next1": {"p_up": 0.5, "move_pts": 8.0},
                 "sides": {"CALL": {"p_win": p_call, "ev": ev_call}, "PUT": {"p_win": p_put, "ev": ev_put}},
-                "setup": {"hold": 5, "target_pts": 30.0, "stop_pts": 20.0}}
+                "setup": {"hold": 5, "target_pts": 30.0, "stop_pts": 20.0, "target_opt": target_opt}}
 
     def test_all_checks_pass(self):
         now = dt.datetime(2026, 11, 26, 11, 0, 30, tzinfo=b.IST)
@@ -600,7 +600,7 @@ class TestPracticeScalps(Base):
     def test_each_check_can_block(self):
         now = dt.datetime(2026, 11, 26, 11, 0, 30, tzinfo=b.IST)
         cases = {"expected profit": self.reading(ev_call=-1.8), "clear lean": self.reading(p_put=0.37),
-                 "confirmation": self.reading(), "profit room": self.reading(move=2.0),
+                 "confirmation": self.reading(), "profit room": self.reading(target_opt=1.0),
                  "time": self.reading(bar="15:20")}
         for name, R in cases.items():
             v30 = "PUT" if name == "confirmation" else "CALL"

@@ -22,8 +22,8 @@ interface TradeWorkspaceProps {
   P: ScalpPosition | null;
   M: ScalpState["model"];
   bars: BarPoint[];
-  chartTf: "1m" | "5m";
-  setChartTf: (tf: "1m" | "5m") => void;
+  chartTf: "1m" | "5m" | "15m";
+  setChartTf: (tf: "1m" | "5m" | "15m") => void;
   theme: "dark" | "light";
   livePrice: number | null;
   sseConnected: boolean;
@@ -51,7 +51,6 @@ export function TradeWorkspace({
   theme,
   livePrice,
   sseConnected,
-  sharedEq,
   edgeProven,
   gates,
   armed,
@@ -71,10 +70,8 @@ export function TradeWorkspace({
   const tapeBadgeText = isFeedLive
     ? "● Live Feed"
     : D?.open
-      ? sseConnected
-        ? "Feed Delayed"
-        : "Polling"
-      : `Last tick ${lastSessDate} · Feed idle`;
+      ? `last tick ${lastSessDate} · feed stale`
+      : `last tick ${lastSessDate} · feed idle`;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -92,15 +89,18 @@ export function TradeWorkspace({
               <div>
                 <div className="sec-title">Price Action, Regime Shading &amp; Trade Markers</div>
                 <div className="sec-sub">
-                  {D?.history_days || 0}d 1m history · Session VWAP, EMA 20, Prev Close &amp; Entry/Exit markers
+                  {D?.history_days || 0}d history · Session VWAP, EMA 20, Prev Close, Day Open &amp; Entry/Exit markers
                 </div>
               </div>
               <div className="seg">
-                <button className={chartTf === "1m" ? "on" : ""} onClick={() => setChartTf("1m")}>
-                  1m Micro
+                <button className={chartTf === "15m" ? "on" : ""} onClick={() => setChartTf("15m")}>
+                  15m Decision
                 </button>
                 <button className={chartTf === "5m" ? "on" : ""} onClick={() => setChartTf("5m")}>
                   5m Session
+                </button>
+                <button className={chartTf === "1m" ? "on" : ""} onClick={() => setChartTf("1m")}>
+                  1m Micro
                 </button>
               </div>
             </div>
@@ -230,7 +230,7 @@ export function TradeWorkspace({
                 )}
               </div>
               <span className="sec-sub tabular">
-                Unified Portfolio Equity ₹{Math.round(sharedEq).toLocaleString("en-IN")} (1 Shared Pool)
+                SQLite ExecDB · Single Shared Capital Pool
               </span>
             </div>
             <div className="card-body">

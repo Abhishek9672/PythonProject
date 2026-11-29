@@ -189,34 +189,32 @@ def all_execution_trades_checked() -> tuple[pd.DataFrame, list[str]]:
 
     from . import advisor as _adv
     from . import governance as _gov
-    from . import scalp as _sc
     from . import sizing as _sz
     from .scalp_engine import ScalpPaper
 
-    if _sc.S1_TRADES_FILE.exists():
-        try:
-            st_df = ScalpPaper.trades(strict=True)
-            if not st_df.empty and "kind" in st_df.columns:
-                valid_m = pd.to_numeric(st_df.get("valid", 1), errors="coerce").fillna(1).astype(int) == 1
-                ex_s = st_df[st_df["kind"].isin(["signal", "manual"]) & valid_m]
-                if len(ex_s):
-                    et_col = pd.to_datetime(ex_s["exit_time"], errors="coerce")
-                    if et_col.isna().all():
-                        raise ValueError("invalid exit_time in scalp_paper_trades")
-                    if et_col.dt.tz is None:
-                        et_col = et_col.dt.tz_localize(IST)
-                    else:
-                        et_col = et_col.dt.tz_convert(IST)
-                    frames.append(pd.DataFrame({
-                        "symbol": "SCALP " + ex_s["side"].astype(str),
-                        "pnl": pd.to_numeric(ex_s["rs"], errors="coerce").fillna(0.0),
-                        "exit_time": et_col,
-                        "reason": ex_s.get("reason", ""),
-                        "book": "scalp",
-                    }).dropna(subset=["exit_time"]))
-        except Exception as e:
-            log.error("Could not read S1_TRADES_FILE for risk limits: %s", e)
-            errors.append(f"scalp_paper_trades unreadable ({e})")
+    try:
+        st_df = ScalpPaper.trades(strict=True)
+        if not st_df.empty and "kind" in st_df.columns:
+            valid_m = pd.to_numeric(st_df.get("valid", 1), errors="coerce").fillna(1).astype(int) == 1
+            ex_s = st_df[st_df["kind"].isin(["signal", "manual"]) & valid_m]
+            if len(ex_s):
+                et_col = pd.to_datetime(ex_s["exit_time"], errors="coerce")
+                if et_col.isna().all():
+                    raise ValueError("invalid exit_time in SQLite scalp_trades")
+                if et_col.dt.tz is None:
+                    et_col = et_col.dt.tz_localize(IST)
+                else:
+                    et_col = et_col.dt.tz_convert(IST)
+                frames.append(pd.DataFrame({
+                    "symbol": "SCALP " + ex_s["side"].astype(str),
+                    "pnl": pd.to_numeric(ex_s["rs"], errors="coerce").fillna(0.0),
+                    "exit_time": et_col,
+                    "reason": ex_s.get("reason", ""),
+                    "book": "scalp",
+                }).dropna(subset=["exit_time"]))
+    except Exception as e:
+        log.error("Could not read SQLite scalp_trades for risk limits: %s", e)
+        errors.append(f"scalp_trades unreadable ({e})")
 
     if _adv.M5_TRADES_FILE.exists():
         try:
@@ -235,7 +233,7 @@ def all_execution_trades_checked() -> tuple[pd.DataFrame, list[str]]:
                     if "rs" in mt.columns and mt["rs"].notna().any():
                         mt_pnl = pd.to_numeric(mt["rs"], errors="coerce").fillna(0.0)
                     else:
-                        mt_lots = pd.to_numeric(mt.get("lots", 1), errors="coerce").fillna(1.0)
+                        mt_lots = pd.to_numeric(mt["lots"], errors="coerce").fillna(1.0) if "lots" in mt.columns else 1.0
                         mt_pnl = pd.to_numeric(mt.get("est_option_pts", 0), errors="coerce").fillna(0.0) * mt_lots * lot
                     frames.append(pd.DataFrame({
                         "symbol": "M5 " + mt.get("side", pd.Series(["OPT"] * len(mt))).astype(str),

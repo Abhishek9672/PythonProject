@@ -99,16 +99,29 @@ def verify_live_worker_authorization(
     data_dir: Optional[Path] = None,
     today: Optional[date] = None,
     max_valid_days: int = 1,
+    platform_name: Optional[str] = None,
+    require_broker_stops: bool = True,
 ) -> None:
-    """Enforce strict live-trading authorization on worker startups:
+    """Point 21: Enforce strict live-trading authorization before ANY real-money execution:
     1) Never allow `--live` with `--auto` (scheduled auto-start is strictly paper-only).
-    2) Require an unexpired dated confirmation file (`data/LIVE_CONFIRMED_YYYY-MM-DD`, valid 1 day);
-       sticky `.env` flags alone are never sufficient.
-    3) Require `ANGEL_STATIC_IP` to be a valid IP matching the host's outbound static IP."""
+    2) Require Linux VPS host (`sys.platform == 'linux'`) — refuse real-money trading on macOS/laptops
+       unless explicitly overridden in isolated tests via `platform_name='linux'`.
+    3) Require broker-side stop orders (`CFG.safety.without_broker_stop == 'block'`).
+    4) Require an unexpired dated confirmation file (`data/LIVE_CONFIRMED_YYYY-MM-DD`, valid 1 day).
+    5) Require `ANGEL_STATIC_IP` to be a valid IP matching the host's outbound static IP."""
     if not live:
         return
     if auto:
         raise PermissionError("Auto-start is strictly for paper trading; --live cannot be combined with --auto.")
+    plat = (platform_name or sys.platform).lower()
+    if not plat.startswith("linux"):
+        raise PermissionError(
+            f"Live trading refused on {plat!r} laptop/workstation: host on a Linux VPS with broker-side stop orders before real money."
+        )
+    if require_broker_stops and getattr(_cfg.CFG.safety, "without_broker_stop", "block") != "block":
+        raise PermissionError(
+            "Live trading refused: CFG.safety.without_broker_stop must be 'block' so broker-side stop orders are mandatory."
+        )
     env_map: Mapping[str, str] = env if env is not None else os.environ
     target_dir = data_dir if data_dir is not None else Path(_cfg.BASE_DIR)
     cur_day = today if today is not None else datetime.now(_cfg.IST).date()

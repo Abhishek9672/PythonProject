@@ -33,6 +33,7 @@ MODULES = (
     "livefeed",
     "optionchain",
     "scalp_v4",
+    "scalp_parity",
     "scalp",
     "volume",
     "flow",

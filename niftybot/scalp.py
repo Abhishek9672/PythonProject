@@ -24,10 +24,8 @@ import pandas as pd
 from .advisor import M5_OPTION_COST_PTS
 from .config import BASE_DIR, IST
 from .governance import (
-    LATENCY,
     RESEARCH_SCALP_CONFIG,
     nse_holiday_dates,
-    s1_config_fingerprint,
     s1_drift_reference,
     s1_last_retrain_spec_hash,
     s1_overfit_metrics,
@@ -37,7 +35,13 @@ from .governance import (
 )
 from .history5m import HIST1_DIR, hist5_load
 from .indicators import adx, ema
-from .intraday_model import LogitModel, m5_apply_cal, m5_calibrator, m5_folds
+from .intraday_model import m5_calibrator, m5_folds
+from .scalp_parity import (
+    build_fold_parity_payload,
+    s1_public,
+    s1_reading,
+)
+from .scalp_parity import ridge_pred_one as _ridge_pred_one
 from .scalp_v4 import (
     RELATED_FACTOR_FEATURES,
     FastHistGBDT,
@@ -48,12 +52,13 @@ from .scalp_v4 import (
     s1_option_ev,
     simulate_live_bracket_outcomes,
     wrong_way_masks,
-    wrong_way_reason,
 )
 from .sizing import nifty_lot_size
 
 S1_VERSION = "s1-v5"
-# (hold minutes, target x ATR, stop x ATR) - asymmetric reward:risk setups tested side by side;
+S1_DEFAULT_TF = "15m"
+S1_DEFAULT_TF_MIN = 15
+# (hold bars, target x ATR, stop x ATR) - asymmetric reward:risk setups tested side by side;
 # chosen strictly on the selection period, then verified once on the untouched holdout period.
 S1_SETUPS = (
     (5, 2.5, 1.5),
@@ -68,12 +73,24 @@ S1_RULES = {"delta": 0.5, "first_min": 5, "last_min": 355,  # entries 9:20 .. 15
             "side_margin": 0.25,                            # Item #9: chosen side EV must beat opposite side by >= 0.25p
             "holdout_days": 120, "min_days": 120, "min_hold_trades": 100,
             "min_dsr_prob": 0.95, "require_ci_positive": True, "seal_holdout_in_fit": True,
-            "l2": 8000.0, "folds": 12, "stride": 1, "tail_days": 3}
+            "l2": 8000.0, "folds": 12, "stride": 1, "tail_days": 15}
 S1_SYMS = {"nifty": "^NSEI", "bank": "^NSEBANK", "vix": "^INDIAVIX"}
 S1_MODEL_FILE_NAME = "scalp_model.json"
-S1_TRADES_FILE = BASE_DIR / "scalp_paper_trades.csv"
-S1_ARCHIVE_FILE = BASE_DIR / "scalp_paper_trades_archive.csv"
 S1_LOG_FILE = BASE_DIR / "scalp_log.csv"
+
+
+def _infer_bar_minutes(d: pd.DataFrame | None) -> int:
+    """Infer bar timeframe in minutes (1, 5, 15) from same-day candle spacing."""
+    if d is None or len(d) < 3:
+        return 1
+    tail_idx = d.index[-min(len(d), 80):]
+    diffs = (tail_idx[1:] - tail_idx[:-1]).total_seconds() / 60.0
+    same_d = np.asarray(tail_idx[1:].date) == np.asarray(tail_idx[:-1].date)
+    valid = diffs[same_d & (diffs >= 1.0) & (diffs <= 60.0)]
+    if not len(valid):
+        return 1
+    med = int(round(float(np.median(valid))))
+    return 15 if med >= 12 else (5 if med >= 4 else 1)
 
 
 def _atomic_write_csv(df: pd.DataFrame, path: Path) -> None:
@@ -258,7 +275,7 @@ def _aligned_close(other: pd.DataFrame | None, idx: pd.DatetimeIndex) -> np.ndar
 
 
 def _fast_pct_rank(a: np.ndarray, win: int = 750, min_p: int = 60, last_only: bool = False) -> np.ndarray:
-    """Causal rolling percentile rank. Sub-millisecond when only the latest row is needed live."""
+    """Causal rolling percentile rank matching pandas `rolling.rank(pct=True)` average-tie semantics."""
     n = len(a)
     if n == 0:
         return np.zeros(0)
@@ -266,13 +283,15 @@ def _fast_pct_rank(a: np.ndarray, win: int = 750, min_p: int = 60, last_only: bo
         out = np.full(n, 0.5)
         if n >= min_p:
             w = a[max(0, n - win): n]
-            out[-1] = float(np.mean(w <= a[-1]))
+            v = a[-1]
+            out[-1] = float((np.sum(w < v) + 0.5 * (np.sum(w == v) + 1.0)) / len(w))
         return out
     if n <= 2000:
         out = np.full(n, 0.5)
         for i in range(min_p - 1, n):
             w = a[max(0, i - win + 1): i + 1]
-            out[i] = float(np.mean(w <= a[i]))
+            v = a[i]
+            out[i] = float((np.sum(w < v) + 0.5 * (np.sum(w == v) + 1.0)) / len(w))
         return out
     return pd.Series(a).rolling(win, min_periods=min_p).rank(pct=True).fillna(0.5).to_numpy()
 
@@ -624,9 +643,19 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
     )
     di, folds = m5_folds(dates, min(R["min_days"], max(20, len(set(dates)) // 3)), R["folds"])
     n_days = len(set(dates))
+    tf_min = int(R.get("tf_min") or _infer_bar_minutes(d))
     if not folds:
-        return {"ok": False, "reason": f"only {n_days} days of 1-minute history - need {R['min_days'] + 20}+",
-                "days": n_days}
+        return {"ok": False, "reason": f"only {n_days} days of {tf_min}m history - need {R['min_days'] + 20}+",
+                "days": n_days, "tf": f"{tf_min}m", "tf_min": tf_min}
+
+    # Point 9 & 10: Apply identical room-to-target/trail, event-window, and session/expiry-roll gates in backtest simulator
+    gate_masks = None
+    if bool(R.get("backtest_gates", True)):
+        from .scalp_pipeline import historical_backtest_gate_masks
+
+        gate_masks = historical_backtest_gate_masks(
+            d, ex, is_exp_arr, tf_min=tf_min, cost_pts=cost, delta=delta,
+        )
 
     y1 = s1_next1(d)
     use_live_exits = bool(R.get("live_exits", True))
@@ -637,7 +666,8 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
                 d, atr_pts, hold, tx, ts, side=side,
                 live_exits=use_live_exits, cost_pts=cost, delta=delta,
             )
-            net_opt = s1_option_ev(o_, atr_pts, hold, cost, delta=delta, is_expiry=is_exp_arr, iv_chg=iv_chg_arr)
+            realized_m = float(hold) if tf_min <= 1 else np.minimum(180.0, e_ * float(tf_min))
+            net_opt = s1_option_ev(o_, atr_pts, realized_m, cost, delta=delta, is_expiry=is_exp_arr, iv_chg=iv_chg_arr)
             outs[(si, side)] = (o_, e_, net_opt, np.clip(o_, -120.0, 120.0))
 
     k_list = list(outs)
@@ -655,7 +685,10 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
     max_hold = max(h for h, _, _ in S1_SETUPS) + max(3, max(h for h, _, _ in S1_SETUPS) // 2)
     purge_bars = max(int(R.get("purge_bars", max_hold)), max_hold)
     embargo_days = int(R.get("embargo_days", 1 if n_days >= 80 else 0))
+    last_fold_snap: dict | None = None
 
+    min_tr_rows = 400 if tf_min == 1 else max(80, int(400 // max(1, tf_min // 3)))
+    min_ok_rows = 250 if tf_min == 1 else max(60, int(250 // max(1, tf_min // 3)))
     for fi, (k0, k1) in enumerate(folds):
         te = (di >= k0) & (di < k1)
         if not te.any():
@@ -663,13 +696,13 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
         te_first = int(np.where(te)[0][0])
         tr_rows = np.where((di < max(0, k0 - embargo_days)) & entry_ok)[0]
         tr_rows = tr_rows[tr_rows + purge_bars < te_first]
-        if len(tr_rows) < 400:
+        if len(tr_rows) < min_tr_rows:
             continue
         Ypts = np.column_stack([outs[k][3][tr_rows] for k in k_list])
         Ywin = np.column_stack([(outs[k][2][tr_rows] > 0).astype(float) for k in k_list])
         ydir = np.nan_to_num(y1[tr_rows], nan=0.5)
         ok_tr = np.isfinite(Ypts).all(axis=1)
-        if ok_tr.sum() < 250:
+        if ok_tr.sum() < min_ok_rows:
             continue
         fold_of[te] = fi
         tr_v = tr_rows[ok_tr]
@@ -682,6 +715,8 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
         p_cols = [i for i, k in enumerate(k_list) if k[1] < 0] + [m_k + i for i, k in enumerate(k_list) if k[1] < 0]
         Pte = ym + ((X[te] - mu) / sd) @ W
         Ptr = ym + ((X[tr_v] - mu) / sd) @ W
+        mu_c, sd_c, ym_c, W_c = mu, sd, ym[c_cols], W[:, c_cols]
+        mu_p, sd_p, ym_p, W_p = mu, sd, ym[p_cols], W[:, p_cols]
         if c_sub.sum() >= 200:
             mu_c, sd_c, ym_c, W_c = _ridge_multi_fit(X[tr_v[c_sub]], Yall[c_sub][:, c_cols], l2)
             Pte[:, c_cols] = ym_c + ((X[te] - mu_c) / sd_c) @ W_c
@@ -694,12 +729,15 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
         # Per-regime specialist Ridge heads (75% specialist weight prevents UP drift from washing out DOWN/PUT patterns)
         reg_tr = reg_at[tr_v]
         reg_te = reg_at[te]
+        fold_reg_fits: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
         for rg in S1_REGIMES:
             m_rg_tr = reg_tr == rg
             m_rg_te = reg_te == rg
-            if m_rg_tr.sum() >= 160 and m_rg_te.any():
+            if m_rg_tr.sum() >= 160:
                 mu_r, sd_r, ym_r, W_r = _ridge_multi_fit(X[tr_v[m_rg_tr]], Yall[m_rg_tr], l2_reg)
-                Pte[m_rg_te] = 0.25 * Pte[m_rg_te] + 0.75 * (ym_r + ((X[te][m_rg_te] - mu_r) / sd_r) @ W_r)
+                fold_reg_fits[rg] = (mu_r, sd_r, ym_r, W_r)
+                if m_rg_te.any():
+                    Pte[m_rg_te] = 0.25 * Pte[m_rg_te] + 0.75 * (ym_r + ((X[te][m_rg_te] - mu_r) / sd_r) @ W_r)
                 Ptr[m_rg_tr] = 0.25 * Ptr[m_rg_tr] + 0.75 * (ym_r + ((X[tr_v[m_rg_tr]] - mu_r) / sd_r) @ W_r)
 
         # Non-linear Histogram GBDT residual booster conditioned on each side's eligible market structure
@@ -722,13 +760,23 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
             oos_pts[k][te] = Pte[:, idx_k] + add_b
             oos_win[k][te] = np.clip(Pte[:, m_k + idx_k], 0.01, 0.99)
         oos_dir[te] = np.clip(Pte[:, -1] + boost_d, 0.01, 0.99)
+        if R.get("capture_fold_parity"):
+            last_fold_snap = {
+                "fold_idx": fi,
+                "test_rows": np.where(te)[0],
+                "base": (mu, sd, ym, W),
+                "call": (mu_c, sd_c, ym_c, W_c),
+                "put": (mu_p, sd_p, ym_p, W_p),
+                "regimes": fold_reg_fits,
+                "gbdt": {"long": gb_l, "short": gb_s, "dir": gb_d},
+            }
         if progress:
             progress(f"testing on unseen days: block {fi + 1} of {len(folds)}")
 
     tested = fold_of >= 0
     tdays = np.array(sorted(set(dates[tested])))
     if len(tdays) < 30:
-        return {"ok": False, "reason": f"only {len(tdays)} test days", "days": n_days}
+        return {"ok": False, "reason": f"only {len(tdays)} test days", "days": n_days, "tf": f"{tf_min}m", "tf_min": tf_min}
     hd = min(R["holdout_days"], len(tdays) // 3)
     hold_start = tdays[-hd]
     in_hold = tested & (dates >= hold_start)
@@ -739,14 +787,16 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
     cal_pts, cal_win, ev = {}, {}, {}
     for k in k_list:
         hold_m = S1_SETUPS[k[0]][0]
+        hold_eff_m = float(hold_m) if tf_min <= 1 else min(90.0, round(0.55 * hold_m * tf_min, 1))
+        sess_k = gate_masks["session_ok"](hold_m) if gate_masks is not None else (tmin <= 370 - hold_m)
         side_mask = allow_call if k[1] > 0 else allow_put
-        ok = in_sel & entry_ok & side_mask & (tmin <= 370 - hold_m) & np.isfinite(oos_pts[k]) & np.isfinite(outs[k][0])
+        ok = in_sel & entry_ok & side_mask & sess_k & np.isfinite(oos_pts[k]) & np.isfinite(outs[k][0])
         if ok.sum() < 80:
-            ok = in_sel & entry_ok & (tmin <= 370 - hold_m) & np.isfinite(oos_pts[k]) & np.isfinite(outs[k][0])
+            ok = in_sel & entry_ok & sess_k & np.isfinite(oos_pts[k]) & np.isfinite(outs[k][0])
         kx, ky = s1_mono_cal(oos_pts[k][ok], outs[k][0][ok])
         cal_pts[k] = (kx, ky)
         exp_n_k = np.interp(np.nan_to_num(oos_pts[k], nan=-1e6), kx, ky)
-        e = s1_option_ev(exp_n_k, atr_pts, hold_m, cost, delta=delta, is_expiry=is_exp_arr, iv_chg=iv_chg_arr)
+        e = s1_option_ev(exp_n_k, atr_pts, hold_eff_m, cost, delta=delta, is_expiry=is_exp_arr, iv_chg=iv_chg_arr)
         e[np.isnan(oos_pts[k])] = np.nan
         ev[k] = e
         w_act = (outs[k][2][ok] > 0).astype(float)
@@ -764,12 +814,19 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
         nonlocal trial_j
         best_s = None
         side_grid = []
-        s_allow = allow_call if side_sgn > 0 else allow_put
+        base_allow = allow_call if side_sgn > 0 else allow_put
         side_lbl = "CALL" if side_sgn > 0 else "PUT"
-        min_side_tr = max(12, int(round(sel_days * (0.18 if side_sgn > 0 else 0.05))))
+        tf_scale = 1.0 if tf_min <= 1 else (1.0 / (float(tf_min) ** 0.65))
+        min_side_tr = max(12, int(round(sel_days * (0.18 if side_sgn > 0 else 0.05) * tf_scale)))
         for si_i, (hold_m, tx_i, ts_i) in enumerate(S1_SETUPS):
             key_i = (si_i, side_sgn)
-            mask_s = in_sel & entry_ok & (tmin <= 370 - hold_m)
+            sess_i = gate_masks["session_ok"](hold_m) if gate_masks is not None else (tmin <= 370 - hold_m)
+            if gate_masks is not None:
+                rm_c, rm_p = gate_masks["room_masks"](tx_i, ts_i)
+                s_allow = base_allow & (rm_c if side_sgn > 0 else rm_p)
+            else:
+                s_allow = base_allow
+            mask_s = in_sel & entry_ok & sess_i
             for thr_i in S1_EV_GRID:
                 if side_sgn > 0:
                     tr_s = s1_simulate(
@@ -790,16 +847,19 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
                     for f_idx, f_id in enumerate(sel_folds):
                         fold_scores[f_idx, trial_j] = float(tr_s[f_tr == f_id, 2].sum())
                 trial_j += 1
+                if tf_min > 1 and hold_m * tf_min > 240:
+                    continue
                 if st_s["trades"] >= min_side_tr and st_s.get("avg_pts", -1) > 0:
                     if best_s is None or st_s["total_pts"] > best_s[2]["total_pts"]:
                         best_s = (si_i, thr_i, st_s)
+        cand_grid = [g for g in side_grid if not (tf_min > 1 and g["hold"] * tf_min > 240)]
         if best_s is None:
-            for g in side_grid:
+            for g in cand_grid:
                 if g["trades"] >= 10 and g.get("avg_pts", -1) > 0:
                     if best_s is None or g["total_pts"] > best_s[2]["total_pts"]:
                         best_s = (g["setup"], g["thr"], g)
         if best_s is None:
-            for g in side_grid:
+            for g in cand_grid:
                 if g["trades"] >= 10 and (best_s is None or g.get("avg_pts", -1e9) > best_s[2].get("avg_pts", -1e9)):
                     best_s = (g["setup"], g["thr"], g)
         if best_s is None:
@@ -808,7 +868,7 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
             for si_i in range(len(S1_SETUPS)):
                 if S1_SETUPS[si_i][2] > 1.5:
                     continue
-                ev_sub = ev[(si_i, side_sgn)][in_sel & entry_ok & s_allow]
+                ev_sub = ev[(si_i, side_sgn)][in_sel & entry_ok & base_allow]
                 ev_fin = ev_sub[np.isfinite(ev_sub)]
                 if len(ev_fin) >= 20:
                     q99 = float(np.quantile(ev_fin, 0.995))
@@ -824,27 +884,38 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
     hold_max_sel = max(hold_c, hold_p)
     L, S = (si_c, 1), (si_p, -1)
 
-    mask_sel_comb = in_sel & entry_ok & (tmin <= 370 - hold_max_sel)
-    mask_hold = in_hold & entry_ok & (tmin <= 370 - hold_max_sel)
-    mask_all = tested & entry_ok & (tmin <= 370 - hold_max_sel)
+    if gate_masks is not None:
+        rm_c_sel, _ = gate_masks["room_masks"](tx_c, ts_c)
+        _, rm_p_sel = gate_masks["room_masks"](tx_p, ts_p)
+        allow_call_sim = allow_call & rm_c_sel & gate_masks["session_ok"](hold_c)
+        allow_put_sim = allow_put & rm_p_sel & gate_masks["session_ok"](hold_p)
+        sess_comb = gate_masks["session_ok"](min(hold_c, hold_p))
+    else:
+        allow_call_sim = allow_call
+        allow_put_sim = allow_put
+        sess_comb = tmin <= 370 - hold_max_sel
+
+    mask_sel_comb = in_sel & entry_ok & sess_comb
+    mask_hold = in_hold & entry_ok & sess_comb
+    mask_all = tested & entry_ok & sess_comb
 
     sel_tr = s1_simulate(
         ev[L], ev[S], outs[L][2], outs[S][2], outs[L][1], outs[S][1],
-        mask_sel_comb, thr_c, thr_short=thr_p, allow_long=allow_call, allow_short=allow_put, side_margin=side_margin,
+        mask_sel_comb, thr_c, thr_short=thr_p, allow_long=allow_call_sim, allow_short=allow_put_sim, side_margin=side_margin,
     )
     sel_st = s1_stats(sel_tr, sel_days)
     hold_tr = s1_simulate(
         ev[L], ev[S], outs[L][2], outs[S][2], outs[L][1], outs[S][1],
-        mask_hold, thr_c, thr_short=thr_p, allow_long=allow_call, allow_short=allow_put, side_margin=side_margin,
+        mask_hold, thr_c, thr_short=thr_p, allow_long=allow_call_sim, allow_short=allow_put_sim, side_margin=side_margin,
     )
     hold_st = s1_stats(hold_tr, hold_days)
     forced = s1_stats(s1_simulate(
         ev[L], ev[S], outs[L][2], outs[S][2], outs[L][1], outs[S][1],
-        mask_hold, -1e9, thr_short=-1e9, allow_long=allow_call, allow_short=allow_put,
+        mask_hold, -1e9, thr_short=-1e9, allow_long=allow_call_sim, allow_short=allow_put_sim,
     ), hold_days)
     all_tr = s1_simulate(
         ev[L], ev[S], outs[L][2], outs[S][2], outs[L][1], outs[S][1],
-        mask_all, thr_c, thr_short=thr_p, allow_long=allow_call, allow_short=allow_put, side_margin=side_margin,
+        mask_all, thr_c, thr_short=thr_p, allow_long=allow_call_sim, allow_short=allow_put_sim, side_margin=side_margin,
     )
     hold, tx, ts = hold_c, tx_c, ts_c
     thr = round(min(thr_c, thr_p), 2)
@@ -862,7 +933,7 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
     if not len(all_tr):
         all_tr = s1_simulate(
             ev[L], ev[S], outs[L][2], outs[S][2], outs[L][1], outs[S][1],
-            mask_all, -1e9, thr_short=-1e9, allow_long=allow_call, allow_short=allow_put,
+            mask_all, -1e9, thr_short=-1e9, allow_long=allow_call_sim, allow_short=allow_put_sim,
         )
         regime_basis = "anyway"
     by_regime = {}
@@ -888,13 +959,17 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
     grid_n = 2 * len(S1_SETUPS) * len(S1_EV_GRID)
     extra_peeks = int(R.get("extra_trials", s1_retrain_extra_trials(grid_n)))
     bias_audit = s1_overfit_metrics(hold_tr, dates, grid, fold_scores=fold_scores, extra_trials=extra_peeks)
+    bias_audit["retrain_peeks"] = extra_peeks
+    holdout_exhausted = extra_peeks > 1
+    bias_audit["holdout_exhausted"] = holdout_exhausted
     min_dsr = float(R.get("min_dsr_prob", RESEARCH_SCALP_CONFIG["min_dsr_prob"]))
     ci_bounds = bias_audit.get("holdout_ci95_pts") or [0.0, 0.0]
     ci_lo = float(ci_bounds[0])
     ci_ok = (ci_lo > 0.0) if R.get("require_ci_positive", True) else True
     dsr_ok = float(bias_audit.get("dsr_prob", 0.0)) >= min_dsr
     gate_ok = (
-        hold_st.get("trades", 0) >= R["min_hold_trades"]
+        not holdout_exhausted
+        and hold_st.get("trades", 0) >= R["min_hold_trades"]
         and hold_st.get("avg_pts", -1) > 0
         and sel_st.get("avg_pts", -1) > 0
         and dsr_ok
@@ -903,7 +978,8 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
 
     # Fit live global + per-regime + GBDT models without peeking at untouched holdout when sealed
     seal_hold = bool(R.get("seal_holdout_in_fit", True)) and int((~in_hold & entry_ok).sum()) >= 500
-    fit_mask = (~in_hold if seal_hold else np.ones(n, dtype=bool)) & entry_ok & (tmin <= 370 - hold_max_sel)
+    sess_fit = gate_masks["session_ok"](hold_max_sel) if gate_masks is not None else (tmin <= 370 - hold_max_sel)
+    fit_mask = (~in_hold if seal_hold else np.ones(n, dtype=bool)) & entry_ok & sess_fit
     rows_live = np.where(fit_mask)[0]
     ok_live = np.isfinite(outs[L][3][rows_live]) & np.isfinite(outs[S][3][rows_live])
     rv = rows_live[ok_live]
@@ -933,24 +1009,29 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
 
     # Item #28: Fit live GBDT on `(si_mid, ±1)` residuals with identical tree hyperparameters & store `gbdt_scale`
     # so `s1_reading` matches walk-forward `oos_pts` & `cal_pts` calibration scale 1-for-1!
-    ymid = np.column_stack([outs[(si_mid, 1)][3][rv], outs[(si_mid, -1)][3][rv]])
-    mu_m, sd_m, ym_m, W_m = _ridge_multi_fit(X[rv], ymid, l2)
-    Pmid_tr = ym_m + ((X[rv] - mu_m) / sd_m) @ W_m
-    if c_rv.sum() >= 200:
-        mu_mc, sd_mc, ym_mc, W_mc = _ridge_multi_fit(X[rv[c_rv]], ymid[c_rv, 0:1], l2)
-        Pmid_tr[:, 0:1] = ym_mc + ((X[rv] - mu_mc) / sd_mc) @ W_mc
-    if p_rv.sum() >= 200:
-        mu_mp, sd_mp, ym_mp, W_mp = _ridge_multi_fit(X[rv[p_rv]], ymid[p_rv, 1:2], l2)
-        Pmid_tr[:, 1:2] = ym_mp + ((X[rv] - mu_mp) / sd_mp) @ W_mp
+    rv_m = rv[np.isfinite(outs[(si_mid, 1)][3][rv]) & np.isfinite(outs[(si_mid, -1)][3][rv])]
+    if len(rv_m) < 40:
+        rv_m = rv
+    ymid = np.nan_to_num(np.column_stack([outs[(si_mid, 1)][3][rv_m], outs[(si_mid, -1)][3][rv_m]]), nan=0.0)
+    c_rvm, p_rvm = allow_call[rv_m], allow_put[rv_m]
+    reg_rvm = reg_at[rv_m]
+    mu_m, sd_m, ym_m, W_m = _ridge_multi_fit(X[rv_m], ymid, l2)
+    Pmid_tr = ym_m + ((X[rv_m] - mu_m) / sd_m) @ W_m
+    if c_rvm.sum() >= 200:
+        mu_mc, sd_mc, ym_mc, W_mc = _ridge_multi_fit(X[rv_m[c_rvm]], ymid[c_rvm, 0:1], l2)
+        Pmid_tr[:, 0:1] = ym_mc + ((X[rv_m] - mu_mc) / sd_mc) @ W_mc
+    if p_rvm.sum() >= 200:
+        mu_mp, sd_mp, ym_mp, W_mp = _ridge_multi_fit(X[rv_m[p_rvm]], ymid[p_rvm, 1:2], l2)
+        Pmid_tr[:, 1:2] = ym_mp + ((X[rv_m] - mu_mp) / sd_mp) @ W_mp
     for rg in S1_REGIMES:
-        m_rg = reg_rv == rg
+        m_rg = reg_rvm == rg
         if m_rg.sum() >= 160:
-            mu_mr, sd_mr, ym_mr, W_mr = _ridge_multi_fit(X[rv[m_rg]], ymid[m_rg], l2_reg)
-            Pmid_tr[m_rg] = 0.25 * Pmid_tr[m_rg] + 0.75 * (ym_mr + ((X[rv[m_rg]] - mu_mr) / sd_mr) @ W_mr)
-    rv_gb_l = rv[c_rv] if c_rv.sum() >= 200 else rv
-    res_l = (ymid[c_rv, 0] - Pmid_tr[c_rv, 0]) if c_rv.sum() >= 200 else (ymid[:, 0] - Pmid_tr[:, 0])
-    rv_gb_s = rv[p_rv] if p_rv.sum() >= 200 else rv
-    res_s = (ymid[p_rv, 1] - Pmid_tr[p_rv, 1]) if p_rv.sum() >= 200 else (ymid[:, 1] - Pmid_tr[:, 1])
+            mu_mr, sd_mr, ym_mr, W_mr = _ridge_multi_fit(X[rv_m[m_rg]], ymid[m_rg], l2_reg)
+            Pmid_tr[m_rg] = 0.25 * Pmid_tr[m_rg] + 0.75 * (ym_mr + ((X[rv_m[m_rg]] - mu_mr) / sd_mr) @ W_mr)
+    rv_gb_l = rv_m[c_rvm] if c_rvm.sum() >= 200 else rv_m
+    res_l = (ymid[c_rvm, 0] - Pmid_tr[c_rvm, 0]) if c_rvm.sum() >= 200 else (ymid[:, 0] - Pmid_tr[:, 0])
+    rv_gb_s = rv_m[p_rvm] if p_rvm.sum() >= 200 else rv_m
+    res_s = (ymid[p_rvm, 1] - Pmid_tr[p_rvm, 1]) if p_rvm.sum() >= 200 else (ymid[:, 1] - Pmid_tr[:, 1])
     gbdt_live = {
         "long": FastHistGBDT(n_trees=12, lr=0.10, min_leaf=60, l2_leaf=35.0).fit(X[rv_gb_l], res_l).to_dict(),
         "short": FastHistGBDT(n_trees=12, lr=0.10, min_leaf=60, l2_leaf=35.0).fit(X[rv_gb_s], res_s).to_dict(),
@@ -981,30 +1062,41 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
         "ym": float(ym_l[4]), "w": W_l[:, 4].tolist(),
         "cal": dir_rep.get("cal", [0.0, 1.0]), "move_x_atr": float(np.nanmean(mv[rv])) if len(rv) else float(np.nanmean(mv)),
     }
-    setups_by_side = {
-        "CALL": {"hold": hold_c, "tx": tx_c, "ts": ts_c},
-        "PUT": {"hold": hold_p, "tx": tx_p, "ts": ts_p},
-    }
+    def _st_dict(hb: int, tx_v: float, ts_v: float) -> dict:
+        eff_m = float(hb) if tf_min <= 1 else min(90.0, round(0.55 * hb * tf_min, 1))
+        return {"hold": hb, "hold_min": min(350, hb * tf_min), "eff_hold_min": eff_m, "tx": tx_v, "ts": ts_v}
+
+    setups_by_side = {"CALL": _st_dict(hold_c, tx_c, ts_c), "PUT": _st_dict(hold_p, tx_p, ts_p)}
     thr_sides = {"CALL": thr_c, "PUT": thr_p}
     drift_ref = s1_drift_reference(X[rv], reg_at[rv], list(F.columns), cost, hold_st)
     validation = {"purge_bars": purge_bars, "embargo_days": embargo_days, "folds": len(folds),
                   "holdout_sealed": seal_hold, "retrain_peeks": extra_peeks,
+                  "holdout_exhausted": holdout_exhausted, "backtest_gates_matched": bool(gate_masks is not None),
                   "live_exits_matched": use_live_exits, "gated_sparse_features": gated_sparse}
-    return {"ok": True, "version": S1_VERSION, "features": list(F.columns), "days": n_days,
-            "first": str(dates[0]), "last": str(dates[-1]), "cost_pts": round(cost, 2), "delta": delta,
-            "side_margin": side_margin,
-            "setup": {"hold": hold, "tx": tx, "ts": ts}, "_init_setup": {"hold": hold, "tx": tx, "ts": ts},
-            "setups_by_side": setups_by_side,
-            "thr": thr, "_init_thr": thr, "thr_sides": thr_sides,
-            "models": live, "regime_models": regime_models, "gbdt": gbdt_live,
-            "validation": validation, "drift_ref": drift_ref,
-            "report": {"selection": sel_st, "holdout": hold_st, "forced": forced, "by_regime": by_regime,
-                       "direction": dir_rep, "regime_basis": regime_basis, "holdout_curve": hold_curve[-120:],
-                       "holdout_from": str(hold_start), "test_days": int(len(tdays)),
-                       "bias_audit": bias_audit,
-                       "grid": sorted(grid, key=lambda g: -g.get("total_pts", -1e9))[:8]},
-            "gate": {"ok": bool(gate_ok), "why": s1_gate_text(gate_ok, hold_st, sel_st, R, bias_audit)},
-            "trained": datetime.now(IST).strftime("%Y-%m-%d %H:%M"), "secs": round(time.time() - t0, 1)}
+    out_model = {"ok": True, "version": S1_VERSION, "tf": f"{tf_min}m", "tf_min": tf_min,
+                 "spec_id": s1_spec_hash(),
+                 "features": list(F.columns), "days": n_days,
+                 "first": str(dates[0]), "last": str(dates[-1]), "cost_pts": round(cost, 2), "delta": delta,
+                 "side_margin": side_margin,
+                 "setup": _st_dict(hold, tx, ts),
+                 "_init_setup": _st_dict(hold, tx, ts),
+                 "setups_by_side": setups_by_side,
+                 "thr": thr, "_init_thr": thr, "thr_sides": thr_sides,
+                 "models": live, "regime_models": regime_models, "gbdt": gbdt_live,
+                 "validation": validation, "drift_ref": drift_ref,
+                 "report": {"selection": sel_st, "holdout": hold_st, "forced": forced, "by_regime": by_regime,
+                            "direction": dir_rep, "regime_basis": regime_basis, "holdout_curve": hold_curve[-120:],
+                            "holdout_from": str(hold_start), "test_days": int(len(tdays)),
+                            "bias_audit": bias_audit,
+                            "grid": sorted(grid, key=lambda g: -g.get("total_pts", -1e9))[:8]},
+                 "gate": {"ok": bool(gate_ok), "why": s1_gate_text(gate_ok, hold_st, sel_st, R, bias_audit)},
+                 "trained": datetime.now(IST).strftime("%Y-%m-%d %H:%M"), "secs": round(time.time() - t0, 1)}
+
+    if R.get("capture_fold_parity") and last_fold_snap is not None:
+        out_model["_fold_parity"] = build_fold_parity_payload(
+            out_model, last_fold_snap, k_list, L, S, m_k, live, oos_pts, oos_win, oos_dir, ev, cal_pts, cal_win
+        )
+    return out_model
 
 
 # ---------------------------------------------------------------- saved model
@@ -1012,9 +1104,9 @@ def s1_model_path() -> Path:
     return HIST1_DIR / S1_MODEL_FILE_NAME
 
 
-def s1_fingerprint(d: pd.DataFrame, cost: float) -> str:
+def s1_fingerprint(d: pd.DataFrame, cost: float, tf: str = S1_DEFAULT_TF) -> str:
     days = sorted(set(d.index.date))
-    return f"{S1_VERSION}|{len(days)}|{days[-1] if days else ''}|{cost:.2f}"
+    return f"{S1_VERSION}|{tf}|{len(days)}|{days[-1] if days else ''}|{cost:.2f}"
 
 
 def s1_save(M: dict):
@@ -1032,11 +1124,12 @@ def s1_load_saved() -> dict | None:
         return None
 
 
-def s1_spec_hash() -> str:
-    """Deterministic hash of model version, features, setups, EV grid & training rules.
-    Used to distinguish routine scheduled daily walk-forward refreshes from research re-tuning peeks."""
+def s1_spec_hash(tf: str = S1_DEFAULT_TF) -> str:
+    """Deterministic hash of model version, active timeframe, features, setups, EV grid & training rules.
+    Used to enforce spec freeze and distinguish scheduled refreshes from research re-tuning peeks."""
     spec = {
         "version": S1_VERSION,
+        "tf": tf,
         "features": list(S1_FEATURES),
         "setups": [list(x) for x in S1_SETUPS],
         "ev_grid": list(S1_EV_GRID),
@@ -1045,20 +1138,28 @@ def s1_spec_hash() -> str:
     return hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:12]
 
 
-def s1_get_model(force: bool = False, progress=None) -> dict:
-    """The saved model if it matches today's history, else train (~9s on 5 years) and save.
-    Routine daily data refreshes do NOT inflate DSR N_trials; manual `--retrain` (`force=True`)
-    and model-spec edits DO increment cumulative holdout peeks."""
-    d = s1_history(S1_SYMS["nifty"])
-    if d is None or not len(d):
+def s1_get_model(force: bool = False, progress=None, tf: str | None = None) -> dict:
+    """Point 3, 4 & 5: Default to 15m decision bars, enforce spec freeze against `--retrain` and spec edits,
+    and stop re-testing against the old holdout while frozen."""
+    from .scalp_pipeline import enforce_spec_freeze_guard, is_spec_frozen, s1_resample_ohlcv
+
+    use_tf = tf or S1_DEFAULT_TF
+    tf_min = int(use_tf.rstrip("m"))
+    cur_spec = s1_spec_hash(use_tf)
+    enforce_spec_freeze_guard(force_retrain=force, current_spec_id=cur_spec)
+
+    d_1m = s1_history(S1_SYMS["nifty"])
+    if d_1m is None or not len(d_1m):
         return {"ok": False, "reason": "no 1-minute history yet - run: python nifty50_bot.py history-1m --years 5",
-                "days": 0}
+                "days": 0, "tf": use_tf, "tf_min": tf_min}
     cost = s1_cost_pts()
-    fp = s1_fingerprint(d, cost)
+    fp = s1_fingerprint(d_1m, cost, tf=use_tf)
     M = None if force else s1_load_saved()
-    if M and M.get("fingerprint") == fp:
+    frozen_now, _ = is_spec_frozen()
+    # Point 5: While frozen, never re-train or re-evaluate against the historical holdout!
+    if M and M.get("ok") and M.get("tf", "1m") == use_tf and (frozen_now or M.get("fingerprint") == fp):
         return M
-    cur_spec = s1_spec_hash()
+
     prev_spec = s1_last_retrain_spec_hash()
     grid_n = 2 * len(S1_SETUPS) * len(S1_EV_GRID)
     if force:
@@ -1075,218 +1176,35 @@ def s1_get_model(force: bool = False, progress=None) -> dict:
         elif run_kind == "manual_retrain":
             add_trials = 1
     extra_peeks = prior_peeks + add_trials
+
+    b_1m = s1_history(S1_SYMS["bank"])
+    v_1m = s1_history(S1_SYMS["vix"])
+    if tf_min > 1:
+        d = s1_resample_ohlcv(d_1m, tf_min)
+        bank = s1_resample_ohlcv(b_1m, tf_min)
+        vix = s1_resample_ohlcv(v_1m, tf_min)
+    else:
+        d, bank, vix = d_1m, b_1m, v_1m
+    assert d is not None
     rel_hist = load_historical_related_factors(d.index, d)
-    M = s1_train(d, s1_history(S1_SYMS["bank"]), s1_history(S1_SYMS["vix"]), cost,
-                 rules={"extra_trials": extra_peeks}, progress=progress, related=rel_hist)
+    train_rules = {
+        "extra_trials": extra_peeks,
+        "tf_min": tf_min,
+        "first_min": max(int(S1_RULES["first_min"]), tf_min) if tf_min > 1 else int(S1_RULES["first_min"]),
+        "last_min": 345 if tf_min >= 15 else int(S1_RULES["last_min"]),
+    }
+    M = s1_train(d, bank, vix, cost, rules=train_rules, progress=progress, related=rel_hist)
     M["fingerprint"] = fp
+    M["tf"] = use_tf
+    M["tf_min"] = tf_min
+    M["spec_id"] = cur_spec
     if M.get("ok"):
         s1_record_retrain_run(M, kind=run_kind, spec_hash=cur_spec, grid_n=grid_n)
         s1_save(M)
     return M
 
 
-def _ridge_pred_one(mm: dict, x_row: np.ndarray, ym_key: str = "ym", w_key: str = "w") -> tuple[float, np.ndarray]:
-    mu = np.asarray(mm["mu"], float)
-    sd = np.asarray(mm["sd"], float)
-    w = np.asarray(mm[w_key], float)
-    z = (x_row - mu) / sd
-    contrib = z * w
-    return float(mm[ym_key] + contrib.sum()), contrib
+# ---------------------------------------------------------------- practice scalps & public re-exports
+from .scalp_v4 import S1_PAPER_RISK, S1_PRACTICE, s1_practice_check  # noqa: E402, F401
 
-
-# ---------------------------------------------------------------- live reading
-def s1_reading(M: dict, d: pd.DataFrame, bank=None, vix=None, now: datetime | None = None,
-               cost: float | None = None, confirmed: bool = False, cost_src: str = "estimate",
-               delta_override: float | None = None, drift_monitor=None,
-               related: dict | None = None) -> dict:
-    """CALL / PUT / WAIT for a scalp entered at the last candle's price, using per-regime + GBDT models,
-    wrong-way trend blocks, per-side setups/thresholds, and calibrated win-probability conviction."""
-    t_start = time.perf_counter()
-    now = now or datetime.now(IST)
-    F, ex = s1_features(d, bank, vix, last_only=True, related=related)
-    feat_names = M["features"]
-    for fn in feat_names:
-        if fn not in F.columns:
-            F[fn] = 0.0
-    x = F[feat_names].to_numpy(float)[-1]
-    last_ex = ex.iloc[-1]
-    px = float(last_ex["close"])
-    atr_pts = float(last_ex["atr"])
-    regime = str(last_ex["regime"])
-    vwap_px = float(last_ex["avg"])
-    e20_px = float(last_ex["e20"])
-    e50_px = float(last_ex["e50"])
-    tmin = int(last_ex["tmin"])
-    cost = M["cost_pts"] if cost is None else float(cost)
-    if drift_monitor is not None:
-        drift_monitor.observe(x, regime, cost if cost_src == "live option chain" else None)
-    delta = float(delta_override) if delta_override and 0.15 <= delta_override <= 0.85 else float(M["delta"])
-
-    reg_spec = (M.get("regime_models") or {}).get(regime)
-    gbdt_spec = M.get("gbdt") or {}
-    reg_pred = None
-    reg_z_w = None
-    if reg_spec and len(reg_spec.get("mu", ())) == len(x):
-        mu_r = np.asarray(reg_spec["mu"], float)
-        sd_r = np.asarray(reg_spec["sd"], float)
-        W_r = np.asarray(reg_spec["w"], float)
-        ym_r = np.asarray(reg_spec["ym"], float)
-        z_r = (x - mu_r) / sd_r
-        reg_pred = ym_r + z_r @ W_r
-        reg_z_w = (z_r, W_r)
-
-    md = M["models"]["dir"]
-    if "ym" in md:
-        raw_dir, _ = _ridge_pred_one(md, x)
-        if reg_pred is not None:
-            raw_dir = 0.25 * raw_dir + 0.75 * float(reg_pred[4])
-        if "dir" in gbdt_spec:
-            gb_d_val, _ = FastHistGBDT.predict_one_from_dict(gbdt_spec["dir"], x)
-            raw_dir += gb_d_val
-        p_up = m5_apply_cal(float(np.clip(raw_dir, 0.01, 0.99)), tuple(md["cal"]))
-    else:
-        L = LogitModel()
-        L.mu, L.sd, L.w = np.array(md["mu"]), np.array(md["sd"]), np.array(md["w"])
-        p_up = m5_apply_cal(float(L.predict(x.reshape(1, -1))[0]), tuple(md["cal"]))
-
-    is_exp_bar = float(F["is_exp"].iloc[-1]) if "is_exp" in F.columns else 0.0
-    iv_chg_bar = float((related or {}).get("oc_iv_chg", F["oc_iv_chg"].iloc[-1] if "oc_iv_chg" in F.columns else 0.0))
-    setup_overridden = ("_init_setup" in M) and (M["setup"] != M["_init_setup"])
-    st_map = {} if setup_overridden else (M.get("setups_by_side") or {})
-    sides = {}
-    contribs = {}
-    wrong_way = {}
-    for idx_s, (name, key) in enumerate((("CALL", "long"), ("PUT", "short"))):
-        mm = M["models"][key]
-        st_side = st_map.get(name) or M["setup"]
-        if "kx" in mm:
-            raw_pts, cb = _ridge_pred_one(mm, x, "ym", "w")
-            raw_win, _ = _ridge_pred_one(mm, x, "ym_win", "w_win")
-            if reg_pred is not None and reg_z_w is not None:
-                raw_pts = 0.25 * raw_pts + 0.75 * float(reg_pred[idx_s])
-                raw_win = 0.25 * raw_win + 0.75 * float(reg_pred[2 + idx_s])
-                cb = 0.25 * cb + 0.75 * (reg_z_w[0] * reg_z_w[1][:, idx_s])
-            if key in gbdt_spec:
-                g_scale = float(mm.get("gbdt_scale", 1.0))
-                gb_v, gb_cb = FastHistGBDT.predict_one_from_dict(gbdt_spec[key], x)
-                raw_pts += g_scale * gb_v
-                cb = cb + g_scale * gb_cb
-            exp_nifty_pts = float(np.interp(raw_pts, mm["kx"], mm["ky"]))
-            p = m5_apply_cal(float(np.clip(raw_win, 0.01, 0.99)), tuple(mm["cal_win"]))
-            ev = s1_option_ev(exp_nifty_pts, atr_pts, st_side["hold"], cost, delta=delta, is_expiry=is_exp_bar, iv_chg=iv_chg_bar)
-            contribs[name] = cb
-        else:
-            L = LogitModel()
-            L.mu, L.sd, L.w = np.array(mm["mu"]), np.array(mm["sd"]), np.array(mm["w"])
-            p = m5_apply_cal(float(L.predict(x.reshape(1, -1))[0]), tuple(mm["cal"]))
-            exp_nifty_pts = float(p * mm["win_pts"] + (1 - p) * mm["loss_pts"])
-            ev = s1_option_ev(exp_nifty_pts, atr_pts, st_side["hold"], cost, delta=delta, is_expiry=is_exp_bar, iv_chg=iv_chg_bar)
-            contribs[name] = np.zeros(len(feat_names))
-        ww = wrong_way_reason(name, regime, px, vwap_px, e20_px, e50_px)
-        wrong_way[name] = ww
-        sides[name] = {
-            "p_win": round(p, 3), "ev": round(ev, 2), "exp_nifty_pts": round(exp_nifty_pts, 1),
-            "blocked_wrong_way": bool(ww),
-        }
-
-    # Resolve per-side thresholds (preserving explicit `M["thr"]` overrides in tests/configs)
-    thr_overridden = ("_init_thr" in M) and (float(M["thr"]) != float(M["_init_thr"]))
-    force_thr_override = thr_overridden and float(M["thr"]) <= -50.0
-    raw_thr_map = M.get("thr_sides") or {}
-    thr_sides = {
-        s: (float(M["thr"]) if thr_overridden or s not in raw_thr_map else float(raw_thr_map[s]))
-        for s in ("CALL", "PUT")
-    }
-
-    # Rule #1 & #8: Never select a wrong-way side; if BOTH sides are blocked, mark `both_blocked` and force WAIT
-    allowed_sides = [s for s in ("CALL", "PUT") if not wrong_way[s]]
-    both_blocked = (len(allowed_sides) == 0) and not force_thr_override
-    if allowed_sides:
-        best = max(allowed_sides, key=lambda k: sides[k]["ev"])
-    elif force_thr_override:
-        best = max(sides, key=lambda k: sides[k]["ev"])
-    elif regime == "UP":
-        best = "CALL"
-    elif regime == "DOWN":
-        best = "PUT"
-    else:
-        best = max(sides, key=lambda k: sides[k]["ev"])
-    other_side = "PUT" if best == "CALL" else "CALL"
-
-    st = st_map.get(best) or M["setup"]
-    T, S = st["tx"] * atr_pts, st["ts"] * atr_pts
-    thr_best = thr_sides[best]
-
-    lot = nifty_lot_size()
-    cb_best = contribs[best]
-    top_idx = np.argsort(-np.abs(cb_best))[:5]
-    drivers = [{"key": feat_names[i], "name": S1_FEATURES.get(feat_names[i], feat_names[i]),
-                "impact": round(float(cb_best[i] * delta), 2), "val": round(float(x[i]), 2)}
-               for i in top_idx if abs(cb_best[i]) > 1e-4]
-
-    # Item #18: Calibrated win-probability conviction (1..99%), never arbitrary linear EV formula or used for sizing
-    ev_best = sides[best]["ev"]
-    ev_margin = round(ev_best - sides[other_side]["ev"], 2)
-    req_margin = 0.0 if thr_overridden else float(M.get("side_margin", S1_RULES["side_margin"]))
-    conviction = int(round(np.clip(sides[best]["p_win"] * 100.0, 1.0, 99.0)))
-
-    why = []
-    in_time = S1_RULES["first_min"] <= tmin <= min(S1_RULES["last_min"], 370 - st["hold"]) and now.weekday() < 5
-    if not in_time:
-        why.append("entries only 9:20 - 3:10 PM")
-    if both_blocked:
-        why.append("both CALL & PUT blocked (regime conflicts with VWAP/EMA) - WAIT")
-    elif wrong_way[best] and not force_thr_override:
-        why.append(str(wrong_way[best]))
-    if ev_best < thr_best:
-        why.append(f"expected {ev_best:+.2f} pts after costs (needs {thr_best:+.2f} for {best})")
-    if ev_margin < req_margin:
-        why.append(f"side margin {ev_margin:+.2f} pts < {req_margin:+.2f} pts over {other_side}")
-    if not M["gate"]["ok"]:
-        why.append(M["gate"]["why"])
-
-    latency_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
-    LATENCY.record("inference", latency_ms)
-    return {
-        "time": now.strftime("%H:%M:%S"), "bar": d.index[-1].strftime("%H:%M"), "confirmed": bool(confirmed),
-        "price": round(px, 2), "regime": regime, "atr_pts": round(atr_pts, 1), "delta": round(delta, 3),
-        "vwap": round(vwap_px, 1), "ema20": round(e20_px, 1), "ema50": round(e50_px, 1),
-        "orh": None if np.isnan(last_ex["orh"]) else round(float(last_ex["orh"]), 1),
-        "orl": None if np.isnan(last_ex["orl"]) else round(float(last_ex["orl"]), 1),
-        "cost_pts": round(cost, 2), "cost_src": cost_src, "latency_ms": latency_ms,
-        "thr": thr_best, "thr_sides": thr_sides, "both_blocked": both_blocked, "ev_margin": ev_margin,
-        "next1": {"p_up": round(p_up, 3), "move_pts": round(md["move_x_atr"] * atr_pts, 1)},
-        "setup": {"hold": st["hold"], "target_pts": round(T, 1), "stop_pts": round(S, 1),
-                  "target_opt": round(delta * T, 1), "stop_opt": round(delta * S, 1),
-                  "rr": round(st["tx"] / max(st["ts"], 0.1), 2)},
-        "sides": sides, "best": best, "ev_best": ev_best, "ev_live": ev_best, "ev_rs_lot": round(ev_best * lot, 0),
-        "conviction": conviction, "drivers": drivers,
-        "signal": ("BUY " + best) if not why else "WAIT",
-        "shadow": bool(in_time and not both_blocked and not wrong_way[best] and ev_best >= thr_best and ev_margin >= req_margin and not M["gate"]["ok"]),
-        "why": why,
-    }
-
-
-def s1_public(M: dict) -> dict:
-    """What the page needs about the model (no weights)."""
-    if not M or not M.get("ok"):
-        return {"ok": False, "reason": (M or {}).get("reason", "training..."), "days": (M or {}).get("days", 0)}
-    return {"ok": True, "version": M.get("version", S1_VERSION), "days": M["days"],
-            "first": M["first"], "last": M["last"], "setup": M["setup"],
-            "setups_by_side": M.get("setups_by_side"), "thr_sides": M.get("thr_sides"),
-            "thr": M["thr"], "gate": M["gate"], "report": M["report"], "cost_pts": M["cost_pts"],
-            "validation": M.get("validation"), "config_id": s1_config_fingerprint(M),
-            "trained": M["trained"], "secs": M.get("secs"), "inputs": len(M["features"])}
-
-
-# ---------------------------------------------------------------- practice scalps (re-exported from scalp_v4)
-from .scalp_v4 import S1_PAPER_RISK, S1_PRACTICE  # noqa: E402, F401
-from .scalp_v4 import s1_practice_check as _s1_practice_check_impl  # noqa: E402
-
-
-def s1_practice_check(R: dict, view30: str | None = None, flow_label: str | None = None,
-                      last_entry: datetime | None = None, now: datetime | None = None) -> dict:
-    return _s1_practice_check_impl(
-        R, view30=view30, flow_label=flow_label, last_entry=last_entry, now=now,
-        first_min=int(S1_RULES["first_min"]), last_min=int(S1_RULES["last_min"]),
-    )
+__all_reexports__ = (_ridge_pred_one, s1_reading, s1_public)

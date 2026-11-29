@@ -1,3 +1,4 @@
+import { InfoTip } from "../components/InfoTip";
 import { fmtRs, fmtSgn, pnlCls } from "../gates";
 import type { DashState, GlobalAssetRow, NewsWireItem, PortfolioExposure, SwingPositionRow } from "../types";
 
@@ -17,7 +18,9 @@ export function SwingWorkspace({ port, dash }: SwingWorkspaceProps) {
             <div className="sec-sub">Unified capital ledger across swing, options, scalper &amp; 30m books</div>
           </div>
           <span className="chip tabular">
-            Reservations: {port?.reservations_count || 0} (₹{Math.round(port?.reserved_risk_rs || 0).toLocaleString("en-IN")})
+            Net Beta {fmtSgn(port?.net_beta_pct || 0, 0)}% β{" "}
+            <InfoTip text="Net Beta: net directional Nifty 50 exposure across open stocks & options (+ = net long, − = net short, capped at ±60% of capital)." />{" "}
+            · Reservations: {port?.reservations_count || 0} (₹{Math.round(port?.reserved_risk_rs || 0).toLocaleString("en-IN")})
           </span>
         </div>
         <div className="card-body tabular">
@@ -119,13 +122,23 @@ export function SwingWorkspace({ port, dash }: SwingWorkspaceProps) {
 
           {(S?.news?.items || []).length > 0 && (
             <div style={{ marginTop: 18 }}>
-              <div className="sec-title" style={{ marginBottom: 8 }}>6-Hour Market-Relevant Wire</div>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                <span className="sec-title">6-Hour Market-Relevant Wire</span>
+                {S?.news?.information_only !== false && (
+                  <span className="chip warn" style={{ fontSize: 10.5, padding: "1px 7px" }}>
+                    Information only · Excluded from decisions
+                  </span>
+                )}
+              </div>
               {((S?.news?.items || []) as NewsWireItem[]).slice(0, 6).map((item, idx: number) => {
                 const badge = item.side === "CALL" ? "CALL" : item.side === "PUT" ? "PUT" : "Neutral";
                 const cls = item.side === "CALL" ? "ok" : item.side === "PUT" ? "bad" : "";
                 return (
                   <div key={idx} style={{ padding: "7px 0", borderBottom: "1px solid var(--border)", fontSize: 12.5 }}>
                     <span className={`chip ${cls}`}>{badge}</span>
+                    {item.classification_source === "llm" && (
+                      <span className="chip ok" style={{ fontSize: 10, padding: "1px 6px" }}>LLM</span>
+                    )}
                     <span>{item.title}</span>
                   </div>
                 );

@@ -9,9 +9,7 @@
    per-exit-reason paper attribution (`scalp_trade_breakdown`)."""
 from __future__ import annotations
 
-import json
 import logging
-import os
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -298,6 +296,7 @@ def simulate_live_bracket_outcomes(
     idx = d.index
     day = (idx.year * 10000 + idx.month * 100 + idx.day).to_numpy()
     tmin = (idx.hour * 60 + idx.minute).to_numpy() - (9 * 60 + 15)
+    eod_cut = 360.0 if (n >= 3 and float((idx[1] - idx[0]).total_seconds()) >= 720.0) else 370.0
 
     T = tx * atr_pts
     S = ts * atr_pts
@@ -387,8 +386,8 @@ def simulate_live_bracket_outcomes(
                 done |= dead
                 valid = ~done & ~np.isnan(ck)
 
-        # 6) Time exit at `hold` ONLY if not profitable+trailing; hard exit at `ext_hold` or 15:25 close
-        eod_close = valid & (tk >= 370)  # 15:25 IST = 370 mins after 09:15
+        # 6) Time exit at `hold` ONLY if not profitable+trailing; hard exit at `ext_hold` or session square-off
+        eod_close = valid & (tk >= eod_cut)
         if k >= hold:
             time_exit = eod_close | (
                 valid & ((k == ext_hold) | ~(trailed & (cls_move > be_buf)))
@@ -573,34 +572,44 @@ def active_related_features(
 def s1_option_ev(
     exp_nifty_pts: Any,
     atr_pts: Any,
-    hold_min: float,
+    hold_min: Any,
     cost_pts: float,
     delta: float = 0.5,
     is_expiry: Any = 0.0,
     iv_chg: Any = 0.0,
+    gamma: Any = None,
+    theta_hr: Any = None,
+    vega: Any = None,
 ) -> Any:
-    """Item #10: Second-order option expected profit incorporating Delta, Gamma convexity, Theta decay, and Vega*dIV.
-    Works identically on NumPy arrays (in `s1_train`) and scalars (in `s1_reading`)."""
+    """Items #10 & #11: Second-order option expected profit incorporating Delta, Gamma convexity, Theta decay, and Vega*dIV.
+    Uses live option-chain Greeks (`gamma`, `theta_hr`, `vega`) whenever available, falling back to analytical estimates
+    on historical bars where option-chain Greeks were not recorded."""
     d_move = np.asarray(exp_nifty_pts, dtype=float)
     atr_a = np.maximum(np.asarray(atr_pts, dtype=float), 1.0)
     exp_f = np.asarray(is_expiry, dtype=float)
     iv_a = np.clip(np.asarray(iv_chg, dtype=float), -3.0, 3.0)
 
-    # ATM Gamma rises on expiry day (~0.0028 vs ~0.0014 normal DTE); scales inversely with 1m ATR
-    gamma_est = np.where(exp_f > 0.5, 0.022, 0.012) / np.maximum(atr_a, 4.0)
-    # Expected squared excursion for surviving holds: E[dS^2] ~ (E[dS])^2 + Var_path
-    hold_frac = max(1.0, float(hold_min)) / 60.0
-    sigma_path = 0.35 * atr_a * np.sqrt(max(1.0, float(hold_min)) / 5.0)
-    gamma_gain = 0.5 * gamma_est * (d_move * d_move + 0.30 * sigma_path * sigma_path)
+    # Live option-chain Gamma when available, else ATM Gamma inversely scaled by ATR
+    if gamma is not None:
+        gamma_use = np.maximum(np.asarray(gamma, dtype=float), 0.0)
+    else:
+        gamma_use = np.where(exp_f > 0.5, 0.022, 0.012) / np.maximum(atr_a, 4.0)
+    hm_a = np.maximum(1.0, np.asarray(hold_min, dtype=float))
+    hold_frac = hm_a / 60.0
+    sigma_path = 0.35 * atr_a * np.sqrt(hm_a / 5.0)
+    gamma_gain = 0.5 * gamma_use * (d_move * d_move + 0.30 * sigma_path * sigma_path)
     gamma_gain = np.minimum(gamma_gain, 0.35 * np.abs(d_move) + 1.2)
 
-    # ATM Theta drag (pts/hour): ~3.6 pts/hr normal session, ~10.5 pts/hr on 0-DTE weekly expiry
-    theta_hr = np.where(exp_f > 0.5, 10.5, 3.6)
-    # Effective hold time averages ~55% of max bracket `hold_min` due to stop/trail/target exits
-    theta_drag = theta_hr * (0.55 * hold_frac)
+    # Live option-chain Theta (pts/hr magnitude) when available, else ~3.6 pts/hr normal / ~10.5 pts/hr 0-DTE
+    if theta_hr is not None:
+        theta_rate = np.abs(np.asarray(theta_hr, dtype=float))
+    else:
+        theta_rate = np.where(exp_f > 0.5, 10.5, 3.6)
+    theta_drag = theta_rate * (0.55 * hold_frac)
 
-    # Vega adjustment when live IV change is observed (~0.18 option pts per 1 vol-pt shift on short-dated ATM)
-    vega_adj = 0.18 * iv_a
+    # Live option-chain Vega (pts per 1 vol-pt shift) when available, else ~0.18 short-dated ATM estimate
+    vega_use = np.asarray(vega, dtype=float) if vega is not None else 0.18
+    vega_adj = vega_use * iv_a
 
     val = delta * d_move + gamma_gain - theta_drag + vega_adj - float(cost_pts)
     return float(val) if np.ndim(exp_nifty_pts) == 0 else val
@@ -613,26 +622,47 @@ def s1_profit_side_select(
     side_margin: float = 0.25,
     exclude: Optional[Sequence[str]] = None,
     require_positive: bool = True,
+    greeks_by_side: Optional[Dict[str, Dict[str, Any]]] = None,
+    is_expiry: float = 0.0,
+    iv_chg: float = 0.0,
 ) -> Dict[str, Any]:
-    """PROFIT-SIDE-FIRST: decide which side (CALL or PUT) can actually make money *after live costs*
-    before any other entry gate runs.
-
-    For each side the model's gross option edge (delta move + gamma - theta + vega, i.e. `ev + model cost`)
-    is re-netted against THAT side's own live executable cost (CE and PE spreads differ). The side is then
-    chosen among non-wrong-way sides by highest live EV, and it must (a) clear its own per-side hurdle and
-    (b) beat the other side's live EV by `side_margin`. Mutates `R` (best/setup/ev_live/sides) and returns
-    a summary dict `{side, ok, reasons, ev_live_by_side}`."""
+    """PROFIT-SIDE-FIRST: decide which side (CALL or PUT) can actually make money *after live costs & live Greeks*
+    before any other entry gate runs."""
     sides = R.get("sides") or {}
     model_cost = float(R.get("cost_pts") or 0.0)
     thr_sides = R.get("thr_sides") or {"CALL": float(R.get("thr", 0.0)), "PUT": float(R.get("thr", 0.0))}
+    tf_min = int((M or {}).get("tf_min") or R.get("tf_min") or 1)
+    setup_overridden = bool(M and "_init_setup" in M and M.get("setup") != M.get("_init_setup"))
+    st_map_all = {} if setup_overridden else ((M or {}).get("setups_by_side") or {})
     ev_live: Dict[str, float] = {}
     for s in ("CALL", "PUT"):
         if s not in sides:
             continue
-        gross = float(sides[s]["ev"]) + model_cost
         lc = live_cost_by_side.get(s)
         cost_s = float(lc) if lc is not None else model_cost
-        ev_live[s] = round(gross - cost_s, 2)
+        g_s = (greeks_by_side or {}).get(s) if greeks_by_side else None
+        if g_s and "exp_nifty_pts" in sides[s]:
+            st_s = st_map_all.get(s) or (M or {}).get("setup") or R.get("setup") or {"hold": 15}
+            h_b = int(st_s.get("hold", 15))
+            hold_m_s = float(st_s.get("eff_hold_min") or (h_b if tf_min <= 1 else min(90.0, round(0.55 * h_b * tf_min, 1))))
+            d_s = float(g_s.get("delta") or R.get("delta") or 0.5)
+            ev_s = float(s1_option_ev(
+                float(sides[s]["exp_nifty_pts"]),
+                float(R.get("atr_pts") or 10.0),
+                min(hold_m_s, 180.0),
+                cost_s,
+                delta=d_s,
+                is_expiry=is_expiry,
+                iv_chg=iv_chg,
+                gamma=g_s.get("gamma"),
+                theta_hr=g_s.get("theta_hr"),
+                vega=g_s.get("vega"),
+            ))
+            ev_live[s] = round(ev_s, 2)
+            sides[s]["greeks_src"] = "live_option_chain"
+        else:
+            gross = float(sides[s]["ev"]) + model_cost
+            ev_live[s] = round(gross - cost_s, 2)
         sides[s]["ev_live"] = ev_live[s]
         sides[s]["live_cost_pts"] = round(cost_s, 2)
 
@@ -659,13 +689,17 @@ def s1_profit_side_select(
         reasons.append(f"{best} beats {other} by only {margin:+.2f} pts live (needs {side_margin:+.2f})")
 
     if best != R.get("best") and M is not None:
-        st_map = M.get("setups_by_side") or {}
+        st_map = st_map_all
         st = st_map.get(best) or M.get("setup") or {}
         if st:
             atr = float(R.get("atr_pts") or 0.0)
-            delta = float(R.get("delta") or 0.5)
+            g_b = (greeks_by_side or {}).get(best) or {}
+            delta = float(g_b.get("delta") or R.get("delta") or 0.5)
             T, S = float(st["tx"]) * atr, float(st["ts"]) * atr
-            R["setup"] = {"hold": st["hold"], "target_pts": round(T, 1), "stop_pts": round(S, 1),
+            hold_bars = int(st["hold"])
+            hold_min = int(st.get("hold_min") or (hold_bars * tf_min))
+            R["delta"] = round(delta, 3)
+            R["setup"] = {"hold": hold_bars, "hold_min": hold_min, "target_pts": round(T, 1), "stop_pts": round(S, 1),
                           "target_opt": round(delta * T, 1), "stop_opt": round(delta * S, 1),
                           "rr": round(float(st["tx"]) / max(float(st["ts"]), 0.1), 2)}
         R["side_switched_from"] = R.get("best")
@@ -878,12 +912,18 @@ def s1_gate_text(ok: bool, hold: Dict[str, Any], sel: Dict[str, Any], R: Dict[st
     bias = bias or {}
     ci = bias.get("holdout_ci95_pts") or [0.0, 0.0]
     dsr = float(bias.get("dsr_prob", 0.0))
+    peeks = int(bias.get("retrain_peeks") or 0)
     min_dsr = float(R.get("min_dsr_prob", RESEARCH_SCALP_CONFIG["min_dsr_prob"]))
     if ok:
         return (
             f"proven on {hold['days']} untouched days: {hold['trades']} trades, "
             f"{hold['avg_pts']:+.2f} option pts/trade (win {hold['win_pct']}%, "
             f"DSR {dsr:.3f}, 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]p)"
+        )
+    if peeks > 1:
+        return (
+            f"no proven edge: historical holdout exhausted ({peeks} peeks) — only post-freeze forward paper trades "
+            f"on new days count (need >= {R['min_hold_trades']} forward trades, DSR >= {min_dsr:.2f}, 95% CI > 0)"
         )
     if not sel.get("trades") and not hold.get("trades"):
         return "no trade was ever expected to beat the costs on unseen days"
@@ -949,17 +989,25 @@ def enrich_open_position_status(
     cost_pts = float(pos.get("cost") or 1.6)
     be_buf = cost_pts / max(delta, 0.25) + 0.5
 
-    # 1) Live ATM option bid from option chain when fresh on same strike, else mark-to-market estimate
+    # 1) Live option bid for held strike from option chain (checks ATM and ±5 strike ladder when ATM shifted!)
     live_bid: Optional[float] = None
     if chain_pub and not chain_pub.get("cached"):
         bid_key = "ce_bid" if side == "CALL" else "pe_bid"
         ltp_key = "ce" if side == "CALL" else "pe"
+        lad_ltp_key = "ce_ltp" if side == "CALL" else "pe_ltp"
         atm_k = chain_pub.get("atm")
         ent_k = pos.get("entry_strike")
         if ent_k is None or atm_k is None or int(ent_k) == int(atm_k):
             raw_b = chain_pub.get(bid_key) or chain_pub.get(ltp_key)
             if raw_b and float(raw_b) > 0:
                 live_bid = round(float(raw_b), 2)
+        elif isinstance(chain_pub.get("ladder"), list):
+            for lrow in chain_pub["ladder"]:
+                if isinstance(lrow, dict) and lrow.get("strike") is not None and int(lrow["strike"]) == int(ent_k):
+                    raw_b = lrow.get(bid_key) or lrow.get(lad_ltp_key)
+                    if raw_b and float(raw_b) > 0:
+                        live_bid = round(float(raw_b), 2)
+                    break
     if live_bid is None:
         live_bid = round(max(0.05, float(pos.get("premium", 100.0)) + float(base_st.get("option_pts", 0.0))), 2)
 
@@ -1237,33 +1285,18 @@ def build_daily_and_recent_summary(t: pd.DataFrame, day: Any) -> Dict[str, Any]:
 
 
 def archive_invalid_manual_rows(
-    trades_fn: Any,
-    write_csv_fn: Any,
-    trades_file: Path,
-    archive_file: Path,
+    db_file: Path,
+    cols: List[str],
     now: datetime,
-) -> Tuple[int, int, Path]:
-    """Archive off-hours `valid == 0` manual rows while keeping valid session trades untouched."""
-    arch_path = (
-        archive_file
-        if archive_file.parent == trades_file.parent
-        else trades_file.with_name(f"{trades_file.stem}_archive.csv")
-    )
-    if not trades_file.exists():
-        return 0, 0, arch_path
-    t = trades_fn(strict=True)
-    v_col = pd.to_numeric(t["valid"], errors="coerce").fillna(1).astype(int)
-    invalid_manual = (t["kind"] == "manual") & (v_col == 0)
-    to_archive = t[invalid_manual].copy()
-    kept = t[~invalid_manual].copy()
-    archived_n = int(len(to_archive))
-    kept_n = int(len(kept))
-    if archived_n > 0:
-        to_archive["archived_at"] = now.isoformat(timespec="seconds")
-        arch_df = pd.concat([pd.read_csv(arch_path), to_archive], ignore_index=True) if arch_path.exists() else to_archive
-        write_csv_fn(arch_df, arch_path)
-        write_csv_fn(kept, trades_file)
-    return archived_n, kept_n, arch_path
+) -> Tuple[int, int]:
+    """Point 20: Archive off-hours `valid == 0` manual rows inside SQLite (`scalp_trades_archive`)
+    while keeping valid session trades untouched in `scalp_trades`."""
+    from .execdb import ExecDB
+
+    if not db_file.exists():
+        return 0, 0
+    with ExecDB(db_file) as db:
+        return db.archive_invalid_manual_scalp_trades(cols, now.isoformat(timespec="seconds"))
 
 
 def s1_score_batch(M: Dict[str, Any], X: np.ndarray, reg_at: np.ndarray) -> Dict[str, np.ndarray]:
@@ -1363,7 +1396,9 @@ def s1_practice_check(
     lean = float(sd[side]["p_win"]) - float(sd[other]["p_win"])
     hh, mm = (int(x) for x in str(R["bar"]).split(":"))
     tmin = hh * 60 + mm - (9 * 60 + 15)
-    room = 0.5 * float(R["next1"]["move_pts"]) * float(np.sqrt(float(R["setup"]["hold"])))
+    # Item #8: Use setup bracket target/ATR structure rather than next-candle direction `next1`
+    st_r = R.get("setup") or {}
+    room = float(st_r.get("target_opt") or (0.5 * float(R.get("atr_pts") or 10.0) * float(np.sqrt(float(st_r.get("hold", 5))))))
     if view30 in ("CALL", "PUT"):
         conf_ok, conf_txt = view30 == side, f"30-min view {view30}"
     elif flow_label and flow_label != "MIXED":
@@ -1443,60 +1478,46 @@ def s1_practice_check(
 def sync_write_open_pos(
     pos: Optional[Dict[str, Any]],
     unrealised_rs: float,
-    open_pos_file: Path,
     db_file: Path,
 ) -> None:
-    """Item #43: Persist open execution scalp position transactionally in SQLite (`ExecDB`) + mirror JSON file."""
+    """Point 20: Persist open execution scalp position transactionally in SQLite (`ExecDB`) ONLY."""
     import time as _t
 
     from .execdb import ExecDB
 
     now_t = _t.time()
     if not pos or pos.get("kind") not in ("signal", "manual"):
-        open_pos_file.unlink(missing_ok=True)
-        with ExecDB(db_file) as db:
-            db.upsert_scalp_open_pos(None, 0.0, ts=now_t, file_mtime_ns=None)
+        if db_file.exists():
+            with ExecDB(db_file) as db:
+                db.upsert_scalp_open_pos(None, 0.0, ts=now_t)
         return
-    open_pos_file.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"pos": pos, "unrealised_rs": round(float(unrealised_rs), 2), "ts": now_t}
-    tmp = open_pos_file.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, default=str))
-    os.replace(tmp, open_pos_file)
-    mtime_ns = open_pos_file.stat().st_mtime_ns
+    db_file.parent.mkdir(parents=True, exist_ok=True)
     with ExecDB(db_file) as db:
-        db.upsert_scalp_open_pos(pos, unrealised_rs, ts=now_t, file_mtime_ns=mtime_ns)
+        db.upsert_scalp_open_pos(pos, unrealised_rs, ts=now_t)
 
 
 def sync_read_open_pos(
-    open_pos_file: Path,
     db_file: Path,
     is_reg_fn: Callable[[Any], bool],
     day: Optional[date] = None,
     now_ts: Optional[float] = None,
     max_age_s: float = 30.0,
+    strict: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], float]:
-    """Item #43: Read open execution scalp position from SQLite (`ExecDB`), syncing any direct file edits."""
+    """Point 20: Read open execution scalp position strictly from SQLite (`ExecDB`)."""
     import time as _t
 
     from .execdb import ExecDB
 
-    raw: Optional[Dict[str, Any]] = None
-    with ExecDB(db_file) as db:
-        rec_m = db.get_meta("scalp_open_pos_mtime")
-        if open_pos_file.exists():
-            cur_m = str(open_pos_file.stat().st_mtime_ns)
-            if rec_m != cur_m:
-                f_raw = json.loads(open_pos_file.read_text())
-                db.upsert_scalp_open_pos(
-                    f_raw.get("pos"),
-                    float(f_raw.get("unrealised_rs") or 0.0),
-                    ts=float(f_raw.get("ts") or 0.0),
-                    file_mtime_ns=int(cur_m),
-                )
-        elif rec_m:
-            db.upsert_scalp_open_pos(None, 0.0, file_mtime_ns=None)
-            return None, 0.0
-        raw = db.fetch_scalp_open_pos()
+    if not db_file.exists():
+        return None, 0.0
+    try:
+        with ExecDB(db_file) as db:
+            raw = db.fetch_scalp_open_pos()
+    except Exception:
+        if strict:
+            raise
+        return None, 0.0
 
     if not raw:
         return None, 0.0
@@ -1521,7 +1542,6 @@ def sync_read_open_pos(
 
 def load_scalp_trades_synced(
     cols: List[str],
-    trades_file: Path,
     db_file: Path,
     is_reg_fn: Callable[[Any], bool],
     oc_prem_fn: Callable[[str, str, str], Optional[float]],
@@ -1529,7 +1549,7 @@ def load_scalp_trades_synced(
     lot_sz: int,
     strict: bool = False,
 ) -> pd.DataFrame:
-    """Item #43: Canonical SQLite `scalp_trades` reader with seamless bidirectional CSV sync."""
+    """Point 20: Canonical SQLite-only `scalp_trades` reader (zero CSV dependency)."""
     from .execdb import ExecDB
 
     def _normalize_df(t: pd.DataFrame) -> pd.DataFrame:
@@ -1550,45 +1570,29 @@ def load_scalp_trades_synced(
                 t.loc[i, ["lots", "premium", "used", "rs"]] = [
                     n, z["premium"], z["premium"] * lot_sz * n, round(float(r["option_pts"]) * lot_sz * n, 0),
                 ]
+        for nc in ("entry", "target", "stop", "exit", "nifty_pts", "option_pts", "rs_lot", "ev", "lots", "premium", "used", "rs"):
+            if nc in t.columns:
+                t[nc] = pd.to_numeric(t[nc], errors="coerce")
+        if "valid" in t.columns:
+            t["valid"] = pd.to_numeric(t["valid"], errors="coerce").fillna(1).astype(int)
         return t
 
-    if trades_file.exists():
-        try:
-            csv_df = pd.read_csv(trades_file)
-        except Exception:
-            if strict:
-                raise
-            return pd.DataFrame(columns=cols)
-        if strict:
-            for req_c in ("kind", "entry_time", "option_pts"):
-                if req_c not in csv_df.columns:
-                    raise ValueError(f"S1_TRADES_FILE missing required column {req_c!r}")
-            if len(csv_df) and pd.to_numeric(csv_df["option_pts"], errors="coerce").isna().all():
-                raise ValueError("S1_TRADES_FILE has non-numeric option_pts")
-    else:
-        csv_df = None
+    if not db_file.exists():
+        return pd.DataFrame(columns=cols)
 
     try:
         with ExecDB(db_file) as db:
-            rec_m = db.get_meta("scalp_trades_csv_mtime")
-            if csv_df is not None:
-                cur_m = str(trades_file.stat().st_mtime_ns)
-                if rec_m != cur_m:
-                    norm_csv = _normalize_df(csv_df)
-                    recs = norm_csv.where(pd.notna(norm_csv), None).to_dict("records")
-                    db.replace_scalp_trades(recs, cols, csv_mtime_ns=int(cur_m))
-            elif rec_m:
-                db.replace_scalp_trades([], cols, csv_mtime_ns=0)
-                db.set_meta("scalp_trades_csv_mtime", "")
-                return pd.DataFrame(columns=cols)
             rows = db.fetch_scalp_trades(cols)
         if not rows:
             return pd.DataFrame(columns=cols)
-        return _normalize_df(pd.DataFrame(rows, columns=cols))
+        df = pd.DataFrame(rows, columns=cols)
+        if strict and len(df) and pd.to_numeric(df["option_pts"], errors="coerce").isna().all():
+            raise ValueError("SQLite scalp_trades has non-numeric option_pts")
+        return _normalize_df(df)
     except Exception:
         if strict:
             raise
-        return _normalize_df(csv_df) if csv_df is not None else pd.DataFrame(columns=cols)
+        return pd.DataFrame(columns=cols)
 
 
 def build_scalp_today_report(t: pd.DataFrame, account: Dict[str, Any], day: date) -> Dict[str, Any]:

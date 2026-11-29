@@ -30,35 +30,42 @@ export function QuantWorkspace({
   const watchdogHalted = Boolean(H?.workers?.watchdog_halted);
   const botPid = H?.workers?.order_bot_pid;
   const botStatus = H?.workers?.order_bot_status || "standby";
-  const watchdogLabel = watchdogHalted
-    ? "✗ HALTED (3 restarts — click Resume)"
-    : botPid
-      ? `✓ Active · Monitoring PID ${botPid}`
-      : `✓ Active · ${botStatus === "unstarted" ? "Embedded / Idle" : botStatus}`;
+  const watchdogLabel = !H
+    ? "Standby · Connecting to supervisor"
+    : watchdogHalted
+      ? "✗ HALTED (3 restarts — click Resume)"
+      : botPid
+        ? `✓ Active · Monitoring PID ${botPid}`
+        : `✓ Active · ${botStatus === "unstarted" ? "Embedded / Idle" : botStatus}`;
 
   const pvb = reconcile?.paper_vs_backtest;
-  const paperWin = pvb?.paper?.win_pct;
-  const paperN = Number(pvb?.paper?.trades || 0);
-  const spWin = pvb?.shadow_practice?.win_pct;
-  const spN = Number(pvb?.shadow_practice?.trades || 0);
+  const fallbackExecTr = Number(D?.today?.signal?.all_time?.trades || 0) + Number(D?.today?.manual?.all_time?.trades || 0);
+  const fallbackShadTr = Number(D?.today?.shadow?.all_time?.trades || 0) + Number(D?.today?.practice?.all_time?.trades || 0);
+  const paperWin = pvb?.paper?.win_pct ?? D?.today?.signal?.win_pct;
+  const paperN = Number(pvb?.paper?.trades ?? fallbackExecTr);
+  const spWin = pvb?.shadow_practice?.win_pct ?? D?.today?.shadow?.win_pct ?? D?.today?.practice?.win_pct;
+  const spN = Number(pvb?.shadow_practice?.trades ?? fallbackShadTr);
   const holdWin = pvb?.backtest_holdout?.win_pct ?? M?.report?.holdout?.win_pct;
   const paperVsHoldText =
     paperN > 0
-      ? `${paperWin}% (${paperN} tr) vs ${holdWin ?? "—"}%`
+      ? `${paperWin ?? "—"}% (${paperN} tr) vs ${holdWin ?? "—"}%`
       : spN > 0
-        ? `0 exec (Shadow ${spWin}% on ${spN} tr) vs ${holdWin ?? "—"}%`
+        ? `0 exec (Shadow ${spWin ?? "—"}% on ${spN} tr) vs ${holdWin ?? "—"}%`
         : `0 paper tr yet vs ${holdWin ?? "—"}% holdout`;
 
   const blkToday = Number(reconcile?.blocked_trades?.total ?? 0);
   const blkAll = Number(reconcile?.blocked_trades?.all_time_total ?? 0);
   const topReasons = reconcile?.blocked_trades?.by_reason || reconcile?.blocked_trades?.all_time_by_reason || {};
   const topReasonKey = Object.keys(topReasons)[0];
-  const blockedText =
-    blkToday > 0
+  const blockedText = !reconcile
+    ? D?.skipped?.why
+      ? `Last skipped: ${D.skipped.why}`
+      : "0 blocked today"
+    : blkToday > 0
       ? `${blkToday} today${topReasonKey ? ` (${topReasonKey})` : ""}`
       : blkAll > 0
         ? `0 today (${blkAll} all-time · ${topReasonKey || "gated"})`
-        : "0 blocked";
+        : "0 blocked today";
 
   const curPracticeMode = D?.practice ? (D.practice.on ? D.practice.mode || "sniper" : "off") : "sniper";
 
@@ -98,12 +105,31 @@ export function QuantWorkspace({
               </div>
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, marginTop: 5 }} className="mut">
                 <span>
-                  {D.spec_freeze.version} · {D.spec_freeze.forward_calls}C / {D.spec_freeze.forward_puts}P
+                  {D.spec_freeze.tf || M?.tf || "15m"} · #{D.spec_freeze.spec_id.slice(0, 8)} · {D.spec_freeze.forward_calls}C / {D.spec_freeze.forward_puts}P
                 </span>
                 <span>
                   {D.spec_freeze.days_elapsed}d elapsed · Net {fmtRs(D.spec_freeze.forward_net_rs)}
                 </span>
               </div>
+              {D.spec_freeze.forward_gate && (
+                <div className="mut" style={{ fontSize: 11, marginTop: 4 }}>
+                  <strong>Go-Live Gate:</strong> {D.spec_freeze.forward_gate.why}
+                </div>
+              )}
+              {D.spec_freeze.forward_breakdown?.by_side && D.spec_freeze.forward_trades > 0 && (
+                <div className="mut" style={{ fontSize: 11, marginTop: 5 }}>
+                  <strong>Forward Review (Side / Regime / Exit):</strong>{" "}
+                  {Object.entries(D.spec_freeze.forward_breakdown.by_side)
+                    .map(([k, v]) => `${k} ${v.trades}tr (${fmtSgn(v.avg_pts, 1)}p)`)
+                    .join(" · ")}
+                  {D.spec_freeze.forward_breakdown.by_exit_reason &&
+                    Object.keys(D.spec_freeze.forward_breakdown.by_exit_reason).length > 0 &&
+                    ` | Exits: ${Object.entries(D.spec_freeze.forward_breakdown.by_exit_reason)
+                      .slice(0, 3)
+                      .map(([k, v]) => `${k}:${v.trades}`)
+                      .join(", ")}`}
+                </div>
+              )}
             </div>
           )}
 

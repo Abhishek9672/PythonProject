@@ -39,8 +39,9 @@ class Base(unittest.TestCase):
                      "FII_HISTORY", "LOCK_FILE", "DB_FILE", "REPORTS_DIR", "INSTRUMENTS_FILE",
                      "HOLIDAY_FILE", "RISK_LOCK_FILE", "MEMBERSHIP_FILE", "VOLUME_PROFILE_FILE",
                      "RESULTS_FILE", "M5_LOG", "HIST5_DIR", "M5_POS_FILE", "M5_TRADES_FILE",
-                     "HIST1_DIR", "S1_TRADES_FILE", "S1_ARCHIVE_FILE", "S1_LOG_FILE", "S1_BLOCKED_FILE",
-                     "S1_RETRAIN_LOG_FILE", "S1_OPEN_POS_FILE", "S1_CONTEXT_AUDIT_FILE", "BOT_HEARTBEAT_FILE",
+                     "HIST1_DIR", "S1_LOG_FILE", "S1_BLOCKED_FILE",
+                     "S1_RETRAIN_LOG_FILE", "S1_CONTEXT_AUDIT_FILE", "BOT_HEARTBEAT_FILE",
+                     "S1_SPEC_FREEZE_FILE", "S1_TF_BENCHMARK_FILE", "FLOW_SNAPSHOT_FILE",
                      "RISK_APPROVAL_LOCK_FILE", "RISK_RESERVATIONS_FILE",
                      "OC_DIR", "HISTORY_TRIES_FILE", "VOL_DIR", "FLOW_DIR"]:
             setattr(b, name, self.tmp / name.lower())

@@ -979,7 +979,7 @@ class LiveScalpProtectionAdapter:
         else:
             from .worker_service import verify_live_worker_authorization
 
-            verify_live_worker_authorization(live=True, auto=False)
+            verify_live_worker_authorization(live=True, auto=False, platform_name="linux")
         self.broker = broker
         self.contract_resolver = contract_resolver
         self.pilot_max_lots = max(1, int(pilot_max_lots))
@@ -1001,6 +1001,7 @@ class LiveScalpProtectionAdapter:
         contract = self.contract_resolver(pos)
         if not contract:
             pos["sl_unprotected"] = True
+            pos["sl_emergency_exit_required"] = True
             pos["sl_fail_count"] = int(pos.get("sl_fail_count") or 0) + 1
             pos["sl_next_retry_at"] = self._clock() + self.retry_cooldown_s
             log.error("[LIVE] CRITICAL: Live scalp contract resolver returned no NFO symbol/token")
@@ -1021,10 +1022,13 @@ class LiveScalpProtectionAdapter:
             pos["sl_unprotected"] = True
             pos["sl_fail_count"] = int(pos.get("sl_fail_count") or 0) + 1
             pos["sl_next_retry_at"] = self._clock() + self.retry_cooldown_s
+            if pos["sl_fail_count"] >= 2:
+                pos["sl_emergency_exit_required"] = True
             log.error("[LIVE] CRITICAL: NFO SL-L placement failed for %s (%s) - retrying after %.1fs",
                       tsym, exc, self.retry_cooldown_s)
             self._audit("LIVE_SCALP_SL_FAILED", {
                 "tradingsymbol": tsym, "attempt": pos["sl_fail_count"], "error": str(exc)[:160],
+                "emergency_exit_required": bool(pos.get("sl_emergency_exit_required")),
             })
             return None
         if res:

@@ -130,7 +130,6 @@ RESEARCH_SCALP_CONFIG = ResearchScalpConfig()
 
 S1_BLOCKED_FILE = BASE_DIR / "scalp_blocked.csv"
 S1_RETRAIN_LOG_FILE = BASE_DIR / "scalp_retrain_log.jsonl"
-S1_OPEN_POS_FILE = BASE_DIR / "scalp_open_pos.json"
 BOT_HEARTBEAT_FILE = BASE_DIR / "bot_heartbeat.json"
 RISK_APPROVAL_LOCK_FILE = BASE_DIR / "risk_approval.lock"
 RISK_RESERVATIONS_FILE = BASE_DIR / "risk_reservations.json"
@@ -321,14 +320,14 @@ def is_regular_session_timestamp(ts_val: object) -> bool:
 
 
 def s1_write_open_pos(pos: dict | None, unrealised_rs: float = 0.0) -> None:
-    """Persist open execution scalp position atomically in SQLite (`ExecDB`) + mirror file."""
+    """Point 20: Persist open execution scalp position atomically in SQLite (`ExecDB`) only."""
     try:
         from . import config as _c
         from .scalp_v4 import sync_write_open_pos
 
-        sync_write_open_pos(pos, unrealised_rs, S1_OPEN_POS_FILE, _c.DB_FILE)
+        sync_write_open_pos(pos, unrealised_rs, _c.DB_FILE)
     except Exception as e:
-        log.warning("Could not persist open scalp position %s: %s", S1_OPEN_POS_FILE, e)
+        log.warning("Could not persist open scalp position in SQLite: %s", e)
 
 
 def shift_expiry_for_holidays(d: date, holidays: set[date] | None = None) -> date:
@@ -343,14 +342,14 @@ def shift_expiry_for_holidays(d: date, holidays: set[date] | None = None) -> dat
 
 
 def s1_read_open_pos(day: date | None = None, now_ts: float | None = None,
-                     max_age_s: float = S1_OPEN_POS_MAX_AGE_S) -> tuple[dict | None, float]:
-    """Read cross-process open execution scalp position from SQLite (`ExecDB`) with file sync."""
+                     max_age_s: float = S1_OPEN_POS_MAX_AGE_S, strict: bool = False) -> tuple[dict | None, float]:
+    """Point 20: Read cross-process open execution scalp position strictly from SQLite (`ExecDB`)."""
     from . import config as _c
     from .scalp_v4 import sync_read_open_pos
 
     return sync_read_open_pos(
-        S1_OPEN_POS_FILE, _c.DB_FILE, is_regular_session_timestamp,
-        day=day, now_ts=now_ts, max_age_s=max_age_s,
+        _c.DB_FILE, is_regular_session_timestamp,
+        day=day, now_ts=now_ts, max_age_s=max_age_s, strict=strict,
     )
 
 
@@ -1239,19 +1238,27 @@ def s1_sim_option_pnl(P: dict, spot_px: float, now: datetime, exit_reason: str |
     lot = nifty_lot_size()
     prem_in = float(P.get("premium", M5_OPTION_RULES["premium"]))
 
-    # Item #13: Use live ATM option bid directly when on the same strike so real theta & IV drops show up!
+    # Item #14: Price exits on the held strike's live option bid (even when spot moved and ATM shifted!)
     live_bid_used = False
     if (
         chain_pub
         and chain_pub.get("atm")
         and not chain_pub.get("cached")
         and float(chain_pub.get("age_s") or 0.0) <= 75.0
-        and P.get("entry_strike") is not None
-        and int(P["entry_strike"]) == int(chain_pub["atm"])
     ):
-        raw_bid = chain_pub.get(f"{leg}_bid")
-        if raw_bid is None and chain_pub.get(leg):
-            raw_bid = max(0.05, float(chain_pub[leg]) - 0.5 * exit_sp)
+        ent_k = int(P["entry_strike"]) if P.get("entry_strike") is not None else int(chain_pub["atm"])
+        raw_bid = None
+        if ent_k == int(chain_pub["atm"]):
+            raw_bid = chain_pub.get(f"{leg}_bid")
+            if raw_bid is None and chain_pub.get(leg):
+                raw_bid = max(0.05, float(chain_pub[leg]) - 0.5 * exit_sp)
+        if raw_bid is None and isinstance(chain_pub.get("ladder"), list):
+            for lrow in chain_pub["ladder"]:
+                if isinstance(lrow, dict) and lrow.get("strike") is not None and int(lrow["strike"]) == ent_k:
+                    raw_bid = lrow.get(f"{leg}_bid")
+                    if raw_bid is None and lrow.get(f"{leg}_ltp"):
+                        raw_bid = max(0.05, float(lrow[f"{leg}_ltp"]) - 0.5 * exit_sp)
+                    break
         if raw_bid is not None and float(raw_bid) > 0:
             prem_out = max(0.05, float(raw_bid) - exit_slip)
             charges_pts = round(trade_costs("option", prem_in * lot, prem_out * lot) / lot, 2)

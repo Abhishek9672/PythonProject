@@ -11,6 +11,8 @@ Everything is recorded (data/flow/YYYY-MM-DD.csv). NSE has no free history of th
 only be TESTED once a few weeks are recorded (`flow-test`); until then it is shown, not used."""
 from __future__ import annotations
 
+import json
+import os
 import threading
 import time
 from collections import deque
@@ -423,10 +425,41 @@ class FlowTracker:
                 "stk_src": P.get("stk_src")}
 
 
+FLOW_SNAPSHOT_FILE = BASE_DIR / "flow_last.json"
+
+
 def flow_record(row: dict, day: date | None = None):
     FLOW_DIR.mkdir(parents=True, exist_ok=True)
     p = FLOW_DIR / f"{day or today_ist()}.csv"
     pd.DataFrame([row]).reindex(columns=FLOW_COLS).to_csv(p, mode="a", header=not p.exists(), index=False)
+
+
+def flow_save_last(pub: dict | None, now: datetime | None = None) -> None:
+    """Point 30: Persist latest market-session flow snapshot so Options & Flow shows last session after hours."""
+    if not pub or pub.get("cached"):
+        return
+    try:
+        FLOW_SNAPSHOT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        now_dt = now or datetime.now(IST)
+        snap = dict(pub, saved_date=str(now_dt.date()), saved_time=now_dt.strftime("%H:%M"))
+        tmp = FLOW_SNAPSHOT_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(snap, default=str))
+        os.replace(tmp, FLOW_SNAPSHOT_FILE)
+    except Exception as exc:
+        log.debug("Could not persist flow_last.json: %s", exc)
+
+
+def flow_last_recorded() -> dict | None:
+    """Point 30: Return cached last-session flow snapshot marked `cached=True` when live feed is idle/closed."""
+    try:
+        if not FLOW_SNAPSHOT_FILE.exists():
+            return None
+        raw = json.loads(FLOW_SNAPSHOT_FILE.read_text())
+        if not isinstance(raw, dict):
+            return None
+        return {**raw, "cached": True}
+    except Exception:
+        return None
 
 
 def flow_days() -> int:
@@ -563,6 +596,7 @@ class FlowWatch:
                 self._log("futures", str(e))
         if self.T.updated:
             flow_record(self.T.row(now), today)
+            flow_save_last(self.public(), datetime.fromtimestamp(now, IST))
         self.on_update()
 
     def public(self) -> dict | None:

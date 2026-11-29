@@ -76,9 +76,26 @@ class ParquetLakehouse:
             self.root.mkdir(parents=True, exist_ok=True)
             counts: Dict[str, int] = {}
 
-            # 1) Trade ledgers -> Parquet
+            # 1) Trade ledgers -> Parquet (Point 20: scalp_trades synced directly from SQLite ExecDB)
+            scalp_dst = self.root / "scalp_trades.parquet"
+            db_path = Path(_cfg.DB_FILE)
+            if db_path.exists() and (force or _needs_sync(db_path, scalp_dst)):
+                try:
+                    df_sc = nb.ScalpPaper.trades(strict=False)
+                    if len(df_sc) or not scalp_dst.exists():
+                        _atomic_write_parquet(df_sc, scalp_dst)
+                    counts["scalp_trades"] = len(df_sc)
+                except Exception as exc:
+                    log.warning("Parquet sync skipped for SQLite scalp_trades: %s", exc)
+            elif scalp_dst.exists():
+                try:
+                    with duckdb.connect(":memory:") as c_sc:
+                        r_sc = c_sc.execute("SELECT COUNT(*) FROM read_parquet(?)", [str(scalp_dst)]).fetchone()
+                        counts["scalp_trades"] = int(r_sc[0]) if r_sc else 0
+                except Exception:
+                    counts["scalp_trades"] = 0
+
             ledger_sources: List[tuple[str, Path]] = [
-                ("scalp_trades", Path(nb.S1_TRADES_FILE)),
                 ("m5_trades", Path(nb.M5_TRADES_FILE)),
                 ("swing_trades", Path(nb.TRADE_LOG)),
                 ("scalp_blocked", Path(nb.S1_BLOCKED_FILE)),
@@ -125,22 +142,81 @@ class ParquetLakehouse:
             self._last_sync_ts = time.time()
             return counts
 
-    def query_bars(self, tf: str = "1m", limit: int = 180) -> List[Dict[str, Any]]:
+    def query_bars(self, tf: str = "15m", limit: int = 180) -> List[Dict[str, Any]]:
         """Return Lightweight Charts OHLC + session VWAP + EMA20 series via DuckDB + live engine bars."""
         nb = _nb()
 
         lim = max(10, min(int(limit), 600))
-        tf_norm = "1m" if tf == "1m" else "5m"
+        tf_norm = tf if tf in ("1m", "5m", "15m") else "15m"
+
+        def _resample_ram_1m(bars_src: List[Dict[str, Any]], day_str: str, step_min: int) -> List[Dict[str, Any]]:
+            buckets: Dict[int, Dict[str, Any]] = {}
+            for b in bars_src:
+                hh, mm = (int(x) for x in str(b["t"]).split(":"))
+                mins_from_open = (hh * 60 + mm) - (9 * 60 + 15)
+                slot = max(0, mins_from_open // step_min)
+                s_tot = 9 * 60 + 15 + slot * step_min
+                lbl = f"{s_tot // 60:02d}:{s_tot % 60:02d}"
+                if slot not in buckets:
+                    buckets[slot] = {
+                        "label": lbl,
+                        "open": float(b["o"]),
+                        "high": float(b["h"]),
+                        "low": float(b["l"]),
+                        "close": float(b["c"]),
+                        "day_open": float(b["day_open"]) if b.get("day_open") is not None else float(bars_src[0]["o"]),
+                        "prev_close": float(b["prev_close"]) if b.get("prev_close") is not None else None,
+                    }
+                else:
+                    bk = buckets[slot]
+                    bk["high"] = max(bk["high"], float(b["h"]))
+                    bk["low"] = min(bk["low"], float(b["l"]))
+                    bk["close"] = float(b["c"])
+            ordered = [buckets[k] for k in sorted(buckets)]
+            if not ordered:
+                return []
+            closes_r = np.array([x["close"] for x in ordered], dtype=float)
+            highs_r = np.array([x["high"] for x in ordered], dtype=float)
+            lows_r = np.array([x["low"] for x in ordered], dtype=float)
+            tp_r = (highs_r + lows_r + closes_r) / 3.0
+            vw_r = np.cumsum(tp_r) / (np.arange(len(tp_r)) + 1.0)
+            em20_r = pd.Series(closes_r).ewm(span=20, adjust=False).mean().to_numpy()
+            em50_r = pd.Series(closes_r).ewm(span=50, adjust=False).mean().to_numpy()
+            out_r: List[Dict[str, Any]] = []
+            for bk, vw_v, e20_v, e50_v in list(zip(ordered, vw_r, em20_r, em50_r))[-lim:]:
+                dt_ist = datetime.strptime(f"{day_str} {bk['label']}", "%Y-%m-%d %H:%M").replace(tzinfo=_cfg.IST)
+                px_c = round(bk["close"], 2)
+                vw_c = round(float(vw_v), 2)
+                em_c = round(float(e20_v), 2)
+                reg_c = "UP" if (px_c > vw_c and em_c >= float(e50_v)) else (
+                    "DOWN" if (px_c < vw_c and em_c <= float(e50_v)) else "RANGE"
+                )
+                out_r.append({
+                    "time": int(dt_ist.timestamp()) + 19800,
+                    "label": bk["label"],
+                    "session_date": day_str,
+                    "open": round(bk["open"], 2),
+                    "high": round(bk["high"], 2),
+                    "low": round(bk["low"], 2),
+                    "close": px_c,
+                    "vwap": vw_c,
+                    "ema20": em_c,
+                    "regime": reg_c,
+                    "day_open": bk["day_open"],
+                    "prev_close": bk["prev_close"],
+                })
+            return out_r
 
         # Prefer live RAM bars when ScalpEngine / dashboard struct has active session bars
-        if tf_norm == "1m" and getattr(nb, "_ACTIVE_SCALP", None) is not None:
+        if tf_norm in ("1m", "15m") and getattr(nb, "_ACTIVE_SCALP", None) is not None:
             sc = nb._ACTIVE_SCALP
             if sc is not None and sc.bars_1m:
                 day_str = sc.bars_1m_date or str(nb.today_ist())
+                if tf_norm == "15m":
+                    return _resample_ram_1m(sc.bars_1m, day_str, 15)
                 out_live: List[Dict[str, Any]] = []
                 for b in sc.bars_1m[-lim:]:
                     dt_ist = datetime.strptime(f"{day_str} {b['t']}", "%Y-%m-%d %H:%M").replace(tzinfo=_cfg.IST)
-                    # Lightweight Charts displays UTC timestamps directly; offset by IST (+19800s) for local axis labels
                     ts_chart = int(dt_ist.timestamp()) + 19800
                     out_live.append({
                         "time": ts_chart,
@@ -198,7 +274,10 @@ class ParquetLakehouse:
         # Fallback: query Parquet lakehouse directly with DuckDB (single latest session so VWAP & time axis stay contiguous)
         if time.time() - self._last_sync_ts > 5.0:
             self.sync_all(force=False)
-        pq_file = self.root / f"nifty_{tf_norm}.parquet"
+        base_tf = "5m" if tf_norm in ("5m", "15m") and (self.root / "nifty_5m.parquet").exists() else "1m"
+        pq_file = self.root / f"nifty_{base_tf}.parquet"
+        if not pq_file.exists():
+            pq_file = self.root / "nifty_1m.parquet"
         if not pq_file.exists():
             return []
         con = duckdb.connect(":memory:")
@@ -213,7 +292,7 @@ class ParquetLakehouse:
                 )
                 ORDER BY ts ASC
                 """,
-                [str(pq_file), max(lim, 420)],
+                [str(pq_file), max(lim * 3, 900)],
             ).df()
         finally:
             con.close()
@@ -227,6 +306,20 @@ class ParquetLakehouse:
         prev_rows = q_df[q_df["day_str"] < latest_day]
         prev_close_val = round(float(prev_rows["close"].iloc[-1]), 2) if len(prev_rows) else None
         day_df = q_df[q_df["day_str"] == latest_day].reset_index(drop=True)
+        if tf_norm == "15m" and len(day_df):
+            raw_1m_like = [
+                {
+                    "t": r["dt_ist"].strftime("%H:%M"),
+                    "o": float(r["open"]),
+                    "h": float(r["high"]),
+                    "l": float(r["low"]),
+                    "c": float(r["close"]),
+                    "day_open": round(float(day_df["open"].iloc[0]), 2),
+                    "prev_close": prev_close_val,
+                }
+                for _, r in day_df.iterrows()
+            ]
+            return _resample_ram_1m(raw_1m_like, latest_day, 15)
         closes = day_df["close"].to_numpy(float)
         tp = (day_df["high"].to_numpy(float) + day_df["low"].to_numpy(float) + closes) / 3.0
         vwap = np.cumsum(tp) / (np.arange(len(tp)) + 1.0)

@@ -14,7 +14,7 @@ export async function fetchScalpState(): Promise<ScalpState | null> {
   return res.json();
 }
 
-export async function fetchBars(tf: "1m" | "5m", limit = 180): Promise<BarPoint[]> {
+export async function fetchBars(tf: "1m" | "5m" | "15m", limit = 180): Promise<BarPoint[]> {
   const res = await fetch(`/api/bars?tf=${tf}&limit=${limit}`, { cache: "no-store" });
   if (!res.ok) throw new Error(`bars HTTP ${res.status}`);
   return res.json();

@@ -190,8 +190,15 @@ export function OptionsWorkspace({ D, S, gates, pos30Act }: OptionsWorkspaceProp
           )}
 
           <div className="why-note">
-            <strong style={{ color: "var(--ink)" }}>50-Stock Cash &amp; Futures Flow:</strong>{" "}
-            {D?.flow?.lean?.label || (D?.open ? "Standby" : "Market closed — resumes 09:15 IST")} · Breadth{" "}
+            <strong style={{ color: "var(--ink)" }}>
+              {D?.flow?.cached ? (
+                <>Last Session Cash &amp; Futures Flow Snapshot:</>
+              ) : (
+                <>50-Stock Cash &amp; Futures Flow:</>
+              )}
+            </strong>{" "}
+            {D?.flow?.lean?.label || (D?.open ? "Standby" : "Market closed — resumes 09:15 IST")}
+            {D?.flow?.cached && D?.flow?.saved_date ? ` (${D.flow.saved_date} ${D.flow.saved_time || "close"})` : ""} · Breadth{" "}
             {D?.flow?.adv ?? "—"} advancing / {D?.flow?.dec ?? "—"} declining ·{" "}
             <span>
               OBI {D?.flow?.obi != null ? fmtSgn(Number(D.flow.obi), 2) : "—"}{" "}

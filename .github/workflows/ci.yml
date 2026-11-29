@@ -18,26 +18,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+      - name: Set up uv & Python 3.11
+        uses: astral-sh/setup-uv@v4
         with:
           python-version: "3.11"
-          cache: "pip"
-          cache-dependency-path: pyproject.toml
 
-      - name: Install package and dev tools
+      - name: Run portable Mac/Linux test runner (Ruff, Mypy & Unittest via uv)
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
-
-      - name: Run Ruff linter across entire repository
-        run: ruff check niftybot/ tests/
-
-      - name: Run Mypy static typecheck
-        run: mypy
-
-      - name: Run full Python unittest suite (0 skipped with FastAPI/DuckDB stack installed)
-        run: python -m unittest discover -s tests -v
+          uv venv .venv
+          uv pip install -e ".[dev]"
+          ./scripts/run_tests.sh --backend
 
   frontend-and-e2e:
     name: Frontend Vitest, Build & Playwright E2E

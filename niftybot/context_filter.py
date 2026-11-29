@@ -26,7 +26,6 @@ from . import signals as _sig
 from .governance import (
     PROD_SCALP_CONFIG,
     is_nse_trading_session,
-    is_regular_session_timestamp,
     s1_config_fingerprint,
     s1_feed_gate,
     s1_quote_gate,
@@ -206,14 +205,21 @@ def build_context_inputs(
     hw_up = sum(1 for m in movers if m.get("sym") in HEAVYWEIGHTS and float(m.get("pts", 0)) > 0)
     hw_dn = sum(1 for m in movers if m.get("sym") in HEAVYWEIGHTS and float(m.get("pts", 0)) < 0)
 
-    # Fresh (<15m) vs priced-in (>15m) news classification
+    # Fresh (<15m) vs priced-in (>15m) news classification (Point 17: preserve LLM vs keyword provenance)
     fresh_news: List[Dict[str, Any]] = []
     older_news_count = 0
     for item in ((st.get("news") or {}).get("items") or [])[:8]:
-        age_m = item.get("age_min")
+        age_m = item.get("age_min") if item.get("age_min") is not None else item.get("age")
         is_fresh = age_m is not None and float(age_m) <= 15.0
         if is_fresh:
-            fresh_news.append({"title": item.get("title", ""), "side": item.get("side", "NEUTRAL"), "age_min": age_m})
+            fresh_news.append({
+                "title": item.get("title", ""),
+                "side": item.get("side", "NEUTRAL"),
+                "age_min": age_m,
+                "classification_source": item.get("classification_source", "keyword_info_only"),
+                "india_relevant": bool(item.get("india_relevant", False)),
+                "information_only": bool(item.get("information_only", True)),
+            })
         else:
             older_news_count += 1
 
@@ -222,12 +228,10 @@ def build_context_inputs(
     spread_pts = oc.get("spread_pts")
     if spread_pts is None and r.get("quote"):
         spread_pts = (r.get("quote") or {}).get("spread_pts")
-    exp_60s_pts = abs(float((r.get("next1") or {}).get("move_pts", 0.0))) * abs(
-        float((r.get("next1") or {}).get("p_up", 0.5)) - 0.5
-    ) * 4.0
     live_cost = float(r.get("live_cost_pts") or r.get("cost_pts") or 1.6)
     ev_live = float(r.get("ev_live", r.get("ev_best", -1.0)))
-    cost_clear = bool(ev_live > 0.0 or exp_60s_pts > live_cost)
+    # Point 8: Never rely on next-candle direction (`next1`) to clear the cost hurdle
+    cost_clear = bool(ev_live > 0.0)
 
     t_now = now.time()
     midday_chop = dtime(11, 30) <= t_now <= dtime(13, 30)
@@ -441,8 +445,12 @@ def deterministic_context_analyst(
         else:
             bear.append(f"Positive net PUT EV ({inputs['model_ev_live_pts']:+.2f}p)")
 
-    # Fresh news (<15m) check
-    news_items = inputs.get("fresh_news_15m") or []
+    # Point 17: Only India-relevant headlines classified by the LLM may influence trading decisions;
+    # keyword-tagged headlines are strictly information-only and dropped from decisions!
+    news_items = [
+        n for n in (inputs.get("fresh_news_15m") or [])
+        if n.get("classification_source") == "llm" and bool(n.get("india_relevant", True)) and not n.get("information_only")
+    ]
     news_call = sum(1 for n in news_items if n.get("side") == "CALL")
     news_put = sum(1 for n in news_items if n.get("side") == "PUT")
 
@@ -510,17 +518,20 @@ def resolve_claude_cli_bin(env: Optional[Mapping[str, str]] = None) -> Optional[
     return None
 
 
+DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-5-5"
+
+
 def resolve_llm_backend(
     env: Optional[Mapping[str, str]] = None,
     claude_bin_fn: Optional[Callable[[Optional[Mapping[str, str]]], Optional[str]]] = None,
     has_claude_runner: bool = False,
     has_http_post: bool = False,
+    automated: bool = True,
 ) -> Tuple[Literal["claude_code", "anthropic_api", "deterministic"], str]:
-    """Resolve pre-trade LLM backend:
-    - `NIFTYBOT_LLM_BACKEND=claude_code` (or default `auto` when `claude` CLI is installed): uses local
-      Claude Code CLI authenticated with your Claude Pro/Max subscription (never requires `ANTHROPIC_API_KEY`).
-    - `NIFTYBOT_LLM_BACKEND=api`: uses direct Anthropic Messages API (`ANTHROPIC_API_KEY` billed to API account).
-    - `NIFTYBOT_LLM_BACKEND=off`: uses deterministic local fallback only."""
+    """Point 19: Resolve pre-trade LLM backend:
+    - Automated runs (`automated=True`, default for worker/engine/API) ONLY use `ANTHROPIC_API_KEY`
+      (`anthropic_api`) or `deterministic` fallback — NEVER the consumer-subscription `claude` CLI.
+    - Explicit interactive/manual `automated=False` may still invoke `claude_code` when explicitly requested."""
     e = env if env is not None else os.environ
     mode = (e.get("NIFTYBOT_LLM_BACKEND") or "auto").strip().lower()
     if mode in ("off", "none", "deterministic", "0", "false"):
@@ -529,6 +540,15 @@ def resolve_llm_backend(
     finder = claude_bin_fn or resolve_claude_cli_bin
     api_key = (e.get("ANTHROPIC_API_KEY") or "").strip()
 
+    if automated:
+        if mode in ("claude_code", "cli", "pro", "subscription"):
+            log.warning(
+                "Consumer-subscription Claude CLI (%r) is disabled for automated runs; "
+                "set ANTHROPIC_API_KEY or falling back to deterministic engine.",
+                mode,
+            )
+        return ("anthropic_api", api_key) if api_key else ("deterministic", "")
+
     if mode in ("claude_code", "cli", "pro", "subscription"):
         c_bin = "claude" if has_claude_runner else (finder(e) or "")
         return ("claude_code", c_bin) if c_bin else ("deterministic", "")
@@ -536,8 +556,6 @@ def resolve_llm_backend(
     if mode == "api":
         return ("anthropic_api", api_key) if api_key else ("deterministic", "")
 
-    # `auto` mode: prefer injected test runner first; for automated headless runs prefer ANTHROPIC_API_KEY
-    # when configured (Item #41), falling back to local Claude Code CLI (`claude -p`) or deterministic engine.
     if has_claude_runner:
         return "claude_code", "claude"
     if api_key:
@@ -556,8 +574,7 @@ def call_claude_code_analyst(
     timeout_s: float = 12.0,
     runner: Optional[Callable[..., Any]] = None,
 ) -> ContextVerdictModel:
-    """Invoke local Claude Code CLI (`claude -p`) using logged-in Claude Pro/Max account credentials.
-    Explicitly strips `ANTHROPIC_API_KEY` from the subprocess environment so usage is never billed to an API key."""
+    """Invoke local Claude Code CLI (`claude -p`) for interactive/manual checks only (never automated runs)."""
     prompt = "Evaluate this live NSE Nifty options snapshot and output JSON only:\n" + json.dumps(inputs, default=str)
     cmd: List[str] = [
         claude_bin,
@@ -616,8 +633,8 @@ def call_anthropic_analyst(
     timeout_s: float = 4.5,
     http_post: Optional[Callable[..., Any]] = None,
 ) -> ContextVerdictModel:
-    """Call Anthropic Claude Messages API (defaulting to current Sonnet 4.5 model, Item #41)."""
-    use_model = model or os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-5-20250929")
+    """Point 18 & 19: Call Anthropic Claude Messages API via `ANTHROPIC_API_KEY` (default `claude-sonnet-5-5`)."""
+    use_model = model or os.environ.get("ANTHROPIC_MODEL", DEFAULT_ANTHROPIC_MODEL)
     payload = {
         "model": use_model,
         "max_tokens": 450,
@@ -649,8 +666,8 @@ def call_anthropic_analyst(
 
 
 class AsyncContextFilter:
-    """Non-blocking pre-trade context filter supporting Claude Code Pro/Max CLI (`claude -p`, no API key),
-    optional Anthropic Messages API (`NIFTYBOT_LLM_BACKEND=api`), and deterministic fallback."""
+    """Point 18 & 19: Non-blocking pre-trade context filter using `ANTHROPIC_API_KEY` (`claude-sonnet-5-5`)
+    for automated runs and falling back cleanly to the deterministic engine (never consumer CLI)."""
 
     def __init__(
         self,
@@ -660,6 +677,7 @@ class AsyncContextFilter:
         http_post: Optional[Callable[..., Any]] = None,
         claude_runner: Optional[Callable[..., Any]] = None,
         claude_bin_fn: Optional[Callable[[Optional[Mapping[str, str]]], Optional[str]]] = None,
+        automated: bool = True,
     ) -> None:
         self.refresh_interval_s = refresh_interval_s
         self.claude_code_refresh_s = float(os.environ.get("NIFTYBOT_CLAUDE_REFRESH_S") or claude_code_refresh_s)
@@ -667,6 +685,7 @@ class AsyncContextFilter:
         self.http_post = http_post
         self.claude_runner = claude_runner
         self.claude_bin_fn = claude_bin_fn
+        self.automated = automated
         self._lock = threading.Lock()
         self._latest: Optional[Dict[str, Any]] = None
         self._inflight = False
@@ -677,6 +696,7 @@ class AsyncContextFilter:
             claude_bin_fn=self.claude_bin_fn,
             has_claude_runner=self.claude_runner is not None,
             has_http_post=self.http_post is not None,
+            automated=self.automated,
         )
 
     def evaluate_sync(self, inputs: Dict[str, Any], now_ts: Optional[float] = None) -> Dict[str, Any]:
@@ -1091,38 +1111,16 @@ def persist_closed_scalp(
     row: Dict[str, Any],
     closed_pos: Dict[str, Any],
     cols: List[str],
-    trades_file: Path,
+    db_file: Optional[Path] = None,
     audit_file: Optional[Path] = None,
 ) -> None:
-    """Persist a closed scalp trade row and optional context filter A/B audit entry outside engine locks."""
-    if trades_file.exists():
-        with open(trades_file, encoding="utf-8") as f:
-            head = f.readline().strip().split(",")
-        if head != cols:
-            old_df = pd.read_csv(trades_file)
-            if "valid" not in old_df.columns and "entry_time" in old_df.columns:
-                old_df["valid"] = old_df["entry_time"].map(is_regular_session_timestamp).astype(int)
-            tmp_tf = trades_file.with_name(f".{trades_file.name}.{os.getpid()}.tmp")
-            old_df.reindex(columns=cols).to_csv(tmp_tf, index=False)
-            os.replace(tmp_tf, trades_file)
-    pd.DataFrame([row]).reindex(columns=cols).to_csv(
-        trades_file, mode="a", header=not trades_file.exists(), index=False
-    )
-    try:
-        from .execdb import ExecDB
+    """Point 20: Persist a closed scalp trade row strictly into SQLite `ExecDB` (zero CSV writes)."""
+    from .execdb import ExecDB
 
-        mtime_ns = trades_file.stat().st_mtime_ns if trades_file.exists() else None
-        with ExecDB(_cfg.DB_FILE) as db:
-            # Ensure prior CSV rows are synced first if SQLite was empty on a test-seeded file
-            prev_m = db.get_meta("scalp_trades_csv_mtime")
-            if prev_m is None and trades_file.exists():
-                full_df = pd.read_csv(trades_file).reindex(columns=cols)
-                recs = full_df.where(pd.notna(full_df), None).to_dict("records")
-                db.replace_scalp_trades(recs, cols, csv_mtime_ns=mtime_ns)
-            else:
-                db.insert_scalp_trade(row, cols, csv_mtime_ns=mtime_ns)
-    except Exception as exc_db:
-        log.debug("SQLite scalp_trades sync skipped: %s", exc_db)
+    target_db = db_file or _cfg.DB_FILE
+    target_db.parent.mkdir(parents=True, exist_ok=True)
+    with ExecDB(target_db) as db:
+        db.insert_scalp_trade(row, cols)
     if (
         int(row.get("valid", 0)) == 1
         and closed_pos.get("kind") in ("signal", "shadow", "manual")
@@ -1321,16 +1319,18 @@ def evaluate_ticket_gates(
 
 def s1_text(M: Dict[str, Any], R: Optional[Dict[str, Any]] = None) -> str:
     """Plain-text report for the command line."""
+    tf_lbl = str(M.get("tf", "15m")).upper()
     if not M.get("ok"):
-        return "SCALP 1-MIN: " + str(M.get("reason", "not ready"))
+        return f"SCALP {tf_lbl}: " + str(M.get("reason", "not ready"))
     rp, st = M["report"], M["setup"]
     val = M.get("validation") or {}
     bias = rp.get("bias_audit") or {}
     sbs = M.get("setups_by_side") or {}
     ths = M.get("thr_sides") or {}
+    hold_disp = f"{st['hold']} bars ({st.get('hold_min', st['hold'])} min)" if M.get("tf_min", 1) > 1 else f"{st['hold']} min"
     lines = [
-        f"SCALP 1-MIN  ({M['days']} days of 1-min history, {M['first']} .. {M['last']}, trained {M['trained']} in {M.get('secs', '?')}s)",
-        f"setup     target {st['tx']} x ATR, stop {st['ts']} x ATR, max hold {st['hold']} min, "
+        f"SCALP {tf_lbl}  ({M['days']} days of history, {M['first']} .. {M['last']}, trained {M['trained']} in {M.get('secs', '?')}s)",
+        f"setup     target {st['tx']} x ATR, stop {st['ts']} x ATR, max hold {hold_disp}, "
         f"trade when expected >= {M['thr']:+.2f} option pts after costs ({M['cost_pts']} pts)",
     ]
     if sbs:

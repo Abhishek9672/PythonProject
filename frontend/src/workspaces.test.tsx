@@ -64,8 +64,8 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
     );
     expect(html).toContain("Portfolio Equity");
     expect(html).toContain("₹1,01,850");
-    expect(html).toContain("vs ₹1,00,000: +₹1,850");
-    expect(html).toContain("Today: −₹1,700");
+    expect(html).toContain("vs Capital: +₹1,850");
+    expect(html).toContain("vs Day Open: −₹1,700");
     expect(html).toContain("85% used");
     expect(html).toContain("background:var(--down)");
     expect(html).toContain("30% reserved");
@@ -354,15 +354,18 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
       />,
     );
     expect(wsHtml).toContain("What changes it:");
+    expect(wsHtml).toContain("No trigger available");
+    expect(wsHtml).not.toContain("sellers &gt; 65%");
     expect(wsHtml).toContain("1 of 3 flipped");
     expect(wsHtml).toContain("Book 50%");
     expect(wsHtml).toContain("Tighten Trail");
     expect(wsHtml).toContain("Market closed – next session 09:15 IST");
-    expect(wsHtml).toContain("Last tick Fri 15:29 · Feed idle");
+    expect(wsHtml).toContain("last tick Fri 15:29 · feed idle");
     expect(wsHtml).not.toContain("SSE Live");
     expect(wsHtml).toContain("Latest Session Summary (2026-11-27)");
     expect(wsHtml).toContain("Recent Closed Scalps (All Books)");
-    expect(wsHtml).toContain("Claude Code (Pro)");
+    expect(wsHtml).toContain("Claude CLI");
+    expect(wsHtml).not.toContain("Conf 81%");
 
     // Once scaled 1xATR profit trail arms at +₹2,400 (>3x arm -> 20% giveback), gauge locks >= +₹1,920 floor!
     const posArmed: ScalpPosition = { ...posUnarmed, peak_net_rs: 2400, scaled_trailed: true, rs: 2100 };
@@ -419,10 +422,24 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
           { num: 6, id: "in_trade_mgmt", label: "In-Trade Mgmt", ok: true, summary: "1×ATR trail armed" },
         ],
       },
+      day_context: {
+        score: 0,
+        bias: "NEUTRAL",
+        validated: false,
+        information_only: true,
+        vix: 13.8,
+        vix_regime: "NORMAL",
+        size_mult: 1.0,
+        fii_5d_cr: -1240,
+        dii_5d_cr: 1580,
+        notes: ["Information only"],
+        summary: "Information only (unvalidated) · GIFT Nifty +0.20%",
+      },
       spec_freeze: {
         frozen: true,
         spec_matches: true,
-        spec_id: "spec-v5",
+        spec_id: "spec-v5-15m",
+        tf: "15m",
         version: "s1-v5",
         config_id: "s1-v5-abcd1234",
         frozen_since: "2026-11-29 15:00:00",
@@ -446,9 +463,9 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
         R={null}
         C={null}
         P={null}
-        M={{ ok: true }}
+        M={{ ok: true, tf: "15m", spec_id: "spec-v5-15m" }}
         bars={[]}
-        chartTf="1m"
+        chartTf="15m"
         setChartTf={() => {}}
         theme="dark"
         livePrice={25509}
@@ -467,6 +484,8 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
     expect(tradeHtml).toContain("Max Put-OI Wall 25,500 sits 9.0p ahead");
     expect(tradeHtml).toContain("6-Stage Trade Pipeline");
     expect(tradeHtml).toContain("5 / 6 passed");
+    expect(tradeHtml).toContain("15m bars · Spec #spec-v5-15m (Frozen)");
+    expect(tradeHtml).toContain("Information only · Unvalidated");
     expect(tradeHtml).toContain("Spec s1-v5 frozen since 2026-11-29");
     expect(tradeHtml).toContain("28 / 200 trades");
   });

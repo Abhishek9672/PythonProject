@@ -20,21 +20,23 @@ export function ContextFilterCard({ context }: ContextFilterCardProps) {
         : "mut";
 
   const sourceLabel =
-    context.source === "claude_code"
-      ? "Claude Code (Pro)"
-      : context.source === "anthropic_claude"
-        ? "Claude API"
+    context.source === "anthropic_claude"
+      ? "Claude API"
+      : context.source === "claude_code"
+        ? "Claude CLI"
         : "Context Analyst";
+
+  const confCount = context.confirming_signals?.length ?? 0;
 
   return (
     <div className="why-note tabular" data-testid="context-filter-card">
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 3 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 3, gap: 8 }}>
         <strong style={{ color: "var(--ink)" }}>
           {sourceLabel}:{" "}
           <span className={decCls}>{context.decision}</span>
         </strong>
         <span>
-          Conf {context.confidence}% · Rev {context.reversal_risk} · {modeLabel}
+          {confCount} checks · Rev {context.reversal_risk} · {modeLabel}
         </span>
       </div>
       <div>

@@ -166,8 +166,13 @@ case "$CMD" in
     fi
     ;;
 
+  test)
+    shift || true
+    exec "$ROOT_DIR/scripts/run_tests.sh" "$@"
+    ;;
+
   *)
-    echo "Usage: ./bot {start|stop|restart|status}"
+    echo "Usage: ./bot {start|stop|restart|status|test}"
     exit 1
     ;;
 esac

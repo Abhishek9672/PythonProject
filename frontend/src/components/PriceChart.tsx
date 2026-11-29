@@ -16,7 +16,7 @@ import type { BarPoint, ScalpClosedTradeRow, ScalpPosition } from "../types";
 
 interface PriceChartProps {
   bars: BarPoint[];
-  tf: "1m" | "5m";
+  tf: "1m" | "5m" | "15m";
   theme: "dark" | "light";
   livePrice: number | null;
   openPosition: ScalpPosition | null;
@@ -38,7 +38,7 @@ export function PriceChart({
   const vwapRef = useRef<ISeriesApi<"Line"> | null>(null);
   const emaRef = useRef<ISeriesApi<"Line"> | null>(null);
   const linesRef = useRef<IPriceLine[]>([]);
-  const refLineRef = useRef<IPriceLine | null>(null);
+  const refLinesRef = useRef<IPriceLine[]>([]);
   const fittedKeyRef = useRef<string>("");
 
   useEffect(() => {
@@ -48,7 +48,7 @@ export function PriceChart({
     const isDark = theme === "dark";
     const chart = createChart(el, {
       width: el.clientWidth,
-      height: 330,
+      height: 336,
       layout: {
         background: { type: ColorType.Solid, color: isDark ? "#111318" : "#ffffff" },
         textColor: isDark ? "#8a94a6" : "#64748b",
@@ -62,16 +62,17 @@ export function PriceChart({
       crosshair: { mode: CrosshairMode.Normal },
       rightPriceScale: {
         borderColor: isDark ? "#232732" : "#e2e8f0",
-        scaleMargins: { top: 0.13, bottom: 0.11 },
+        minimumWidth: 84,
+        scaleMargins: { top: 0.16, bottom: 0.14 },
       },
       timeScale: {
         borderColor: isDark ? "#232732" : "#e2e8f0",
         timeVisible: true,
         secondsVisible: false,
-        rightOffset: 2,
+        rightOffset: 1,
         fixLeftEdge: true,
         fixRightEdge: true,
-        lockVisibleTimeRangeOnResize: true,
+        lockVisibleTimeRangeOnResize: false,
       },
     });
 
@@ -101,8 +102,9 @@ export function PriceChart({
     const vwapLine = chart.addLineSeries({
       color: isDark ? "#f59e0b" : "#d97706",
       lineWidth: 2,
-      priceLineVisible: false,
-      lastValueVisible: false,
+      priceLineVisible: true,
+      lastValueVisible: true,
+      title: "VWAP",
     });
 
     const emaLine = chart.addLineSeries({
@@ -124,6 +126,7 @@ export function PriceChart({
       const w = entries[0]?.contentRect.width;
       if (w && w > 0) {
         chart.applyOptions({ width: Math.floor(w) });
+        chart.timeScale().fitContent();
       }
     });
     ro.observe(el);
@@ -137,7 +140,7 @@ export function PriceChart({
       vwapRef.current = null;
       emaRef.current = null;
       linesRef.current = [];
-      refLineRef.current = null;
+      refLinesRef.current = [];
     };
   }, [theme]);
 
@@ -203,24 +206,38 @@ export function PriceChart({
       });
     }
 
-    // Labelled reference dashed line (Prev Close or Day Open) so dashed levels are never unlabelled
-    if (refLineRef.current) {
-      candles.removePriceLine(refLineRef.current);
-      refLineRef.current = null;
+    // Point 27: Label EVERY dashed level line (Prev Close & Day Open) with right-axis labels so none are mystery lines
+    for (const rl of refLinesRef.current) {
+      candles.removePriceLine(rl);
     }
+    refLinesRef.current = [];
     if (sorted.length > 0) {
       const lastBar = sorted[sorted.length - 1];
-      const refPx = lastBar.prev_close ?? sorted[0].day_open ?? sorted[0].open;
-      const refTitle = lastBar.prev_close ? "Prev Close" : "Day Open";
-      if (refPx && refPx > 0) {
-        refLineRef.current = candles.createPriceLine({
-          price: refPx,
-          color: isDark ? "rgba(148, 163, 184, 0.45)" : "rgba(100, 116, 139, 0.45)",
-          lineWidth: 1,
-          lineStyle: LineStyle.Dashed,
-          axisLabelVisible: true,
-          title: refTitle,
-        });
+      const prevPx = lastBar.prev_close;
+      const openPx = sorted[0].day_open ?? sorted[0].open;
+      if (prevPx && prevPx > 0) {
+        refLinesRef.current.push(
+          candles.createPriceLine({
+            price: prevPx,
+            color: isDark ? "rgba(148, 163, 184, 0.55)" : "rgba(100, 116, 139, 0.55)",
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: "Prev Close",
+          }),
+        );
+      }
+      if (openPx && openPx > 0 && (!prevPx || Math.abs(openPx - prevPx) >= 6)) {
+        refLinesRef.current.push(
+          candles.createPriceLine({
+            price: openPx,
+            color: isDark ? "rgba(96, 165, 250, 0.48)" : "rgba(37, 99, 235, 0.48)",
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: "Day Open",
+          }),
+        );
       }
     }
 
@@ -271,8 +288,8 @@ export function PriceChart({
     markers.sort((a, b) => Number(a.time) - Number(b.time));
     candles.setMarkers(markers);
 
-    // Fit content cleanly so there is never an empty right half on load or timeframe switch
-    const fitKey = `${tf}:${sorted[0]?.time || 0}:${sorted.length > 0 ? 1 : 0}`;
+    // Point 27: Fit content whenever timeframe or bar count changes so there is never an empty right half
+    const fitKey = `${tf}:${sorted[0]?.time || 0}:${sorted.length}`;
     if (sorted.length > 0 && fittedKeyRef.current !== fitKey) {
       fittedKeyRef.current = fitKey;
       chart.timeScale().fitContent();
@@ -317,15 +334,18 @@ export function PriceChart({
   }, [openPosition, theme]);
 
   const lastRegime = bars.length > 0 ? bars[bars.length - 1]?.regime || "RANGE" : null;
+  const tfTag = tf === "15m" ? "15m Decision" : tf === "5m" ? "5m Session" : "1m Micro";
 
   return (
     <div className="chart-wrap" style={{ position: "relative", width: "100%" }}>
       <div className="chart-overlay-tag">
-        <span>{tf === "1m" ? "1m Micro" : "5m Session"}</span>
+        <span>{tfTag}</span>
         {" · "}
         <span style={{ color: "var(--warn)", fontWeight: 700 }}>— VWAP</span>
         {" · "}
         <span style={{ color: "var(--accent)", fontWeight: 700 }}>— EMA 20</span>
+        {" · "}
+        <span className="mut">- - Prev Close / Open</span>
         {lastRegime && (
           <>
             {" · "}
@@ -335,7 +355,7 @@ export function PriceChart({
           </>
         )}
       </div>
-      <div ref={containerRef} style={{ width: "100%", height: 330 }} />
+      <div ref={containerRef} style={{ width: "100%", height: 336 }} />
       {bars.length === 0 && (
         <div className="chart-empty">
           Waiting for {tf} Nifty candles (09:15–15:30 IST) or Parquet history…

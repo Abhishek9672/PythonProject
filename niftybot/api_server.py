@@ -330,7 +330,7 @@ def create_app(
 
     @app.get("/api/bars", response_model=List[BarPointSchema])
     def get_bars(
-        tf: str = Query(default="1m", pattern="^(1m|5m)$"),
+        tf: str = Query(default="15m", pattern="^(1m|5m|15m)$"),
         limit: int = Query(default=180, ge=10, le=600),
     ) -> List[Dict[str, Any]]:
         return LAKEHOUSE.query_bars(tf=tf, limit=limit)

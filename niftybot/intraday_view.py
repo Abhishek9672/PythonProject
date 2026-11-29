@@ -159,6 +159,12 @@ def m5_report(feed: DataFeed, now: datetime | None = None, ev_cache: dict | None
             lines.append("  Biggest influences now: " + "; ".join(
                 f"{labels.get(n, n)} {F[n].iloc[-1]:+.2f} -> {'DOWN' if c > 0 else 'UP'}" for n, c in dr))
     C["glob"] = global_snapshot(extra, ext)
+    prev_day_df = df[df.index.date < last.date()]
+    prev_close_ref = float(prev_day_df["Close"].iloc[-1]) if len(prev_day_df) else None
+    try:
+        C["gift_nifty"] = feed.gift_nifty(prev_close=prev_close_ref) if hasattr(feed, "gift_nifty") else None
+    except Exception:
+        C["gift_nifty"] = None
     lines += global_lines(C["glob"])
     try:
         news_items, failed = fetch_news(now=now, getter=getattr(feed, "news_getter", None))
@@ -316,19 +322,27 @@ def m5_struct(C: dict) -> dict:
                           "p1": round(float(hz[1]["p"]), 4)}
     S["drivers"] = [{"name": n, "value": round(v, 3), "dir": "DOWN" if c > 0 else "UP"} for n, v, c in C["drivers"]]
     S["global"] = C["glob"]
+    S["gift_nifty"] = C.get("gift_nifty")
     ns = C["news"]
     if ns and ns["n"]:
         bp, bc = len(ns["breaking_neg"]), len(ns["breaking_pos"])
-        S["news"] = {"n": ns["n"], "call": ns["pos"], "put": ns["neg"], "hi_put": bp, "hi_call": bc,
+        S["news"] = {"n": ns["n"], "call": ns.get("display_pos", ns["pos"]), "put": ns.get("display_neg", ns["neg"]),
+                     "hi_put": bp, "hi_call": bc,
+                     "information_only": bool(ns.get("information_only", True)),
+                     "llm_classified_count": int(ns.get("llm_classified_count", 0)),
                      "tilt": "PUT side" if bp > bc else "CALL side" if bc > bp else "neutral",
                      "failed": C["failed"],
                      "items": [{"side": {1: "CALL", -1: "PUT", 0: "-"}[i["mood"]], "age": i["age_min"],
+                                "age_min": i["age_min"],
                                 "title": i["title"], "source": i["source"], "topics": i["topics"],
-                                "hi": bool(i["topics"]),
+                                "hi": bool(i["topics"] or i.get("llm_high_impact")),
+                                "classification_source": i.get("classification_source", "keyword_info_only"),
+                                "india_relevant": bool(i.get("india_relevant", False)),
+                                "information_only": bool(i.get("information_only", True)),
                                 "link": i["link"] if str(i["link"]).startswith(("http://", "https://")) else ""}
                                for i in m5_news_pick(ns)]}
     else:
-        S["news"] = {"n": 0, "failed": C["failed"]}
+        S["news"] = {"n": 0, "information_only": True, "failed": C["failed"]}
     S["view"] = {"regime": C["view"][0], "score": str(C["view"][1]), "at": C["view"][2]} if C["view"] else None
     if C["opt"]:
         verdict, why, info = C["opt"]

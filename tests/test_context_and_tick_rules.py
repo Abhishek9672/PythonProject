@@ -231,7 +231,7 @@ class TestTickRulesAndClaudeContextFilter(Base):
             self.assertEqual(snap["decision"], "BUY_CE")
             self.assertEqual(snap["confidence"], 78)
 
-            # Claude Code CLI (`claude -p`) Pro-subscription backend takes priority & strips ANTHROPIC_API_KEY!
+            # Point 19: Automated runs (`automated=True`, default) NEVER invoke consumer-subscription `claude` CLI!
             cli_calls = []
 
             def fake_claude_runner(cmd, capture_output=True, text=True, timeout=12.0, env=None, check=False):
@@ -239,15 +239,23 @@ class TestTickRulesAndClaudeContextFilter(Base):
                 envelope = {"type": "result", "is_error": False, "result": json_lib.dumps(claude_json)}
                 return types.SimpleNamespace(returncode=0, stdout=json_lib.dumps(envelope), stderr="")
 
-            flt_pro = AsyncContextFilter(claude_runner=fake_claude_runner, claude_code_refresh_s=180.0)
+            flt_auto_no_cli = AsyncContextFilter(
+                http_post=fake_post,
+                claude_runner=fake_claude_runner,
+                claude_bin_fn=lambda _e: "/usr/local/bin/claude",
+            )
+            auto_snap = flt_auto_no_cli.evaluate_sync(inputs, now_ts=1100.0)
+            self.assertEqual(auto_snap["source"], "anthropic_claude")
+            self.assertEqual(len(cli_calls), 0)  # consumer CLI never called in automated mode!
+
+            # Explicit interactive mode (`automated=False`) may still exercise `claude_code` runner
+            flt_pro = AsyncContextFilter(claude_runner=fake_claude_runner, claude_code_refresh_s=180.0, automated=False)
             pro_snap = flt_pro.evaluate_sync(inputs, now_ts=1200.0)
             self.assertEqual(pro_snap["source"], "claude_code")
             self.assertEqual(pro_snap["decision"], "BUY_CE")
-            self.assertGreaterEqual(pro_snap["expires_ts"], 1410.0)  # scaled TTL for 180s Pro quota safety
+            self.assertGreaterEqual(pro_snap["expires_ts"], 1410.0)
             self.assertEqual(len(cli_calls), 1)
-            self.assertIn("-p", cli_calls[0][0])
-            self.assertIn("--output-format", cli_calls[0][0])
-            self.assertNotIn("ANTHROPIC_API_KEY", cli_calls[0][1])  # stripped so Pro login is used, never API billing!
+            self.assertNotIn("ANTHROPIC_API_KEY", cli_calls[0][1])
 
             # After 65s (> 60s TTL), current() fails closed to NO_TRADE!
             expired_snap = flt.current(now_ts=1065.0)

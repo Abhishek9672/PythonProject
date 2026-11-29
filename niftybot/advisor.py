@@ -278,15 +278,15 @@ def m5_votes(p30: float, pat: dict | None, ns: dict | None, regime: str | None, 
         d = analog["down_rate"]
         add("Same setup in history", "CALL" if d <= 0.45 else "PUT" if d >= 0.55 else "-",
             f"fell {d * 100:.0f}% of {analog['n']} times over 30 min ({analog['days']} days)")
-    if ns and ns.get("n"):
+    if ns and ns.get("n") and not ns.get("information_only", False):
         bp, bc = len(ns["breaking_neg"]), len(ns["breaking_pos"])
         if bp or bc:
             side = "PUT" if bp > bc else "CALL" if bc > bp else "-"
-            reading = f"last 30 min high-impact: {bp} PUT-side, {bc} CALL-side"
+            reading = f"LLM India-market 30m: {bp} PUT-side, {bc} CALL-side"
         else:
             side = "CALL" if ns["pos"] >= 1.3 * max(ns["neg"], 1) else "PUT" if ns["neg"] >= 1.3 * max(ns["pos"], 1) else "-"
-            reading = f"6 h: {ns['pos']} CALL-side, {ns['neg']} PUT-side headlines"
-        add("News", side, reading)
+            reading = f"LLM India-market 6h: {ns['pos']} CALL-side, {ns['neg']} PUT-side"
+        add("News (LLM)", side, reading)
     fut = [g["m30"] for g in glob if g["name"] in ("S&P fut", "Nasdaq fut")]
     if fut:
         a = float(np.mean(fut))

@@ -11,11 +11,14 @@ interface RiskStripProps {
 export function RiskStrip({ port, sharedEq, cap }: RiskStripProps) {
   const lims = port?.limits;
   const baseCap = cap || 100000;
-  const vsInitialRs = sharedEq - baseCap;
-  const vsTodayRs = port?.net_today_rs || 0;
+  const vsInitialRs = port?.change_vs_capital_rs ?? (sharedEq - baseCap);
+  const vsDayOpenRs =
+    port?.change_vs_day_open_rs ??
+    ((port?.realised_today_rs || 0) + (port?.unrealised_rs || 0) || port?.net_today_rs || 0);
+  const vsLossCapRs = port?.net_today_rs || 0;
 
   const dayLossUsedPct = lims?.daily_loss_cap_rs
-    ? Math.min(100, Math.max(0, (Math.max(0, -vsTodayRs) / lims.daily_loss_cap_rs) * 100))
+    ? Math.min(100, Math.max(0, (Math.max(0, -vsLossCapRs) / lims.daily_loss_cap_rs) * 100))
     : 0;
   const openRiskPct = lims?.max_open_risk_rs
     ? Math.min(100, Math.max(0, ((port?.open_risk_rs || 0) / lims.max_open_risk_rs) * 100))
@@ -30,16 +33,16 @@ export function RiskStrip({ port, sharedEq, cap }: RiskStripProps) {
         <div className="risk-card-top">
           <span>
             Portfolio Equity{" "}
-            <InfoTip text="Single unified capital pool across all execution books (excludes research-only shadow & practice trades)." />
+            <InfoTip text="Single unified equity figure across all execution books (excludes research-only shadow & practice trades)." />
           </span>
           <span>1 Shared Pool</span>
         </div>
         <div className={`risk-card-val ${pnlCls(vsInitialRs)}`}>
           ₹{Math.round(sharedEq).toLocaleString("en-IN")}
         </div>
-        <div className="mut" style={{ fontSize: 11, display: "flex", justifyContent: "space-between", gap: 6 }}>
-          <span>vs ₹{Math.round(baseCap).toLocaleString("en-IN")}: {fmtRs(vsInitialRs)}</span>
-          <span>Today: {fmtRs(vsTodayRs)}</span>
+        <div className="mut" style={{ fontSize: 11, display: "flex", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+          <span>vs Capital: {fmtRs(vsInitialRs)}</span>
+          <span>vs Day Open: {fmtRs(vsDayOpenRs)}</span>
         </div>
       </div>
 
@@ -51,8 +54,8 @@ export function RiskStrip({ port, sharedEq, cap }: RiskStripProps) {
           </span>
           <span>{Math.round(dayLossUsedPct)}% used</span>
         </div>
-        <div className={`risk-card-val ${pnlCls(vsTodayRs)}`}>
-          {fmtRs(vsTodayRs)}{" "}
+        <div className={`risk-card-val ${pnlCls(vsLossCapRs)}`}>
+          {fmtRs(vsLossCapRs)}{" "}
           <span className="mut" style={{ fontSize: 12.5, fontWeight: 600 }}>
             / {lims ? `−₹${Math.round(lims.daily_loss_cap_rs).toLocaleString("en-IN")}` : "—"}
           </span>

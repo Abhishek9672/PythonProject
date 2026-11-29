@@ -155,15 +155,26 @@ class TestNewsAndGlobal(Base):
         self.assertEqual(len(titles), 2)                     # same story, words reordered -> kept once
         self.assertNotIn("Old story", titles)                # older than 6 h
         self.assertNotIn("bad date", titles)
-        ns = b.news_summary(items)
+        # Point 17: Unverified keyword-tagged headlines stay information_only=True and do NOT populate decision breaking lists
+        ns_kw = b.news_summary(items)
+        self.assertTrue(ns_kw["information_only"])
+        self.assertEqual(len(ns_kw["breaking"]), 0)
+        # LLM-classified India-relevant headlines populate breaking / breaking_neg for trading decisions
+        llm_items = [{**i, "classification_source": "llm", "india_relevant": True, "information_only": False} for i in items]
+        ns = b.news_summary(llm_items)
+        self.assertFalse(ns["information_only"])
         self.assertEqual(len(ns["breaking"]), 1)
         self.assertEqual(len(ns["breaking_neg"]), 1)
 
     def test_breaking_negative_news_blocks_a_call(self):
         items, _ = b.fetch_news([("A", "u")], now=self.now, getter=lambda u: self.rss())
-        ns = b.news_summary(items)
         good = {"n": 2000, "skill_pct": 5.0}
-        v, why, _ = b.m5_option_call(0.30, good, 60, news=ns)       # would otherwise be CALL
+        # Unverified keyword headlines are dropped from decisions (do NOT block CALL)
+        self.assertEqual(b.m5_option_call(0.30, good, 60, news=b.news_summary(items))[0], "CALL")
+        # LLM-classified India-relevant negative breaking news blocks CALL -> NO TRADE
+        llm_items = [{**i, "classification_source": "llm", "india_relevant": True, "information_only": False} for i in items]
+        ns = b.news_summary(llm_items)
+        v, why, _ = b.m5_option_call(0.30, good, 60, news=ns)
         self.assertEqual(v, "NO TRADE")
         self.assertTrue(any("news" in w for w in why))
         self.assertEqual(b.m5_option_call(0.30, good, 60, news=b.news_summary([]))[0], "CALL")

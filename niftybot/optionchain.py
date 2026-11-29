@@ -128,7 +128,9 @@ def oc_summary(js: dict, spot: float | None = None, now: datetime | None = None)
     max_pain = min(mp_band, key=lambda s: sum(max(0.0, s - k) * by[k][0]["oi"] + max(0.0, k - s) * by[k][1]["oi"] for k in mp_band)) if mp_band else atm
     ladder = [{"strike": int(k), "ce_oi": int(by[k][0]["oi"]), "pe_oi": int(by[k][1]["oi"]),
                "ce_doi": int(by[k][0]["doi"]), "pe_doi": int(by[k][1]["doi"]),
-               "ce_ltp": by[k][0]["ltp"], "pe_ltp": by[k][1]["ltp"]} for k in band]
+               "ce_ltp": by[k][0]["ltp"], "pe_ltp": by[k][1]["ltp"],
+               "ce_bid": by[k][0]["bid"], "ce_ask": by[k][0]["ask"],
+               "pe_bid": by[k][1]["bid"], "pe_ask": by[k][1]["ask"]} for k in band]
     ce_sp = round(ce["ask"] - ce["bid"], 2) if (ce["ask"] and ce["bid"] and ce["ask"] >= ce["bid"]) else None
     pe_sp = round(pe["ask"] - pe["bid"], 2) if (pe["ask"] and pe["bid"] and pe["ask"] >= pe["bid"]) else None
     out = {"expiry": exp, "expiry_today": exp_d == now.date() if exp_d else False,
@@ -194,7 +196,7 @@ def oc_fetch(feed, spot: float | None = None, angel=None) -> dict:
 
 OC_COLS = ["expiry", "expiry_today", "spot", "atm", "ce", "pe", "atm_iv", "straddle", "implied_move_pct", "pcr",
            "near_call_oi_chg", "near_put_oi_chg", "call_wall", "put_wall", "spread_pts", "time", "cost_pts",
-           "iv_chg", "pcr_chg", "near_call_vol", "near_put_vol"]
+           "iv_chg", "pcr_chg", "near_call_vol", "near_put_vol", "max_pain"]
 OC_SLIPPAGE_PTS = 0.5                         # allowance on top of the quoted spread (fills in fast markets)
 
 
@@ -312,10 +314,12 @@ def oc_last_recorded(now: datetime | None = None) -> dict | None:
                 "ce_oi": ce_oi_est,
                 "pe_oi": pe_oi_est,
             })
+        rec_mp = _num(r.get("max_pain"))
+        est_mp = int(rec_mp) if rec_mp else int(round(((c_wall + p_wall) / 2.0) / 50.0) * 50)
         return {
             "expiry": exp, "expiry_today": str(r.get("expiry_today")).lower() == "true",
             "spot": round(spot, 2), "atm": int(atm), "ce": ce, "pe": pe,
-            "atm_iv": atm_iv, "iv_chg": _num(r.get("iv_chg")), "iv_skew": None, "max_pain": int(atm),
+            "atm_iv": atm_iv, "iv_chg": _num(r.get("iv_chg")), "iv_skew": None, "max_pain": est_mp,
             "greeks": {"CALL": g_ce, "PUT": g_pe}, "ladder": ladder,
             "straddle": _num(r.get("straddle")), "implied_move_pct": _num(r.get("implied_move_pct")),
             "pcr": _num(r.get("pcr")), "pcr_chg": _num(r.get("pcr_chg")),

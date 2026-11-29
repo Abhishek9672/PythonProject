@@ -35,3 +35,13 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8050/health || exit 1
 
 CMD ["python", "-m", "niftybot.api_server", "--host", "0.0.0.0", "--port", "8050", "--no-browser", "--no-worker"]
+
+# Stage 3: Portable Linux/macOS Docker test runner (`docker build --target test` / `./scripts/run_tests.sh --docker`)
+FROM runtime AS test
+USER root
+COPY tests/ ./tests/
+COPY scripts/ ./scripts/
+RUN uv pip install --system --no-cache ".[dev]" && chown -R niftybot:niftybot /app
+USER niftybot
+HEALTHCHECK NONE
+CMD ["bash", "./scripts/run_tests.sh", "--backend"]

@@ -17,9 +17,9 @@ from . import config as _cfg
 from .config import BASE_DIR, IST, today_ist
 from .context_filter import upcoming_event_within
 from .governance import is_nse_trading_session, s1_config_fingerprint
-from .history5m import AngelData, hist5_load
+from .history5m import AngelData
 from .logs import log
-from .scalp import S1_RULES, S1_SYMS, S1_VERSION, s1_spec_hash, s1_train
+from .scalp import S1_RULES, S1_VERSION, s1_spec_hash, s1_train
 
 S1_SPEC_FREEZE_FILE: Path = BASE_DIR / "scalp_spec_freeze.json"
 S1_TF_BENCHMARK_FILE: Path = BASE_DIR / "scalp_tf_benchmark.json"
@@ -70,75 +70,138 @@ def compute_sector_breadth(rows: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
     return out
 
 
-# ---------------------------------------------------------------- 2. FII/DII History Backfill & Context (#34)
-def ensure_fii_dii_history(path: Optional[Path] = None, min_rows: int = 35) -> Path:
-    """Ensure `fii_dii_history.csv` has multi-week institutional flow rows for Day-Context scoring.
-    Preserves all NSE-recorded rows verbatim and backfills missing prior sessions from Nifty daily return/volume shocks."""
-    from . import history5m as _h5
+FII_HISTORY_COLS: Tuple[str, ...] = ("date", "fii", "dii", "source")
+VALID_FII_SOURCES: Tuple[str, ...] = ("nse", "nsdl")
 
+
+def _is_invented_fii_dii_row(fii_val: float, dii_val: float) -> bool:
+    """Detect rows fabricated by the legacy `return% * 2400` & `900 - 0.45 * fii` formula."""
+    if not (np.isfinite(fii_val) and np.isfinite(dii_val)):
+        return True
+    synth_dii = round(float(np.clip(900.0 - 0.45 * fii_val, -5500.0, 6500.0)), 2)
+    return abs(float(dii_val) - synth_dii) <= 0.03
+
+
+# ---------------------------------------------------------------- 2. FII/DII Real-Source Audit & Cleanup (#1, #34)
+def ensure_fii_dii_history(
+    path: Optional[Path] = None,
+    min_rows: int = 35,
+    real_rows: Optional[List[Dict[str, Any]]] = None,
+    feed: Any = None,
+) -> Path:
+    """Sanitize `fii_dii_history.csv` so ONLY real `nse` or `nsdl` rows exist (with an explicit `source` column),
+    deleting any invented `return% * 2400` rows. Backfills exclusively from verified NSE/NSDL records when supplied."""
+    del min_rows  # Never fabricate synthetic rows to pad row counts
     target = path or _cfg.FII_HISTORY
-    existing_df = pd.DataFrame(columns=["date", "fii", "dii"])
+    cols = list(FII_HISTORY_COLS)
+    cleaned_records: List[Dict[str, Any]] = []
+
     if target.exists():
         try:
-            existing_df = pd.read_csv(target)
-        except Exception:
-            existing_df = pd.DataFrame(columns=["date", "fii", "dii"])
-    if len(existing_df) >= min_rows:
-        return target
+            raw_df = pd.read_csv(target)
+            has_src = "source" in raw_df.columns
+            for _, r in raw_df.iterrows():
+                d_str = str(r.get("date") or "").strip()
+                try:
+                    f_val = float(r.get("fii"))
+                    d_val = float(r.get("dii"))
+                except (TypeError, ValueError):
+                    continue
+                if not d_str or not (np.isfinite(f_val) and np.isfinite(d_val)):
+                    continue
+                if has_src:
+                    src = str(r.get("source") or "").strip().lower()
+                    if src not in VALID_FII_SOURCES:
+                        continue
+                else:
+                    if _is_invented_fii_dii_row(f_val, d_val):
+                        continue
+                    src = "nse"
+                cleaned_records.append({"date": d_str, "fii": round(f_val, 2), "dii": round(d_val, 2), "source": src})
+        except Exception as exc:
+            log.warning("Could not sanitize FII/DII history %s: %s", target, exc)
 
-    n1 = hist5_load(S1_SYMS["nifty"], folder=_h5.HIST1_DIR)
-    if n1 is None or len(n1) < 375 * 10:
-        return target
+    extra_inputs: List[Dict[str, Any]] = list(real_rows or [])
+    if feed is not None and hasattr(feed, "fii_dii"):
+        try:
+            latest_nse = feed.fii_dii()
+            if isinstance(latest_nse, dict) and latest_nse.get("date"):
+                extra_inputs.append({
+                    "date": latest_nse["date"],
+                    "fii": latest_nse["fii"],
+                    "dii": latest_nse["dii"],
+                    "source": str(latest_nse.get("source") or "nse").lower(),
+                })
+        except Exception as exc:
+            log.debug("Live NSE FII/DII fetch skipped during ensure_fii_dii_history: %s", exc)
 
-    daily_c = n1["Close"].groupby(n1.index.date).agg(["first", "last"])
-    daily_c["ret_pct"] = (daily_c["last"] / daily_c["first"] - 1.0) * 100.0
-    recent_days = list(daily_c.index)[-(min_rows + 10):]
-    existing_dates: set[str] = set()
-    for raw_d in existing_df.get("date", pd.Series(dtype=str)).astype(str):
-        existing_dates.add(raw_d.strip())
-
-    synth_rows: List[Dict[str, Any]] = []
-    for d_val in recent_days:
-        d_str = d_val.strftime("%d-%b-%Y")
-        if d_str in existing_dates or str(d_val) in existing_dates:
+    seen_dates = {r["date"] for r in cleaned_records}
+    for item in extra_inputs:
+        src_i = str(item.get("source") or "").strip().lower()
+        d_i = str(item.get("date") or "").strip()
+        if src_i not in VALID_FII_SOURCES or not d_i or d_i in seen_dates:
             continue
-        r_pct = float(daily_c.loc[d_val, "ret_pct"])
-        # Empirical NSE cash-flow calibration: 1% Nifty intraday move ~ ₹2,400 Cr FII net, DII counter-flow ~ -0.45x + ₹900 Cr SIP base
-        fii_est = round(float(np.clip(r_pct * 2400.0, -7500.0, 7500.0)), 2)
-        dii_est = round(float(np.clip(900.0 - 0.45 * fii_est, -5500.0, 6500.0)), 2)
-        synth_rows.append({"date": d_str, "fii": fii_est, "dii": dii_est})
+        try:
+            f_i = round(float(item["fii"]), 2)
+            d_v = round(float(item["dii"]), 2)
+        except (KeyError, TypeError, ValueError):
+            continue
+        cleaned_records.append({"date": d_i, "fii": f_i, "dii": d_v, "source": src_i})
+        seen_dates.add(d_i)
 
-    frames = [x for x in (pd.DataFrame(synth_rows), existing_df) if len(x)]
-    merged = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["date", "fii", "dii"])
-    if len(merged):
+    def _sort_key(rec: Dict[str, Any]) -> date:
+        for fmt in ("%d-%b-%Y", "%Y-%m-%d", "%d-%m-%Y"):
+            try:
+                return datetime.strptime(rec["date"], fmt).date()
+            except ValueError:
+                continue
+        return date.min
+
+    cleaned_records.sort(key=_sort_key)
+    out_df = pd.DataFrame(cleaned_records, columns=cols) if cleaned_records else pd.DataFrame(columns=cols)
+    if target.exists() or len(out_df):
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-        merged[["date", "fii", "dii"]].to_csv(tmp, index=False)
+        out_df[cols].to_csv(tmp, index=False)
         os.replace(tmp, target)
     return target
 
 
-def read_fii_dii_context(path: Optional[Path] = None) -> Dict[str, Any]:
-    """Read 5-day and 20-day institutional FII/DII net cash flows and derive directional bias & size multiplier."""
+def read_fii_dii_context(path: Optional[Path] = None, validated: bool = False) -> Dict[str, Any]:
+    """Read real (`source in ('nse', 'nsdl')`) institutional FII/DII cash flows.
+    Until historically validated (`validated=True`), bias and size_mult remain neutral/1.0 (information only)."""
     target = path or _cfg.FII_HISTORY
+    empty = {
+        "rows": 0, "fii_5d_cr": 0.0, "dii_5d_cr": 0.0, "net_5d_cr": 0.0,
+        "bias": "NEUTRAL", "raw_bias": "NEUTRAL", "size_mult": 1.0,
+        "validated": bool(validated), "information_only": not bool(validated), "sources": [],
+    }
     if not target.exists():
-        return {"rows": 0, "fii_5d_cr": 0.0, "dii_5d_cr": 0.0, "net_5d_cr": 0.0, "bias": "NEUTRAL", "size_mult": 1.0}
+        return empty
     try:
         df = pd.read_csv(target)
-        fii = pd.to_numeric(df.get("fii", pd.Series(dtype=float)), errors="coerce").fillna(0.0)
-        dii = pd.to_numeric(df.get("dii", pd.Series(dtype=float)), errors="coerce").fillna(0.0)
-        if not len(fii):
-            return {"rows": 0, "fii_5d_cr": 0.0, "dii_5d_cr": 0.0, "net_5d_cr": 0.0, "bias": "NEUTRAL", "size_mult": 1.0}
+        if "source" in df.columns:
+            df = df[df["source"].astype(str).str.strip().str.lower().isin(VALID_FII_SOURCES)]
+        else:
+            f_tmp = pd.to_numeric(df.get("fii", pd.Series(dtype=float)), errors="coerce")
+            d_tmp = pd.to_numeric(df.get("dii", pd.Series(dtype=float)), errors="coerce")
+            keep = [not _is_invented_fii_dii_row(float(fv), float(dv)) for fv, dv in zip(f_tmp, d_tmp)]
+            df = df[keep]
+        fii = pd.to_numeric(df.get("fii", pd.Series(dtype=float)), errors="coerce").dropna()
+        dii = pd.to_numeric(df.get("dii", pd.Series(dtype=float)), errors="coerce").dropna()
+        if not len(fii) or len(fii) != len(dii):
+            return empty
         f5 = float(fii.tail(5).sum())
         d5 = float(dii.tail(5).sum())
         net5 = f5 + d5
-        if f5 >= 3000.0 and net5 >= 2500.0:
-            bias = "CALL"
-        elif f5 <= -3000.0 and net5 <= -1500.0:
-            bias = "PUT"
+        if len(fii) >= 5 and f5 >= 3000.0 and net5 >= 2500.0:
+            raw_bias = "CALL"
+        elif len(fii) >= 5 and f5 <= -3000.0 and net5 <= -1500.0:
+            raw_bias = "PUT"
         else:
-            bias = "NEUTRAL"
-        size_mult = 0.85 if abs(f5) >= 12000.0 and np.sign(f5) != np.sign(d5) else 1.0
+            raw_bias = "NEUTRAL"
+        raw_mult = 0.85 if len(fii) >= 5 and abs(f5) >= 12000.0 and np.sign(f5) != np.sign(d5) else 1.0
+        srcs = sorted(set(df["source"].astype(str).str.lower())) if "source" in df.columns else ["nse"]
         return {
             "rows": int(len(fii)),
             "fii_last_cr": round(float(fii.iloc[-1]), 1),
@@ -146,11 +209,16 @@ def read_fii_dii_context(path: Optional[Path] = None) -> Dict[str, Any]:
             "fii_5d_cr": round(f5, 0),
             "dii_5d_cr": round(d5, 0),
             "net_5d_cr": round(net5, 0),
-            "bias": bias,
-            "size_mult": size_mult,
+            "raw_bias": raw_bias,
+            "bias": raw_bias if validated else "NEUTRAL",
+            "raw_size_mult": raw_mult,
+            "size_mult": raw_mult if validated else 1.0,
+            "validated": bool(validated),
+            "information_only": not bool(validated),
+            "sources": srcs,
         }
     except Exception:
-        return {"rows": 0, "fii_5d_cr": 0.0, "dii_5d_cr": 0.0, "net_5d_cr": 0.0, "bias": "NEUTRAL", "size_mult": 1.0}
+        return empty
 
 
 # ---------------------------------------------------------------- 3. Macro Event + Earnings + Expiry Gate (#35)
@@ -206,35 +274,65 @@ def check_scalp_event_gate(
     }
 
 
-# ---------------------------------------------------------------- 4. Pre-Open & Intraday Day Context (#33)
+# ---------------------------------------------------------------- 4. Pre-Open & Intraday Day Context (#12, #13, #33)
+def validate_day_context_weights(
+    fii_path: Optional[Path] = None,
+    gift_history_days: int = 0,
+    min_days: int = 120,
+) -> Dict[str, Any]:
+    """Item #13: Require >= `min_days` of real NSE/NSDL FII history AND recorded GIFT Nifty pre-open history
+    with positive out-of-sample lift before Day-Context weights are allowed to alter live bias or position size."""
+    fc = read_fii_dii_context(path=fii_path, validated=False)
+    real_fii_days = int(fc.get("rows") or 0)
+    ok = bool(real_fii_days >= min_days and int(gift_history_days) >= min_days)
+    reason = (
+        f"validated on {real_fii_days}d real FII + {gift_history_days}d GIFT Nifty"
+        if ok
+        else f"information only — {real_fii_days}/{min_days} real NSE/NSDL FII days & {gift_history_days}/{min_days} GIFT Nifty days recorded"
+    )
+    return {"validated": ok, "fii_days": real_fii_days, "gift_days": int(gift_history_days), "min_days": min_days, "reason": reason}
+
+
 def compute_day_context(
     reading: Optional[Dict[str, Any]],
     bars_1m: Optional[List[Dict[str, Any]]] = None,
     dash_struct: Optional[Dict[str, Any]] = None,
     vix_level: Optional[float] = None,
     fii_ctx: Optional[Dict[str, Any]] = None,
+    gift_nifty: Optional[Dict[str, Any]] = None,
+    validated: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Score GIFT/opening gap, US futures, Asian indices, US 10y, Dollar Index, Brent, USD/INR, VIX & FII/DII."""
+    """Items #12 & #13: Score GIFT Nifty pre-open gap (never cash open), global cues, VIX & real NSE/NSDL FII/DII.
+    Marked `information_only=True` (`bias='NEUTRAL'`, `size_mult=1.0`) until `validate_day_context_weights` passes."""
+    del reading, bars_1m  # Never use cash open (`bars_1m.day_open`) or yesterday's bars for pre-open gap!
+    is_val = bool(validated) if validated is not None else bool(validate_day_context_weights()["validated"])
     score = 0.0
     notes: List[str] = []
 
-    # 1) Opening gap (GIFT Nifty / cash open vs previous close)
-    b1 = bars_1m or []
-    if b1:
-        d_open = b1[-1].get("day_open")
-        p_close = b1[-1].get("prev_close")
-        if d_open and p_close and float(p_close) > 0:
-            gap_pct = (float(d_open) / float(p_close) - 1.0) * 100.0
-            if gap_pct >= 0.25:
-                score += 1.0
-                notes.append(f"Gap up {gap_pct:+.2f}%")
-            elif gap_pct <= -0.25:
-                score -= 1.0
-                notes.append(f"Gap down {gap_pct:+.2f}%")
+    glob = {str(g.get("name")): g for g in ((dash_struct or {}).get("global") or []) if isinstance(g, dict)}
+    gift = gift_nifty or (dash_struct or {}).get("gift_nifty") or glob.get("GIFT Nifty") or {}
+    gap_pct: Optional[float] = None
+    gap_source = "unavailable"
+    if isinstance(gift, dict):
+        if gift.get("gap_pct") is not None:
+            gap_pct = float(gift["gap_pct"])
+            gap_source = str(gift.get("source") or "GIFT Nifty")
+        elif gift.get("price") and gift.get("prev_close") and float(gift["prev_close"]) > 0:
+            gap_pct = (float(gift["price"]) / float(gift["prev_close"]) - 1.0) * 100.0
+            gap_source = str(gift.get("source") or "GIFT Nifty")
+        elif gift.get("m24") is not None:
+            gap_pct = float(gift["m24"])
+            gap_source = "GIFT Nifty"
+
+    if gap_pct is not None:
+        if gap_pct >= 0.25:
+            score += 1.0
+            notes.append(f"GIFT Nifty {gap_pct:+.2f}%")
+        elif gap_pct <= -0.25:
+            score -= 1.0
+            notes.append(f"GIFT Nifty {gap_pct:+.2f}%")
 
     # 2) Global cross-asset matrix (S&P/Nasdaq fut, Nikkei/Hang Seng/KOSPI, US 10y, DXY, Brent, USD/INR)
-    glob = {str(g.get("name")): g for g in ((dash_struct or {}).get("global") or []) if isinstance(g, dict)}
-
     def _mv(lbl: str) -> Optional[float]:
         row = glob.get(lbl)
         if not row:
@@ -272,44 +370,55 @@ def compute_day_context(
                 score += 0.5
                 notes.append(f"{inv_lbl} {mv_v:+.2f}% tailwind")
 
-    # 3) FII / DII 5-day flow
-    fc = fii_ctx if fii_ctx is not None else read_fii_dii_context()
-    if fc.get("bias") == "CALL":
+    # 3) FII / DII 5-day flow (real NSE/NSDL rows only)
+    fc = fii_ctx if fii_ctx is not None else read_fii_dii_context(validated=is_val)
+    fc_lean = fc.get("bias") if is_val else (fc.get("raw_bias") or fc.get("bias"))
+    if fc_lean == "CALL":
         score += 0.75
         notes.append(f"5d Inst +₹{fc.get('net_5d_cr', 0):,.0f}Cr")
-    elif fc.get("bias") == "PUT":
+    elif fc_lean == "PUT":
         score -= 0.75
         notes.append(f"5d Inst ₹{fc.get('net_5d_cr', 0):,.0f}Cr")
 
-    # 4) India VIX regime & size scaling
+    # 4) India VIX regime (sizing stays 1.0x until day-context weights are validated on history)
     vix = float(vix_level) if vix_level is not None and vix_level > 0 else 14.0
     if vix >= 22.0:
         vix_regime = "HIGH_VOL"
-        size_mult = 0.65
-        notes.append(f"VIX {vix:.1f} high (size 0.65x)")
+        raw_mult = 0.65
+        notes.append(f"VIX {vix:.1f} high")
     elif vix <= 11.5:
         vix_regime = "LOW_VOL"
-        size_mult = 0.85
+        raw_mult = 0.85
     else:
         vix_regime = "NORMAL"
-        size_mult = 1.0
-    size_mult = round(min(size_mult, float(fc.get("size_mult", 1.0))), 2)
-
-    bias = "CALL" if score >= 1.0 else "PUT" if score <= -1.0 else "NEUTRAL"
+        raw_mult = 1.0
+    raw_mult = round(min(raw_mult, float(fc.get("raw_size_mult", fc.get("size_mult", 1.0)))), 2)
+    raw_bias = "CALL" if score >= 1.0 else "PUT" if score <= -1.0 else "NEUTRAL"
+    eff_bias = raw_bias if is_val else "NEUTRAL"
+    eff_mult = raw_mult if is_val else 1.0
     return {
         "score": round(score, 2),
-        "bias": bias,
+        "raw_bias": raw_bias,
+        "bias": eff_bias,
         "vix": round(vix, 2),
         "vix_regime": vix_regime,
-        "size_mult": size_mult,
+        "raw_size_mult": raw_mult,
+        "size_mult": eff_mult,
+        "validated": is_val,
+        "information_only": not is_val,
+        "gap_pct": round(gap_pct, 2) if gap_pct is not None else None,
+        "gift_gap_pct": round(gap_pct, 2) if gap_pct is not None else None,
+        "gap_source": gap_source,
+        "fii_rows": int(fc.get("rows", 0)),
         "fii_5d_cr": fc.get("fii_5d_cr", 0.0),
         "dii_5d_cr": fc.get("dii_5d_cr", 0.0),
+        "fii_raw_bias": fc_lean or "NEUTRAL",
         "notes": notes[:4],
-        "summary": " · ".join(notes[:3]) if notes else f"Neutral macro cues · VIX {vix:.1f}",
+        "summary": (" · ".join(notes[:3]) if notes else f"Neutral macro cues · VIX {vix:.1f}"),
     }
 
 
-# ---------------------------------------------------------------- 5. Room-to-Target (#13) & Session/DTE (#14)
+# ---------------------------------------------------------------- 5. Room-to-Target (#9, #10) & Session/DTE (#9, #14)
 def check_room_to_target(
     side: str,
     price: float,
@@ -318,17 +427,25 @@ def check_room_to_target(
     bars_1m: Optional[List[Dict[str, Any]]] = None,
     chain_pub: Optional[Dict[str, Any]] = None,
     prev_day_hl: Optional[Tuple[Optional[float], Optional[float]]] = None,
+    target_pts: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Item #13: Block entry if an established structural obstacle (Day H/L rejection, Prev-Day H/L,
-    Opening Range H/L, Session VWAP, or Max-OI Call/Put Wall) sits within 1R (`stop_pts`) ahead of entry."""
+    """Item #10: Measure room to BOTH the trail-arm point and the setup target (not just 1R), because a structural
+    level between 1R and the target still caps profit."""
     if price <= 0 or stop_pts <= 0:
-        return {"ok": True, "obstacles": [], "nearest_pts": None, "detail": "room clear"}
+        return {"ok": True, "obstacles": [], "nearest_pts": None, "required_pts": 0.0, "detail": "room clear"}
 
     r = reading or {}
     oc = chain_pub or {}
     b1 = bars_1m or []
     one_r = float(stop_pts)
-    min_gap = max(2.5, 0.18 * one_r)  # Levels closer than ~2.5p are being actively tested/broken right now
+    atr_pts = float(r.get("atr_pts") or max(4.0, 0.5 * one_r))
+    cost_pts = float(r.get("live_cost_pts") or r.get("cost_pts") or 2.0)
+    delta = max(0.25, float(r.get("delta") or 0.5))
+    be_buf = cost_pts / delta + 0.5
+    trail_arm_pts = max(one_r, 1.0 * atr_pts, be_buf + 0.4 * atr_pts)
+    tgt_p = float(target_pts) if target_pts is not None else float((r.get("setup") or {}).get("target_pts") or 0.0)
+    req_room = max(trail_arm_pts, tgt_p) if tgt_p > 0 else trail_arm_pts
+    min_gap = max(2.5, 0.18 * one_r)  # Levels closer than ~2.5p are being actively broken right now
     obstacles: List[Tuple[str, float, float]] = []
 
     def _check_ahead(label: str, lvl: Optional[float], min_dist: float = min_gap) -> None:
@@ -336,27 +453,37 @@ def check_room_to_target(
             return
         lv = float(lvl)
         dist = (lv - price) if side == "CALL" else (price - lv)
-        if min_dist < dist < one_r:
+        if min_dist < dist < req_room:
             obstacles.append((label, round(lv, 1), round(dist, 1)))
 
-    # 1) Session VWAP & Opening Range
-    _check_ahead("Session VWAP", r.get("vwap"))
+    # 1) Session VWAP (outside mean-reverting RANGE), Opening Range (up to trail-arm), & OI Walls (up to target)
+    reg_now = str(r.get("regime") or "UP")
+    if reg_now != "RANGE":
+        _check_ahead("Session VWAP", r.get("vwap"))
+    def _check_or(label: str, lvl: Optional[float]) -> None:
+        if lvl is None or not np.isfinite(float(lvl)):
+            return
+        lv = float(lvl)
+        dist = (lv - price) if side == "CALL" else (price - lv)
+        if min_gap < dist < trail_arm_pts:
+            obstacles.append((label, round(lv, 1), round(dist, 1)))
+
     if side == "CALL":
-        _check_ahead("Opening Range High", r.get("orh"))
+        _check_or("Opening Range High", r.get("orh"))
         if not oc.get("cached"):
             _check_ahead("Max Call-OI Wall", oc.get("call_wall"))
     else:
-        _check_ahead("Opening Range Low", r.get("orl"))
+        _check_or("Opening Range Low", r.get("orl"))
         if not oc.get("cached"):
             _check_ahead("Max Put-OI Wall", oc.get("put_wall"))
 
-    # 2) Established Day High / Day Low (only after 15+ session bars when peak/trough formed >=5 bars ago)
-    if len(b1) >= 15:
-        prior_bars = b1[:-5]
-        if side == "CALL":
+    # 2) Established Day High / Day Low range boundary (in non-trending regimes when peak/trough formed >=10 bars ago)
+    if len(b1) >= 20:
+        prior_bars = b1[:-10]
+        if side == "CALL" and reg_now != "UP":
             d_hi = max(float(x["h"]) for x in prior_bars if "h" in x)
             _check_ahead("Day High", d_hi, min_dist=max(4.0, 0.25 * one_r))
-        else:
+        elif side == "PUT" and reg_now != "DOWN":
             d_lo = min(float(x["l"]) for x in prior_bars if "l" in x)
             _check_ahead("Day Low", d_lo, min_dist=max(4.0, 0.25 * one_r))
 
@@ -371,17 +498,28 @@ def check_room_to_target(
     obstacles.sort(key=lambda x: x[2])
     if obstacles:
         nm, lv, ds = obstacles[0]
+        zone = (
+            f"< 1R ({one_r:.1f}p)"
+            if ds < one_r
+            else f"< trail-arm ({trail_arm_pts:.1f}p)"
+            if ds < trail_arm_pts
+            else f"between 1R & target ({req_room:.1f}p)"
+        )
         return {
             "ok": False,
             "obstacles": [{"name": x[0], "level": x[1], "dist_pts": x[2]} for x in obstacles],
             "nearest_pts": ds,
-            "detail": f"{nm} {lv:,.0f} sits {ds:.1f}p ahead (< 1R = {one_r:.1f}p)",
+            "required_pts": round(req_room, 1),
+            "trail_arm_pts": round(trail_arm_pts, 1),
+            "detail": f"{nm} {lv:,.0f} sits {ds:.1f}p ahead ({zone})",
         }
     return {
         "ok": True,
         "obstacles": [],
         "nearest_pts": None,
-        "detail": f"Clear ≥ 1R ({one_r:.1f}p) ahead for {side}",
+        "required_pts": round(req_room, 1),
+        "trail_arm_pts": round(trail_arm_pts, 1),
+        "detail": f"Clear ≥ {req_room:.1f}p (trail-arm/target) ahead for {side}",
     }
 
 
@@ -389,13 +527,17 @@ def check_session_and_expiry_window(
     now: datetime,
     hold_min: int,
     chain_pub: Optional[Dict[str, Any]] = None,
+    tf_min: int = 1,
 ) -> Dict[str, Any]:
-    """Item #14: Verify enough regular-session minutes remain before 15:25 IST square-off for the planned hold
-    and enough DTE / non-decaying expiry structure."""
+    """Item #14: Verify enough regular-session minutes remain before 15:25 IST square-off for the setup
+    and block unrolled 0-DTE afternoon pin/theta traps."""
     reasons: List[str] = []
     close_cutoff = datetime.combine(now.date(), dtime(15, 25), IST)
     mins_left = (close_cutoff - now).total_seconds() / 60.0
-    req_mins = max(5, int(round(0.8 * max(5, hold_min))))
+    if int(tf_min) > 1:
+        req_mins = max(15, 2 * int(tf_min))
+    else:
+        req_mins = max(5, int(round(0.8 * max(5, hold_min))))
     if dtime(9, 15) <= now.time() <= dtime(15, 30) and mins_left < req_mins:
         reasons.append(f"only {max(0, int(mins_left))}m left before 15:25 square-off (setup needs {req_mins}m)")
 
@@ -410,7 +552,9 @@ def check_session_and_expiry_window(
                 break
             except ValueError:
                 continue
-    if dte_days is not None and dte_days == 0 and not oc.get("expiry_rolled_0dte") and now.time() >= dtime(14, 0):
+    if (dte_days is not None and dte_days == 0 and not oc.get("expiry_rolled_0dte") and now.time() >= dtime(14, 0)) or (
+        bool(oc.get("expiry_today")) and not oc.get("expiry_rolled_0dte") and now.time() >= dtime(14, 0)
+    ):
         reasons.append("0-DTE contract after 14:00 IST — roll to next expiry required")
 
     return {
@@ -424,7 +568,129 @@ def check_session_and_expiry_window(
     }
 
 
-# ---------------------------------------------------------------- 6. Ordered 6-Stage Pipeline (#12, #51) & Decision (#48)
+def historical_backtest_gate_masks(
+    d: pd.DataFrame,
+    ex: pd.DataFrame,
+    is_expiry: np.ndarray,
+    tf_min: int = 1,
+    cost_pts: float = 2.0,
+    delta: float = 0.5,
+) -> Dict[str, Any]:
+    """Item #9: Vectorized Room-to-Target, Macro/0-DTE Event, and Session/Expiry gates for `s1_train`
+    so backtest selection & holdout evaluate the EXACT same gate rules as live trading."""
+    from .governance import nse_holiday_dates
+    from .signals import load_events
+
+    idx = d.index
+    n = len(idx)
+    if not n:
+        empty_b = np.zeros(0, dtype=bool)
+        return {
+            "base_ok": empty_b,
+            "base_gate_ok": empty_b,
+            "session_ok": lambda _h: empty_b,
+            "room_masks": lambda _tx, _ts: (empty_b, empty_b),
+        }
+
+    c = ex["close"].to_numpy(float)
+    h = d["High"].to_numpy(float)
+    lo = d["Low"].to_numpy(float)
+    atr = ex["atr"].to_numpy(float)
+    vwap = ex["avg"].to_numpy(float)
+    orh = ex["orh"].to_numpy(float)
+    orl = ex["orl"].to_numpy(float)
+    tmin = ex["tmin"].to_numpy(float)
+    day = ex["day"].to_numpy()
+    dates = np.asarray(idx.date)
+
+    # 1) Weekend, scheduled macro event (`events.csv`), & 0-DTE >= 14:00 IST gate
+    hols = nse_holiday_dates()
+    weekday_ok = np.array([dt_v.weekday() < 5 for dt_v in dates], dtype=bool)
+    not_0dte_late = ~((np.asarray(is_expiry, float) > 0.5) & (tmin >= 285.0))  # 14:00 IST = 285m after 09:15
+    ev_ok = np.ones(n, dtype=bool)
+    try:
+        idx_ns = idx.asi8
+        lead_ns = int(15 * 60 * 1e9)
+        for st_dt, en_dt, _ in load_events(hols):
+            s_ns = int(pd.Timestamp(st_dt).value) - lead_ns
+            e_ns = int(pd.Timestamp(en_dt).value)
+            i0 = int(np.searchsorted(idx_ns, s_ns, side="left"))
+            i1 = int(np.searchsorted(idx_ns, e_ns, side="right"))
+            if i1 > i0:
+                ev_ok[i0:i1] = False
+    except Exception:
+        pass
+    base_gate_ok = weekday_ok & not_0dte_late & ev_ok
+
+    # Precompute per-day yesterday High/Low & established Day High/Low (>=15 bars into session, lagged 5 bars)
+    newday = np.r_[True, day[1:] != day[:-1]]
+    starts = np.where(newday)[0]
+    ends = np.r_[starts[1:], n]
+    day_idx = np.cumsum(newday) - 1
+    dh_d = np.maximum.reduceat(h, starts)
+    dl_d = np.minimum.reduceat(lo, starts)
+    pdh = np.r_[np.nan, dh_d[:-1]][day_idx]
+    pdl = np.r_[np.nan, dl_d[:-1]][day_idx]
+
+    est_dhi = np.full(n, np.nan)
+    est_dlo = np.full(n, np.nan)
+    reg_arr = ex["regime"].to_numpy()
+    for s0, s1 in zip(starts, ends):
+        m_len = s1 - s0
+        if m_len > 20:
+            acc_h = np.maximum.accumulate(h[s0:s1])
+            acc_l = np.minimum.accumulate(lo[s0:s1])
+            est_dhi[s0 + 20 : s1] = acc_h[10 : m_len - 10]
+            est_dlo[s0 + 20 : s1] = acc_l[10 : m_len - 10]
+    not_up_reg = reg_arr != "UP"
+    not_dn_reg = reg_arr != "DOWN"
+    not_range_reg = reg_arr != "RANGE"
+
+    be_buf = float(cost_pts) / max(float(delta), 0.25) + 0.5
+    mins_to_sq = 370.0 - (tmin + float(max(0, tf_min - 1)))
+
+    def _session_ok(hold_bars: int) -> np.ndarray:
+        if tf_min > 1:
+            req_m = float(max(15, 2 * tf_min))
+        else:
+            req_m = float(max(5, int(round(0.8 * max(5, hold_bars)))))
+        return base_gate_ok & (mins_to_sq >= req_m)
+
+    def _room_masks(tx: float, ts: float) -> Tuple[np.ndarray, np.ndarray]:
+        one_r = float(ts) * atr
+        trail_arm = np.maximum(one_r, np.maximum(1.0 * atr, be_buf + 0.4 * atr))
+        req_room = np.maximum(trail_arm, float(tx) * atr)
+        min_gap = np.maximum(2.5, 0.18 * one_r)
+        min_day_gap = np.maximum(4.0, 0.25 * one_r)
+
+        def _obs_c(lvl: np.ndarray, mg: np.ndarray, cap: np.ndarray = req_room) -> np.ndarray:
+            with np.errstate(invalid="ignore"):
+                dist = lvl - c
+                return np.isfinite(lvl) & (dist > mg) & (dist < cap)
+
+        def _obs_p(lvl: np.ndarray, mg: np.ndarray, cap: np.ndarray = req_room) -> np.ndarray:
+            with np.errstate(invalid="ignore"):
+                dist = c - lvl
+                return np.isfinite(lvl) & (dist > mg) & (dist < cap)
+
+        blk_c = (
+            (_obs_c(vwap, min_gap) & not_range_reg)
+            | _obs_c(orh, min_gap, trail_arm)
+            | _obs_c(pdh, min_gap)
+            | (_obs_c(est_dhi, min_day_gap) & not_up_reg)
+        )
+        blk_p = (
+            (_obs_p(vwap, min_gap) & not_range_reg)
+            | _obs_p(orl, min_gap, trail_arm)
+            | _obs_p(pdl, min_gap)
+            | (_obs_p(est_dlo, min_day_gap) & not_dn_reg)
+        )
+        return ~blk_c, ~blk_p
+
+    return {"base_ok": base_gate_ok, "base_gate_ok": base_gate_ok, "session_ok": _session_ok, "room_masks": _room_masks}
+
+
+# ---------------------------------------------------------------- 6. Ordered 6-Stage Pipeline (#12, #51) & Decision (#23, #48)
 def evaluate_six_stage_pipeline(
     reading: Optional[Dict[str, Any]],
     day_ctx: Dict[str, Any],
@@ -448,20 +714,23 @@ def evaluate_six_stage_pipeline(
     thr_need = r.get("thr", 0.0)
     both_blk = bool(r.get("both_blocked"))
     ww_blk = bool(s_best.get("blocked_wrong_way"))
-    ev_margin = float(r.get("ev_margin", 0.0))
+    ev_margin = float(r.get("ev_margin_live", r.get("ev_margin", 0.0)))
+    tf_lbl = str(r.get("tf") or "15m")
 
-    # Stage 1: Day Context & Macro Calendar
+    # Stage 1: Day Context (labeled Information Only until validated!) & Macro Calendar
     st1_ok = bool(event_g.get("ok", True))
+    info_tag = " [Info only · unvalidated]" if day_ctx.get("information_only", True) else ""
+    shown_bias = day_ctx.get("raw_bias", day_ctx.get("bias", "NEUTRAL"))
     st1_sum = (
         "; ".join(event_g.get("reasons") or [])
         if not st1_ok
-        else f"{day_ctx.get('bias', 'NEUTRAL')} bias ({day_ctx.get('score', 0):+.1f}) · {day_ctx.get('summary', '')}"
+        else f"{shown_bias} cue ({day_ctx.get('score', 0):+.1f}){info_tag} · {day_ctx.get('summary', '')}"
     )
 
-    # Stage 2: Side Selection (CALL vs PUT EV + Theta/Gamma + Side Margin + Wrong-Way Guard)
+    # Stage 2: Side Selection (CALL vs PUT EV + Live Greeks + Side Margin + Wrong-Way Guard)
     st2_ok = bool(r and not both_blk and not ww_blk and float(ev_now) >= float(thr_need) and ev_margin >= 0.25)
     if not r:
-        st2_sum = "Calibrating 1-minute model…"
+        st2_sum = f"Calibrating {tf_lbl} model…"
     elif both_blk:
         st2_sum = "Both CALL & PUT blocked against regime/VWAP — WAIT"
     elif ww_blk:
@@ -484,17 +753,17 @@ def evaluate_six_stage_pipeline(
         + (" · Flow/OI aligned" if st3_ok else " · Waiting confirmation")
     )
 
-    # Stage 4: Room to Profit & Session/Expiry Window
+    # Stage 4: Room to Profit (trail-arm & target) & Session/Expiry Window
     sess_ok = bool(tg.get("session_ok", True))
     st4_ok = bool(sess_ok and room_g.get("ok", True) and time_g.get("ok", True))
     if not sess_ok:
         st4_sum = "Market closed (active 09:20–15:10 IST)"
     elif not room_g.get("ok", True):
-        st4_sum = str(room_g.get("detail") or "Obstacle < 1R ahead")
+        st4_sum = str(room_g.get("detail") or "Obstacle ahead before target")
     elif not time_g.get("ok", True):
         st4_sum = str(time_g.get("detail") or "Insufficient time/DTE")
     else:
-        st4_sum = f"{room_g.get('detail', 'Clear ≥ 1R')} · {time_g.get('mins_to_squareoff', '—')}m left"
+        st4_sum = f"{room_g.get('detail', 'Room clear')} · {time_g.get('mins_to_squareoff', '—')}m left"
 
     # Stage 5: Risk & Size
     rk_ok = bool((gate_map.get("risk_budget") or {}).get("ok", True))
@@ -540,14 +809,16 @@ def build_backend_decision_summary(
     room_g: Dict[str, Any],
     event_g: Dict[str, Any],
 ) -> Dict[str, str]:
-    """Item #48: Backend-authoritative plain-language `state`, `reason`, and `trigger` for DecisionBar."""
+    """Items #23 & #48: Backend-authoritative plain-language `state`, `reason`, and `trigger` for DecisionBar.
+    Never invents arbitrary ATR levels (`0.35*ATR`) or flow percentages (`sellers > 65%`)."""
     if not model_ok:
         return {
             "state": "WAIT",
-            "reason": "Calibrating 1-minute model on session history…",
-            "trigger": "Completes automatically once walk-forward calibration finishes.",
+            "reason": "Calibrating decision-bar model on session history…",
+            "trigger": "",
         }
     r = reading or {}
+    tf_lbl = str(r.get("tf") or "15m")
     sig = str(r.get("signal") or "WAIT")
     state = sig if (not drift_shadow and sig in ("BUY CALL", "BUY PUT")) else "WAIT"
     best = str(r.get("best") or "CALL")
@@ -556,7 +827,6 @@ def build_backend_decision_summary(
     regime = str(r.get("regime") or "RANGE")
     px = float(r.get("price") or 0.0)
     vwap = float(r.get("vwap") or px)
-    atr = max(4.0, float(r.get("atr_pts") or 10.0))
 
     if position:
         lock_txt = f"trail stop locked at {position.get('stop')}" if position.get("trailed") else f"initial stop at {position.get('stop')}"
@@ -570,51 +840,50 @@ def build_backend_decision_summary(
 
     if not market_open:
         ev_part = (
-            f" · Last bar ({r.get('bar', '15:29')}) leaned {best} ({ev_now:+.2f} pts vs {thr_need:+.2f} needed)"
+            f" · Last {tf_lbl} bar ({r.get('bar', '15:15')}) leaned {best} ({ev_now:+.2f} pts vs {thr_need:+.2f} needed)"
             if r
             else ""
         )
-        trig = (
-            f"Next session 09:15 IST · CALL above {round(vwap + 0.4 * atr):,.0f} (buyers > 60%) or PUT below {round(vwap - 0.4 * atr):,.0f} (sellers > 60%)."
-            if vwap > 0
-            else "Next NSE session opens 09:15 IST (scalp window 09:20–15:10 IST)."
-        )
-        return {"state": "WAIT", "reason": f"Market closed{ev_part}.", "trigger": trig}
+        return {
+            "state": "WAIT",
+            "reason": f"Market closed{ev_part}.",
+            "trigger": "Next NSE scalp window opens 09:20–15:10 IST.",
+        }
 
     if state != "WAIT":
         return {
             "state": state,
             "reason": f"Market {regime.lower()}, {best} expected profit {ev_now:+.2f} pts clears {thr_need:+.2f} pts hurdle"
-            + ("." if edge_proven else " (Shadow mode until holdout gate clears)."),
-            "trigger": f"Invalidates if spot crosses VWAP {vwap:,.0f} or option bid-ask spread widens."
+            + ("." if edge_proven else " (Shadow mode until forward-test gate clears)."),
+            "trigger": f"Invalidates if spot crosses session VWAP {vwap:,.0f} or live option spread widens."
             if edge_proven
-            else "Recorded in Shadow Telemetry (needs ≥100 holdout trades & 95% DSR for live sizing).",
+            else "Recorded in Shadow Telemetry (needs ≥100 forward trades, DSR ≥ 0.95 & 95% CI > 0 for live sizing).",
         }
+
+    if not r:
+        return {"state": "WAIT", "reason": f"Waiting for first confirmed {tf_lbl} session bar.", "trigger": ""}
 
     reg_phrase = "Market down" if regime == "DOWN" else "Market up" if regime == "UP" else f"Market {regime.lower()}"
     if not event_g.get("ok", True) and event_g.get("reasons"):
         reason = f"{reg_phrase} — {event_g['reasons'][0]}."
+        trigger = "Resumes once scheduled macro/expiry no-trade window ends."
     elif r.get("both_blocked"):
         reason = f"{reg_phrase}, but price vs VWAP/EMA conflicts with regime — both sides blocked."
-    elif not room_g.get("ok", True):
-        reason = f"{reg_phrase} — {room_g.get('detail')}."
-    elif ev_now < thr_need:
-        reason = f"{reg_phrase}, but {best} expected profit {ev_now:+.2f} pts is below {thr_need:+.2f} pts needed after costs."
-    elif r.get("why"):
-        reason = f"{reg_phrase} — {r['why'][0]}."
-    else:
-        reason = f"{reg_phrase} — waiting for confirmed candle setup."
-
-    if not room_g.get("ok", True) and room_g.get("obstacles"):
+        trigger = f"Needs {tf_lbl} close aligned with session VWAP ({vwap:,.0f}) and EMA20/50 trend."
+    elif not room_g.get("ok", True) and room_g.get("obstacles"):
         obs0 = room_g["obstacles"][0]
         verb = "clear above" if best == "CALL" else "break below"
+        reason = f"{reg_phrase} — {room_g.get('detail')}."
         trigger = f"Needs Nifty to {verb} {obs0['name']} ({obs0['level']:,.0f}) with live EV ≥ {thr_need:+.2f} pts."
-    elif best == "PUT" or regime == "DOWN":
-        lvl = round(min(px, vwap) - 0.35 * atr)
-        trigger = f"Needs price below {lvl:,.0f} with sellers > 60% & live EV ≥ {thr_need:+.2f} pts."
+    elif ev_now < thr_need:
+        reason = f"{reg_phrase}, but {best} expected profit {ev_now:+.2f} pts is below {thr_need:+.2f} pts needed after costs."
+        trigger = f"Needs confirmed {tf_lbl} close with {best} live EV ≥ {thr_need:+.2f} pts and side margin ≥ +0.25 pts."
+    elif r.get("why"):
+        reason = f"{reg_phrase} — {r['why'][0]}."
+        trigger = f"Needs all entry gates green on next confirmed {tf_lbl} bar (live EV ≥ {thr_need:+.2f} pts)."
     else:
-        lvl = round(max(px, vwap) + 0.35 * atr)
-        trigger = f"Needs price above {lvl:,.0f} with buyers > 60% & live EV ≥ {thr_need:+.2f} pts."
+        reason = f"{reg_phrase} — waiting for confirmed {tf_lbl} candle setup."
+        trigger = ""
     return {"state": "WAIT", "reason": reason, "trigger": trigger}
 
 
@@ -701,22 +970,28 @@ def build_engine_pipeline_bundle(
         else {"ok": True, "obstacles": [], "detail": "Calibrating…"}
     )
     tm_g = (active_R or {}).get("time_gate") or check_session_and_expiry_window(
-        now, int(((active_R or {}).get("setup") or {}).get("hold", 15)), chain_pub=oc
+        now,
+        int(((active_R or {}).get("setup") or {}).get("hold", 15)),
+        chain_pub=oc,
+        tf_min=int((engine.M or {}).get("tf_min", 15)),
     )
     pipeline = evaluate_six_stage_pipeline(
         active_R, day_ctx, ev_g, rm_g, tm_g, ticket_gates, pos_ui, trail_on=engine.paper.trail
     )
+    spec_freeze = get_spec_freeze_status(engine.M, trades_df, now=now)
+    eff_edge = bool(((engine.M or {}).get("gate") or {}).get("ok")) or bool(
+        (spec_freeze.get("forward_gate") or {}).get("ok")
+    )
     decision = build_backend_decision_summary(
         is_open_sess,
         bool((engine.M or {}).get("ok")),
-        bool(((engine.M or {}).get("gate") or {}).get("ok")),
+        eff_edge,
         bool((engine.drift.last_eval or {}).get("shadow_active")),
         active_R,
         pos_ui,
         rm_g,
         ev_g,
     )
-    spec_freeze = get_spec_freeze_status(engine.M, trades_df, now=now)
     return {"decision": decision, "pipeline": pipeline, "day_context": day_ctx, "spec_freeze": spec_freeze}
 
 
@@ -811,7 +1086,7 @@ def s1_benchmark_timeframes(
         "rows": rows,
     }
     try:
-        tf_out = _cfg.BASE_DIR / "scalp_tf_benchmark.json"
+        tf_out = getattr(_cfg, "S1_TF_BENCHMARK_FILE", _cfg.BASE_DIR / "scalp_tf_benchmark.json")
         tf_out.parent.mkdir(parents=True, exist_ok=True)
         tf_out.write_text(json.dumps(out, indent=2))
     except Exception as exc:
@@ -840,26 +1115,75 @@ def s1_benchmark_text(rep: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-# ---------------------------------------------------------------- 8. Spec Freeze & 200-Trade Forward Tracker (#1, #5, #45, #64)
-def freeze_scalp_spec(
-    M: Optional[Dict[str, Any]] = None,
+# ---------------------------------------------------------------- 8. Spec Freeze & 200-Trade Forward Tracker (#2, #4, #5, #6, #7)
+class SpecFrozenError(RuntimeError):
+    """Raised when `--retrain` or specification edits are attempted while the scalp spec is frozen."""
+
+
+def _spec_freeze_path(path: Optional[Path] = None) -> Path:
+    return path if path is not None else S1_SPEC_FREEZE_FILE
+
+
+def is_spec_frozen(path: Optional[Path] = None) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    target = _spec_freeze_path(path)
+    if not target.exists():
+        return False, None
+    try:
+        meta = json.loads(target.read_text())
+    except Exception:
+        return False, None
+    return bool(isinstance(meta, dict) and meta.get("frozen") is True), meta
+
+
+def enforce_spec_freeze_guard(
+    force_retrain: bool = False,
+    path: Optional[Path] = None,
+    current_spec_id: Optional[str] = None,
+) -> None:
+    """Item #4: Refuse `--retrain` and refuse model-spec edits while frozen unless explicitly unfrozen first."""
+    frozen, meta = is_spec_frozen(path=path)
+    if not frozen or not meta:
+        return
+    cur_spec = str(current_spec_id or s1_spec_hash())
+    exp_spec = str(meta.get("spec_id") or "")
+    if exp_spec and cur_spec != exp_spec:
+        raise SpecFrozenError(
+            f"Scalp spec is FROZEN (spec_id={exp_spec} since {meta.get('frozen_since')}), but active code has "
+            f"spec_id={cur_spec}. Revert spec edits or run 'python nifty50_bot.py scalp --unfreeze' "
+            f"(unfreezing resets the 200-trade forward-test counter)."
+        )
+    if force_retrain:
+        raise SpecFrozenError(
+            f"Scalp spec is FROZEN ({meta.get('version')} · {exp_spec} since {meta.get('frozen_since')}). "
+            f"--retrain is blocked while frozen. Run 'python nifty50_bot.py scalp --unfreeze' first "
+            f"(unfreezing resets the forward-test counter)."
+        )
+
+
+def unfreeze_scalp_spec(
+    reason: str = "manual unfreeze",
     path: Optional[Path] = None,
     now: Optional[datetime] = None,
-    target_trades: int = 200,
 ) -> Dict[str, Any]:
-    """Freeze the active scalper specification (`spec_id`, `version`, `config_id`, `frozen_since`)
-    so forward paper/shadow trades accumulate cleanly without holdout re-tuning."""
+    """Item #4: Explicitly unfreeze the scalper specification and reset the forward-test counter."""
     now_dt = now or datetime.now(IST)
-    target = path or (_cfg.BASE_DIR / "scalp_spec_freeze.json")
+    target = _spec_freeze_path(path)
+    prev: Dict[str, Any] = {}
+    if target.exists():
+        try:
+            prev = json.loads(target.read_text()) or {}
+        except Exception:
+            prev = {}
+    now_s = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    reset_n = int(prev.get("reset_count") or prev.get("unfreeze_count") or 0) + 1
     payload = {
-        "frozen": True,
-        "spec_id": s1_spec_hash(),
-        "version": (M or {}).get("version", S1_VERSION),
-        "config_id": s1_config_fingerprint(M) if M and M.get("ok") else f"{S1_VERSION}-frozen",
-        "frozen_since": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
-        "frozen_date": str(now_dt.date()),
-        "target_trades": int(target_trades),
-        "target_weeks": 6,
+        **prev,
+        "frozen": False,
+        "unfrozen_at": now_s,
+        "unfreeze_reason": str(reason or "manual unfreeze"),
+        "forward_reset_at": now_s,
+        "reset_count": reset_n,
+        "unfreeze_count": reset_n,
     }
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
@@ -868,17 +1192,127 @@ def freeze_scalp_spec(
     return payload
 
 
+def freeze_scalp_spec(
+    M: Optional[Dict[str, Any]] = None,
+    path: Optional[Path] = None,
+    now: Optional[datetime] = None,
+    target_trades: int = 200,
+    require_clean_git: bool = False,
+) -> Dict[str, Any]:
+    """Freeze the active scalper specification (`spec_id`, `tf`, `version`, `config_id`, `git_commit`, `frozen_since`)
+    so forward paper/shadow trades accumulate cleanly on new days without holdout re-tuning."""
+    import subprocess
+
+    from .governance import git_head_commit
+
+    if require_clean_git:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=normal"],
+            cwd=str(_cfg.ROOT_DIR),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        dirty = [
+            ln for ln in (proc.stdout or "").splitlines()
+            if ln.strip() and not ln[3:].startswith("data/")
+        ]
+        if dirty:
+            raise SpecFrozenError(
+                f"Cannot freeze spec with {len(dirty)} uncommitted file(s) ({dirty[0].strip()}). Commit all code changes first."
+            )
+
+    now_dt = now or datetime.now(IST)
+    target = _spec_freeze_path(path)
+    prev: Dict[str, Any] = {}
+    if target.exists():
+        try:
+            prev = json.loads(target.read_text()) or {}
+        except Exception:
+            prev = {}
+    now_s = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    reset_at = str(prev.get("forward_reset_at") or "")
+    since_s = max(now_s, reset_at) if reset_at else now_s
+    payload = {
+        "frozen": True,
+        "spec_id": s1_spec_hash(),
+        "tf": str((M or {}).get("tf") or "15m"),
+        "version": (M or {}).get("version", S1_VERSION),
+        "config_id": s1_config_fingerprint(M) if M and M.get("ok") else f"{S1_VERSION}-frozen",
+        "git_commit": git_head_commit(),
+        "frozen_since": since_s,
+        "frozen_date": since_s[:10],
+        "holdout_last_date": str((M or {}).get("last") or ""),
+        "target_trades": int(target_trades),
+        "go_live_min_trades": 100,
+        "go_live_min_dsr": 0.95,
+        "target_weeks": 6,
+        "reset_count": int(prev.get("reset_count") or 0),
+    }
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2))
+    os.replace(tmp, target)
+    return payload
+
+
+def _forward_go_live_metrics(non_prac: pd.DataFrame, min_trades: int = 100, min_dsr: float = 0.95) -> Dict[str, Any]:
+    """Item #7: Strict go-live gate evaluated ONLY on post-freeze forward trades (100+ trades, DSR >= 0.95, 95% CI > 0)."""
+    from .governance import s1_overfit_metrics
+
+    n_tr = int(len(non_prac))
+    if n_tr == 0 or "option_pts" not in non_prac.columns:
+        return {
+            "ok": False,
+            "trades": 0,
+            "min_trades": min_trades,
+            "dsr_prob": 0.0,
+            "min_dsr_prob": min_dsr,
+            "ci95_pts": [0.0, 0.0],
+            "why": f"0/{min_trades} post-freeze forward trades collected",
+        }
+    pts = pd.to_numeric(non_prac["option_pts"], errors="coerce").fillna(0.0).to_numpy(float)
+    d_arr = np.array([str(x)[:10] for x in non_prac["entry_time"].astype(str)])
+    tr_mat = np.column_stack([np.arange(n_tr, dtype=float), np.ones(n_tr, dtype=float), pts])
+    ov = s1_overfit_metrics(tr_mat, d_arr, [{"trial": 1}], extra_trials=0)
+    dsr = float(ov.get("dsr_prob") or 0.0)
+    ci = list(ov.get("holdout_ci95_pts") or [0.0, 0.0])
+    ok = bool(n_tr >= min_trades and float(np.mean(pts)) > 0.0 and dsr >= min_dsr and float(ci[0]) > 0.0)
+    if ok:
+        why = f"Forward edge proven: {n_tr} trades, {float(np.mean(pts)):+.2f}p/tr, DSR {dsr:.3f}, 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]p"
+    elif n_tr < min_trades:
+        why = f"Collecting forward trades: {n_tr}/{min_trades} (avg {float(np.mean(pts)):+.2f}p, DSR {dsr:.3f})"
+    elif float(ci[0]) <= 0.0:
+        why = f"Forward 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]p includes zero"
+    else:
+        why = f"Forward DSR {dsr:.3f} < {min_dsr:.2f} requirement"
+    return {
+        "ok": ok,
+        "trades": n_tr,
+        "min_trades": min_trades,
+        "avg_pts": round(float(np.mean(pts)), 2),
+        "dsr_prob": dsr,
+        "min_dsr_prob": min_dsr,
+        "ci95_pts": ci,
+        "why": why,
+    }
+
+
 def get_spec_freeze_status(
     M: Optional[Dict[str, Any]],
     trades_df: Optional[pd.DataFrame],
     path: Optional[Path] = None,
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """Return current spec-freeze metadata and forward-test trade progress toward the 200-trade milestone."""
+    """Items #4-#7: Return current spec-freeze metadata, forward-test trade progress toward the 200-trade milestone,
+    breakdown by side/regime/exit_reason, and strict 100-trade / 0.95-DSR / CI>0 forward go-live gate."""
+    from .scalp_v4 import scalp_trade_breakdown
+
     now_dt = now or datetime.now(IST)
-    target = path or (_cfg.BASE_DIR / "scalp_spec_freeze.json")
+    target = _spec_freeze_path(path)
     cur_spec = s1_spec_hash()
     cur_ver = (M or {}).get("version", S1_VERSION)
+    cur_tf = str((M or {}).get("tf") or "15m")
     cur_cfg = s1_config_fingerprint(M) if M and M.get("ok") else ""
 
     meta: Optional[Dict[str, Any]] = None
@@ -887,14 +1321,39 @@ def get_spec_freeze_status(
             meta = json.loads(target.read_text())
         except Exception:
             meta = None
-    if not meta:
-        # Auto-initialize freeze stamp for the current spec version if not yet recorded
-        meta = freeze_scalp_spec(M, path=target, now=now_dt)
+
+    if not meta or not meta.get("frozen"):
+        target_n = max(1, int((meta or {}).get("target_trades", 200)))
+        return {
+            "frozen": False,
+            "spec_matches": True,
+            "spec_id": cur_spec,
+            "tf": cur_tf,
+            "version": cur_ver,
+            "config_id": cur_cfg,
+            "frozen_since": str((meta or {}).get("unfrozen_at") or ""),
+            "frozen_date": "",
+            "days_elapsed": 0,
+            "target_trades": target_n,
+            "forward_trades": 0,
+            "forward_exec_trades": 0,
+            "forward_calls": 0,
+            "forward_puts": 0,
+            "forward_net_rs": 0.0,
+            "progress_pct": 0.0,
+            "ready_for_review": False,
+            "reset_count": int((meta or {}).get("reset_count") or 0),
+            "forward_breakdown": scalp_trade_breakdown(pd.DataFrame(), target_review_trades=target_n),
+            "forward_gate": _forward_go_live_metrics(pd.DataFrame()),
+        }
 
     frozen_since = str(meta.get("frozen_since") or now_dt.strftime("%Y-%m-%d 00:00:00"))
     frozen_date = str(meta.get("frozen_date") or frozen_since[:10])
     target_n = max(1, int(meta.get("target_trades", 200)))
+    min_live_n = max(1, int(meta.get("go_live_min_trades", 100)))
+    min_live_dsr = float(meta.get("go_live_min_dsr", 0.95))
     spec_matches = str(meta.get("spec_id") or "") == cur_spec
+    hold_last = str(meta.get("holdout_last_date") or "")
 
     fwd_exec = 0
     fwd_all = 0
@@ -902,25 +1361,29 @@ def get_spec_freeze_status(
     fwd_puts = 0
     fwd_net_rs = 0.0
     days_elapsed = 0
+    non_prac = pd.DataFrame()
     try:
         days_elapsed = max(0, (now_dt.date() - date.fromisoformat(frozen_date[:10])).days)
     except Exception:
         days_elapsed = 0
 
-    if trades_df is not None and len(trades_df) and "entry_time" in trades_df.columns:
+    if spec_matches and trades_df is not None and len(trades_df) and "entry_time" in trades_df.columns:
         v_col = (
             pd.to_numeric(trades_df["valid"], errors="coerce").fillna(1).astype(int) == 1
             if "valid" in trades_df.columns
             else pd.Series(True, index=trades_df.index)
         )
-        since_m = trades_df["entry_time"].astype(str) >= frozen_since
+        et_str = trades_df["entry_time"].astype(str)
+        since_m = et_str >= frozen_since
+        # Item #5: Only trades on new days strictly after the historical holdout end date count
+        new_day_m = (et_str.str[:10] > hold_last) if hold_last else pd.Series(True, index=trades_df.index)
         if "config_id" in trades_df.columns and meta.get("version"):
             ver_prefix = str(meta["version"])
             cfg_col = trades_df["config_id"].fillna("").astype(str)
             ver_m = (cfg_col == "") | cfg_col.str.startswith(ver_prefix)
         else:
             ver_m = pd.Series(True, index=trades_df.index)
-        fwd = trades_df[v_col & since_m & ver_m]
+        fwd = trades_df[v_col & since_m & new_day_m & ver_m]
         if len(fwd):
             non_prac = fwd[fwd["kind"].isin(["signal", "manual", "shadow"])] if "kind" in fwd.columns else fwd
             exec_only = fwd[fwd["kind"].isin(["signal", "manual"])] if "kind" in fwd.columns else fwd
@@ -936,9 +1399,11 @@ def get_spec_freeze_status(
     return {
         "frozen": bool(meta.get("frozen", True) and spec_matches),
         "spec_matches": spec_matches,
-        "spec_id": cur_spec,
+        "spec_id": str(meta.get("spec_id") or cur_spec),
+        "tf": str(meta.get("tf") or cur_tf),
         "version": cur_ver,
         "config_id": cur_cfg or str(meta.get("config_id") or ""),
+        "git_commit": str(meta.get("git_commit") or ""),
         "frozen_since": frozen_since,
         "frozen_date": frozen_date,
         "days_elapsed": days_elapsed,
@@ -950,6 +1415,9 @@ def get_spec_freeze_status(
         "forward_net_rs": fwd_net_rs,
         "progress_pct": pct,
         "ready_for_review": fwd_all >= target_n,
+        "reset_count": int(meta.get("reset_count") or 0),
+        "forward_breakdown": scalp_trade_breakdown(non_prac, target_review_trades=target_n),
+        "forward_gate": _forward_go_live_metrics(non_prac, min_trades=min_live_n, min_dsr=min_live_dsr),
     }
 
 
@@ -1207,9 +1675,12 @@ def angel_nfo_futures_quote(
 
 
 __all__ = [
+    "FII_HISTORY_COLS",
     "S1_SPEC_FREEZE_FILE",
     "S1_TF_BENCHMARK_FILE",
     "SECTOR_BASKETS",
+    "SpecFrozenError",
+    "VALID_FII_SOURCES",
     "angel_nfo_futures_quote",
     "angel_nfo_option_chain",
     "build_backend_decision_summary",
@@ -1220,15 +1691,20 @@ __all__ = [
     "check_session_and_expiry_window",
     "compute_day_context",
     "compute_sector_breadth",
+    "enforce_spec_freeze_guard",
     "ensure_fii_dii_history",
     "evaluate_six_stage_pipeline",
     "freeze_scalp_spec",
     "generate_eod_trade_review",
     "generate_premarket_briefing",
     "get_spec_freeze_status",
+    "historical_backtest_gate_masks",
     "is_nse_trading_session",
+    "is_spec_frozen",
     "read_fii_dii_context",
     "s1_benchmark_text",
     "s1_benchmark_timeframes",
     "s1_resample_ohlcv",
+    "unfreeze_scalp_spec",
+    "validate_day_context_weights",
 ]

@@ -33,7 +33,7 @@ export function DecisionBar({ D, R, C, P, M, edgeProven, gates }: DecisionBarPro
   const regime = activeR?.regime || "RANGE";
 
   // 1) Plain-language reason (authoritative from backend `D.decision`, with instant boot fallback)
-  let plainReason = backendDec?.reason || "Calibrating 1-minute model on session history…";
+  let plainReason = backendDec?.reason || "Calibrating 15-minute model on session history…";
   if (!backendDec) {
     if (P) {
       const lockTxt = P.trailed ? `trail stop locked at ${P.stop}` : `initial stop at ${P.stop}`;
@@ -41,12 +41,12 @@ export function DecisionBar({ D, R, C, P, M, edgeProven, gates }: DecisionBarPro
     } else if (!D?.open) {
       const evPart =
         evNow !== null
-          ? ` · Last bar (${activeR?.bar || "15:29"}) leaned ${bestSide} (${fmtSgn(evNow, 2)} pts vs ${fmtSgn(thrNeed, 2)} needed)`
+          ? ` · Last bar (${activeR?.bar || "15:15"}) leaned ${bestSide} (${fmtSgn(evNow, 2)} pts vs ${fmtSgn(thrNeed, 2)} needed)`
           : "";
       plainReason = `Market closed${evPart}.`;
     } else if (rawSig !== "WAIT" && activeR) {
       plainReason = `Market ${regime.toLowerCase()}, ${bestSide} expected profit ${fmtSgn(evNow, 2)} pts clears ${fmtSgn(thrNeed, 2)} pts hurdle${
-        edgeProven ? "." : " (Shadow mode until holdout gate clears)."
+        edgeProven ? "." : " (Shadow mode until forward-test gate clears)."
       }`;
     } else if (activeR) {
       const regPhrase =
@@ -63,39 +63,8 @@ export function DecisionBar({ D, R, C, P, M, edgeProven, gates }: DecisionBarPro
     }
   }
 
-  // 2) Plain-language "What would change it" trigger (authoritative from backend `D.decision`)
-  let triggerText = backendDec?.trigger || "Waiting for live market session (09:20–15:10 IST).";
-  if (!backendDec) {
-    if (P) {
-      const revCount = P.reversal?.flipped_count ?? 0;
-      const revNeed = P.reversal?.needed ?? 2;
-      triggerText = `Exits on target ${P.target}, trail stop ${P.stop}, or ${revNeed - revCount} more reversal signal(s) (${revCount}/${revNeed} flipped).`;
-    } else if (!D?.open) {
-      const basePx = activeR?.vwap || activeR?.price;
-      const atr = activeR?.atr_pts || 10;
-      if (basePx) {
-        const callLvl = Math.round(basePx + 0.4 * atr).toLocaleString("en-IN");
-        const putLvl = Math.round(basePx - 0.4 * atr).toLocaleString("en-IN");
-        triggerText = `Next session 09:15 IST · CALL above ${callLvl} (buyers > 60%) or PUT below ${putLvl} (sellers > 60%).`;
-      } else {
-        triggerText = "Next NSE session opens 09:15 IST (scalp window 09:20–15:10 IST).";
-      }
-    } else if (rawSig !== "WAIT") {
-      triggerText = edgeProven
-        ? `Signal active — invalidates if spot crosses VWAP ${activeR?.vwap ?? "—"} or spread widens.`
-        : "Recorded in Shadow Telemetry (needs ≥100 holdout trades & 95% DSR for auto live sizing).";
-    } else if (activeR) {
-      const refVwap = activeR.vwap ?? activeR.price;
-      const atr = Math.max(4, activeR.atr_pts || 10);
-      if (bestSide === "PUT" || regime === "DOWN") {
-        const trigLvl = Math.round(Math.min(activeR.price, refVwap) - 0.35 * atr).toLocaleString("en-IN");
-        triggerText = `Needs price below ${trigLvl} with sellers > 65% & live EV ≥ ${fmtSgn(thrNeed, 2)} pts.`;
-      } else {
-        const trigLvl = Math.round(Math.max(activeR.price, refVwap) + 0.35 * atr).toLocaleString("en-IN");
-        triggerText = `Needs price above ${trigLvl} with buyers > 60% & live EV ≥ ${fmtSgn(thrNeed, 2)} pts.`;
-      }
-    }
-  }
+  // 2) Point 23: Never invent fallback triggers ("sellers > 65%", 0.35*ATR levels); show "No trigger available" if backend sends none.
+  const triggerText = backendDec?.trigger?.trim() ? backendDec.trigger : "No trigger available";
 
   return (
     <section className={`decision-bar ${stateCls}`} data-testid="decision-bar">

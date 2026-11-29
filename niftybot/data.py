@@ -245,10 +245,10 @@ class DataFeed:
             return None
 
     def fii_dii(self) -> dict | None:
-        """Latest FII and DII cash-market net (INR crore), saved to a history file."""
+        """Latest FII and DII cash-market net (INR crore) from real NSE `/api/fiidiiTradeReact`, saved with `source='nse'`."""
         try:
             rows = self.nse_json("/api/fiidiiTradeReact")
-            out = {}
+            out: dict = {"source": "nse"}
             for r in rows:
                 cat = str(r.get("category", "")).upper()
                 net = float(str(r.get("netValue", "0")).replace(",", ""))
@@ -264,15 +264,40 @@ class DataFeed:
             self.mark("NSE FII/DII", False, err=e)
             return None
         self.mark("NSE FII/DII", True, out.get("date"))
-        hist = pd.read_csv(FII_HISTORY) if FII_HISTORY.exists() else \
-            pd.DataFrame(columns=["date", "fii", "dii"])
-        if out["date"] not in hist["date"].astype(str).values:
-            hist = pd.concat([hist, pd.DataFrame([out])], ignore_index=True)
-            hist.to_csv(FII_HISTORY, index=False)
+        cols = ["date", "fii", "dii", "source"]
+        if FII_HISTORY.exists():
+            hist = pd.read_csv(FII_HISTORY)
+            if "source" not in hist.columns:
+                hist["source"] = "nse"
+            hist = hist[hist["source"].astype(str).str.lower().isin(["nse", "nsdl"])].reindex(columns=cols)
+        else:
+            hist = pd.DataFrame(columns=cols)
+        if str(out["date"]) not in hist["date"].astype(str).values:
+            row_df = pd.DataFrame([{"date": out["date"], "fii": out["fii"], "dii": out["dii"], "source": "nse"}])
+            hist = pd.concat([hist, row_df], ignore_index=True)
+            hist[cols].to_csv(FII_HISTORY, index=False)
         out["fii_5d"] = float(hist["fii"].tail(5).sum()) if len(hist) >= 3 else None
         out["fii_20d"] = float(hist["fii"].tail(20).sum()) if len(hist) >= 10 else None
         out["days_in_history"] = len(hist)
         return out
+
+    def gift_nifty(self, prev_close: float | None = None) -> dict | None:
+        """Fetch live GIFT Nifty / near-month Nifty futures quote for pre-open implied gap calculation."""
+        try:
+            js = self.nse_json("/api/marketStatus")
+            for st in (js or {}).get("marketState") or []:
+                mkt = str(st.get("market") or "").upper()
+                idx_nm = str(st.get("index") or "").upper()
+                if "GIFT" in mkt or "GIFT" in idx_nm:
+                    px = float(str(st.get("last") or 0).replace(",", ""))
+                    if px > 0:
+                        ref = prev_close or float(str(st.get("previousClose") or 0).replace(",", "")) or None
+                        gap = round((px / ref - 1.0) * 100.0, 2) if ref and ref > 0 else None
+                        self.mark("GIFT Nifty", True, px)
+                        return {"price": round(px, 2), "prev_close": ref, "gap_pct": gap, "source": "NSE GIFT Nifty"}
+        except Exception as exc:
+            log.debug("NSE marketStatus GIFT Nifty unavailable: %s", exc)
+        return None
 
     def fii_index_futures_long_pct(self) -> tuple[float, date] | None:
         """FII long % in index futures (NSE participant-wise open interest)."""

@@ -99,11 +99,13 @@ def main():
     vt.add_argument("--minutes", type=int, choices=[1, 5], default=5,
                     help="1 = minute-by-minute money flow (needs history-volume --minutes 1)")
     sub.add_parser("flow-test", help="does the recorded live money flow predict the next 1 / 30 minutes?")
-    sc = sub.add_parser("scalp", help="1-minute / 5-minute / 15-minute scalp model: honest test report and reading")
-    sc.add_argument("--retrain", action="store_true", help="train again even if the saved model is current")
-    sc.add_argument("--tf", choices=["1m", "5m", "15m"], default="1m", help="decision-bar timeframe (1m, 5m, 15m)")
+    sc = sub.add_parser("scalp", help="15-minute (default) / 5-minute / 1-minute scalp model: honest test report and reading")
+    sc.add_argument("--retrain", action="store_true", help="train again (refused while spec is frozen unless --unfreeze)")
+    sc.add_argument("--tf", choices=["1m", "5m", "15m"], default="15m", help="decision-bar timeframe (default: 15m)")
     sc.add_argument("--compare-tf", action="store_true", help="benchmark 1m vs 5m vs 15m decision bars against option costs")
     sc.add_argument("--freeze", action="store_true", help="freeze active scalp specification for 200-trade forward test")
+    sc.add_argument("--unfreeze", type=str, default=None, metavar="REASON",
+                    help="explicitly unfreeze scalp spec and reset forward-test trade counter")
     db = sub.add_parser("dashboard", help="FastAPI + React 4-Workspace Terminal: http://127.0.0.1:8050")
     db.add_argument("--host", default="127.0.0.1")
     db.add_argument("--port", type=int, default=8050)
@@ -298,16 +300,24 @@ def main():
               if R.get("ok") else "MONEY-FLOW TEST: " + R["reason"])
 
     elif args.cmd == "scalp":
-        from .scalp import s1_cost_pts, s1_history, s1_train
+        from .scalp import S1_DEFAULT_TF, s1_cost_pts, s1_history, s1_train
         from .scalp_pipeline import (
+            SpecFrozenError,
             ensure_fii_dii_history,
             freeze_scalp_spec,
             s1_benchmark_text,
             s1_benchmark_timeframes,
             s1_resample_ohlcv,
+            unfreeze_scalp_spec,
         )
 
         ensure_fii_dii_history()
+        if getattr(args, "unfreeze", None):
+            uf = unfreeze_scalp_spec(reason=str(args.unfreeze))
+            print(
+                f"SPEC UNFROZEN (reset #{uf['unfreeze_count']}): forward-test counter reset at {uf['unfrozen_at']} "
+                f"({uf['unfreeze_reason']})."
+            )
         if getattr(args, "compare_tf", False):
             d_n = s1_history(YF["nifty"])
             d_b = s1_history(YF["banknifty"])
@@ -316,19 +326,22 @@ def main():
                 sys.exit("No 1-minute Nifty history found — run: python nifty50_bot.py history-1m")
             rep = s1_benchmark_timeframes(d_n, d_b, d_v, cost=s1_cost_pts(), progress=lambda m: print("  " + m))
             print(s1_benchmark_text(rep))
-        elif getattr(args, "tf", "1m") != "1m":
+        elif getattr(args, "tf", S1_DEFAULT_TF) != S1_DEFAULT_TF:
             tf_min = int(args.tf.rstrip("m"))
-            print(f"Training & auditing {args.tf} decision-bar scalp model on 5-year history...")
-            d_n = s1_resample_ohlcv(s1_history(YF["nifty"]), tf_min)
-            d_b = s1_resample_ohlcv(s1_history(YF["banknifty"]), tf_min)
-            d_v = s1_resample_ohlcv(s1_history(YF["vix"]), tf_min)
+            print(f"Training & auditing {args.tf} research scalp model on 5-year history...")
+            d_n = s1_resample_ohlcv(s1_history(YF["nifty"]), tf_min) if tf_min > 1 else s1_history(YF["nifty"])
+            d_b = s1_resample_ohlcv(s1_history(YF["banknifty"]), tf_min) if tf_min > 1 else s1_history(YF["banknifty"])
+            d_v = s1_resample_ohlcv(s1_history(YF["vix"]), tf_min) if tf_min > 1 else s1_history(YF["vix"])
             if d_n is None or not len(d_n):
                 sys.exit("No 1-minute Nifty history found — run: python nifty50_bot.py history-1m")
-            M_tf = s1_train(d_n, d_b, d_v, cost=s1_cost_pts(), progress=lambda m: print("  " + m))
+            M_tf = s1_train(d_n, d_b, d_v, cost=s1_cost_pts(), rules={"tf_min": tf_min}, progress=lambda m: print("  " + m))
             print(s1_text(M_tf).replace("SCALP 1-MIN", f"SCALP {args.tf.upper()}"))
         else:
-            print("Training / loading the 1-minute scalp model (first run on 5 years takes a few minutes)...")
-            M = s1_get_model(args.retrain, progress=lambda m: print("  " + m))
+            print(f"Loading / training the {S1_DEFAULT_TF} scalp model...")
+            try:
+                M = s1_get_model(args.retrain, progress=lambda m: print("  " + m), tf=S1_DEFAULT_TF)
+            except SpecFrozenError as exc:
+                sys.exit(f"BLOCKED BY SPEC FREEZE: {exc}")
             R = None
             if M.get("ok"):
                 eng = ScalpEngine(DataFeed())
@@ -337,11 +350,22 @@ def main():
                 now = datetime.now(IST)
                 fr = eng.frames(now, forming=False)
                 if fr["nifty"] is not None and len(fr["nifty"]):
-                    R = s1_reading(M, fr["nifty"].tail(375 * 4), fr["bank"], fr["vix"], now)
+                    tf_m = int(M.get("tf_min", 15))
+                    d_r = s1_resample_ohlcv(fr["nifty"], tf_m) if tf_m > 1 else fr["nifty"]
+                    b_r = s1_resample_ohlcv(fr["bank"], tf_m) if tf_m > 1 else fr["bank"]
+                    v_r = s1_resample_ohlcv(fr["vix"], tf_m) if tf_m > 1 else fr["vix"]
+                    if d_r is not None and len(d_r):
+                        R = s1_reading(M, d_r.tail(900), b_r, v_r, now)
             print(s1_text(M, R))
             if getattr(args, "freeze", False) and M.get("ok"):
-                fz = freeze_scalp_spec(M)
-                print(f"\nSPEC FROZEN: {fz['version']} ({fz['spec_id']}) at {fz['frozen_since']} -> target {fz['target_trades']} forward trades.")
+                try:
+                    fz = freeze_scalp_spec(M, require_clean_git=True)
+                except ValueError as exc_fz:
+                    sys.exit(f"FREEZE REFUSED: {exc_fz}")
+                print(
+                    f"\nSPEC FROZEN: {fz['version']} ({fz['tf']} · {fz['spec_id']} · commit {fz['git_commit']}) "
+                    f"at {fz['frozen_since']} -> target {fz['target_trades']} forward trades."
+                )
 
     elif args.cmd == "dashboard":
         from .api_server import run_fastapi_server
@@ -525,6 +549,11 @@ def main():
         if args.live and args.auto:
             sys.exit("Auto-start is for paper trading only. Start live mode by hand.")
         if args.live:
+            from .worker_service import verify_live_worker_authorization
+            try:
+                verify_live_worker_authorization(live=True, auto=args.auto)
+            except PermissionError as exc_live:
+                sys.exit(str(exc_live))
             ans = input("LIVE mode places real orders with real money. Type YES to continue: ")
             if ans.strip() != "YES":
                 sys.exit("Aborted.")

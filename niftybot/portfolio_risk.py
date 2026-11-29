@@ -27,7 +27,6 @@ from .governance import (
     BLOCKED_COLS,
     PROD_SCALP_CONFIG,
     S1_BLOCKED_FILE,
-    S1_OPEN_POS_FILE,
     RiskLockTimeoutError,
     active_risk_reservations,
     cross_process_risk_lock,
@@ -187,7 +186,7 @@ class SharedRiskBudget:
                             if "rs" in mt.columns and mt["rs"].notna().any():
                                 mt_rs_col = pd.to_numeric(mt["rs"], errors="coerce").fillna(0.0)
                             else:
-                                mt_lots = pd.to_numeric(mt.get("lots", 1), errors="coerce").fillna(1.0)
+                                mt_lots = pd.to_numeric(mt["lots"], errors="coerce").fillna(1.0) if "lots" in mt.columns else 1.0
                                 mt_rs_col = pd.to_numeric(mt["est_option_pts"], errors="coerce").fillna(0.0) * mt_lots * lot
                             all_time_realised_rs += float(mt_rs_col.sum())
                             ts_col = "closed" if "closed" in mt.columns else "exit_time"
@@ -214,16 +213,14 @@ class SharedRiskBudget:
                 "unrealised_rs": 0.0,
             }
 
-            # 3) 1-Minute Scalper books (execution: signal & manual | non-execution: practice & shadow)
-            from . import scalp as _sc
+            # 3) Scalper books strictly from SQLite ExecDB (Point 20: signal & manual | practice & shadow)
             from .scalp_engine import ScalpPaper
             t_df = pd.DataFrame(columns=ScalpPaper.COLS)
-            if _sc.S1_TRADES_FILE.exists():
-                try:
-                    t_df = ScalpPaper.trades(strict=True)
-                except Exception as e:
-                    log.error("S1_TRADES_FILE unreadable for risk budget: %s", e)
-                    ledger_errors.append(f"scalp_paper_trades unreadable ({e})")
+            try:
+                t_df = ScalpPaper.trades(strict=True)
+            except Exception as e:
+                log.error("SQLite scalp_trades unreadable for risk budget: %s", e)
+                ledger_errors.append(f"scalp_trades unreadable ({e})")
             if len(t_df):
                 valid_mask = pd.to_numeric(t_df.get("valid", 1), errors="coerce").fillna(1).astype(int) == 1
                 exec_all = t_df[t_df["kind"].isin(["signal", "manual"]) & valid_mask]
@@ -236,13 +233,12 @@ class SharedRiskBudget:
             if scalp_engine and scalp_engine.paper:
                 p_open = scalp_engine.paper.pos
             else:
-                if S1_OPEN_POS_FILE.exists():
-                    try:
-                        disk_open, disk_unreal = s1_read_open_pos(day=day)
-                        stale_open_scalp = bool(disk_open and disk_open.get("stale_open_pos"))
-                    except Exception as e:
-                        log.error("S1_OPEN_POS_FILE unreadable: %s", e)
-                        ledger_errors.append(f"scalp_open_pos unreadable ({e})")
+                try:
+                    disk_open, disk_unreal = s1_read_open_pos(day=day, strict=True)
+                    stale_open_scalp = bool(disk_open and disk_open.get("stale_open_pos"))
+                except Exception as e:
+                    log.error("SQLite scalp_open_pos unreadable: %s", e)
+                    ledger_errors.append(f"scalp_open_pos unreadable ({e})")
                 p_open = disk_open
             if p_open and int(p_open.get("valid", 1)) == 0:
                 p_open = None
@@ -334,6 +330,8 @@ class SharedRiskBudget:
                 "reserved_value_rs": round(res_val, 0),
                 "all_time_realised_rs": round(all_time_realised_rs, 0),
                 "portfolio_equity_rs": round(cap + all_time_realised_rs + unreal_exec, 0),
+                "change_vs_capital_rs": round(all_time_realised_rs + unreal_exec, 0),
+                "change_vs_day_open_rs": round(realised_exec + unreal_exec, 0),
                 "realised_today_rs": round(realised_exec, 0),
                 "unrealised_rs": round(unreal_exec, 0),
                 "net_today_rs": round(realised_exec + min(0.0, unreal_exec), 0),

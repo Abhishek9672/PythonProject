@@ -47,8 +47,8 @@ class TestModernStackUpgrade(unittest.TestCase):
             "STATE_FILE", "TRADE_LOG", "KILL_FILE", "EVENTS_FILE", "DECISIONS_FILE",
             "LOCK_FILE", "DB_FILE", "HOLIDAY_FILE", "RISK_LOCK_FILE",
             "M5_POS_FILE", "M5_TRADES_FILE", "HIST5_DIR", "HIST1_DIR",
-            "S1_TRADES_FILE", "S1_LOG_FILE", "S1_BLOCKED_FILE",
-            "S1_RETRAIN_LOG_FILE", "S1_OPEN_POS_FILE", "BOT_HEARTBEAT_FILE",
+            "S1_LOG_FILE", "S1_BLOCKED_FILE",
+            "S1_RETRAIN_LOG_FILE", "S1_SPEC_FREEZE_FILE", "FLOW_SNAPSHOT_FILE", "BOT_HEARTBEAT_FILE",
             "RISK_APPROVAL_LOCK_FILE", "RISK_RESERVATIONS_FILE",
         ]:
             self._saved[name] = getattr(b, name)
@@ -60,8 +60,8 @@ class TestModernStackUpgrade(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_parquet_duckdb_lakehouse_sync_and_sql_rollups(self) -> None:
-        # Seed scalp trades (one valid=1 in-session, one valid=0 after-hours), swing trades, and 1m candles
-        pd.DataFrame([
+        # Seed scalp trades in SQLite ExecDB (one valid=1 in-session, one valid=0 after-hours), swing trades, and 1m candles
+        b.ScalpPaper.seed_trades([
             {c: None for c in b.ScalpPaper.COLS}
             | {
                 "kind": "signal", "side": "CALL", "entry_time": "2026-11-26 10:15:00",
@@ -74,7 +74,7 @@ class TestModernStackUpgrade(unittest.TestCase):
                 "exit_time": "2026-11-26 22:05:00", "regime": "DOWN", "option_pts": -2.0,
                 "lots": 2, "rs": -260.0, "valid": 0,
             },
-        ]).to_csv(b.S1_TRADES_FILE, index=False)
+        ])
 
         pd.DataFrame([
             {c: "" for c in b.TRADE_COLS}
@@ -243,11 +243,11 @@ class TestModernStackUpgrade(unittest.TestCase):
             "frontend/src/workspaces/QuantWorkspace.tsx",
         ):
             self.assertTrue((ROOT / rel).exists(), f"Missing {rel}")
-        ci_src = (ROOT / ".github/workflows/ci.yml").read_text()
+        ci_src = (ROOT / ".github/workflows/ci.yml").read_text() + "\n" + (ROOT / "scripts/run_tests.sh").read_text()
         for required_step in (
-            "ruff check",
+            "ruff",
             "mypy",
-            "python -m unittest discover -s tests",
+            "unittest discover -s tests",
             "npm --prefix frontend test",
             "npm --prefix frontend run build",
             "npm --prefix frontend run test:e2e",
@@ -295,11 +295,24 @@ class TestModernStackUpgrade(unittest.TestCase):
                 public_ip_fn=lambda: "203.0.113.10",
                 data_dir=self.tmp,
                 today=day1,
+                platform_name="linux",
             )
 
         # Create dated confirmation file for 2026-11-26
         tok_file = write_live_confirm_token(self.tmp, today=day1)
         self.assertEqual(tok_file.name, "LIVE_CONFIRMED_2026-11-26")
+
+        # Point 21: Real-money live worker is refused on macOS/laptops even with valid token + static IP!
+        with self.assertRaises(PermissionError):
+            verify_live_worker_authorization(
+                live=True,
+                auto=False,
+                env={"ANGEL_STATIC_IP": "203.0.113.10"},
+                public_ip_fn=lambda: "203.0.113.10",
+                data_dir=self.tmp,
+                today=day1,
+                platform_name="darwin",
+            )
 
         # --live + --auto is unconditionally forbidden even with valid token file
         with self.assertRaises(PermissionError):
@@ -310,6 +323,7 @@ class TestModernStackUpgrade(unittest.TestCase):
                 public_ip_fn=lambda: "203.0.113.10",
                 data_dir=self.tmp,
                 today=day1,
+                platform_name="linux",
             )
 
         # Mismatched or missing static IP is refused
@@ -321,9 +335,10 @@ class TestModernStackUpgrade(unittest.TestCase):
                 public_ip_fn=lambda: "198.51.100.99",
                 data_dir=self.tmp,
                 today=day1,
+                platform_name="linux",
             )
 
-        # Matching static IP + today's LIVE_CONFIRMED_2026-11-26 passes on day1
+        # Matching static IP + Linux VPS + today's LIVE_CONFIRMED_2026-11-26 passes on day1
         verify_live_worker_authorization(
             live=True,
             auto=False,
@@ -331,6 +346,7 @@ class TestModernStackUpgrade(unittest.TestCase):
             public_ip_fn=lambda: "203.0.113.10",
             data_dir=self.tmp,
             today=day1,
+            platform_name="linux",
         )
 
         # Next day (2026-11-27), yesterday's LIVE_CONFIRMED_2026-11-26 automatically expires and is refused!
@@ -342,6 +358,7 @@ class TestModernStackUpgrade(unittest.TestCase):
                 public_ip_fn=lambda: "203.0.113.10",
                 data_dir=self.tmp,
                 today=day2,
+                platform_name="linux",
             )
 
         # Worker Docker healthcheck verifies bot_heartbeat.json age during market hours

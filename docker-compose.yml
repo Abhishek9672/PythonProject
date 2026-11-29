@@ -39,3 +39,10 @@ services:
       timeout: 5s
       start_period: 60s
       retries: 3
+
+  niftybot-test:
+    build:
+      context: .
+      target: test
+    profiles: ["test"]
+    command: ["bash", "./scripts/run_tests.sh", "--backend"]

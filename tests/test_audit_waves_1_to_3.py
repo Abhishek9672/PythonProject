@@ -25,7 +25,7 @@ b: Any = _raw_b
 class TestAuditWavesOneToThree(Base):
     def test_wave1_train_vs_live_scoring_exact_parity_and_sparse_factor_gate(self) -> None:
         d = one_min(55, seed=14, mom=0.35)
-        M = b.s1_train(d, cost=2.0, rules=SMALL)
+        M = b.s1_train(d, cost=2.0, rules={**SMALL, "capture_fold_parity": True})
         self.assertTrue(M["ok"])
 
         # Item #16: Sparse OC/flow features (<60 recorded CSV days in temp test dir) are gated out of M["features"]
@@ -33,7 +33,39 @@ class TestAuditWavesOneToThree(Base):
             self.assertNotIn(sparse_col, M["features"])
             self.assertIn(sparse_col, M["validation"]["gated_sparse_features"])
 
-        # Item #30: Exact mathematical parity between batch `s1_score_batch` (train math) and `s1_reading` (live math)
+        # Point 15: Direct walk-forward TRAINING FOLD LOOP parity against live `s1_reading`!
+        fp = M["_fold_parity"]
+        fold_model = fp["fold_model"]
+        te_rows = fp["test_rows"]
+        self.assertGreaterEqual(len(te_rows), 10)
+        for sample_pos in (0, len(te_rows) // 2, len(te_rows) - 1):
+            bar_idx = te_rows[sample_pos]
+            sub_fold_df = d.iloc[: bar_idx + 1]
+            now_fold = sub_fold_df.index[-1].to_pydatetime()
+            R_fold = b.s1_reading(fold_model, sub_fold_df, None, None, now_fold, cost=2.0, confirmed=True)
+            self.assertAlmostEqual(
+                R_fold["sides"]["CALL"]["exp_nifty_pts"], round(float(fp["call_exp_nifty"][sample_pos]), 1), places=1
+            )
+            self.assertAlmostEqual(
+                R_fold["sides"]["PUT"]["exp_nifty_pts"], round(float(fp["put_exp_nifty"][sample_pos]), 1), places=1
+            )
+            self.assertAlmostEqual(
+                R_fold["sides"]["CALL"]["ev"], round(float(fp["call_ev"][sample_pos]), 2), places=2
+            )
+            self.assertAlmostEqual(
+                R_fold["sides"]["PUT"]["ev"], round(float(fp["put_ev"][sample_pos]), 2), places=2
+            )
+            self.assertAlmostEqual(
+                R_fold["sides"]["CALL"]["p_win"], round(float(fp["call_p_win"][sample_pos]), 3), places=3
+            )
+            self.assertAlmostEqual(
+                R_fold["sides"]["PUT"]["p_win"], round(float(fp["put_p_win"][sample_pos]), 3), places=3
+            )
+            self.assertAlmostEqual(
+                R_fold["next1"]["p_up"], round(float(fp["dir_p_up"][sample_pos]), 3), places=3
+            )
+
+        # Also keep batch `s1_score_batch` vs `s1_reading` check on fitted live model
         tail_df = d.iloc[-400:]
         F_all, ex_all = b.s1_features(tail_df)
         X_sub = F_all[M["features"]].to_numpy(float)
@@ -97,12 +129,14 @@ class TestAuditWavesOneToThree(Base):
             self.assertIn(sec, pub["sectors"])
 
     def test_wave2_room_to_target_day_context_fii_events_and_six_stage_pipeline(self) -> None:
-        # Item #13: Room-to-target blocks CALL when Call OI Wall or Yesterday High sits < 1R ahead
+        # Point 10: Room-to-target measures up to max(1R, trail_arm_pts, target_pts) — NOT just 1R!
+        # Here stop_pts=18 (1R=18p), Call Wall is 30p ahead (> 1R!), but target_pts=40p -> MUST block because 30p < 40p!
         rm_blocked = b.check_room_to_target(
             "CALL",
-            price=25088.0,
-            stop_pts=20.0,
-            reading={"vwap": 25040.0, "orh": 25060.0},
+            price=25070.0,
+            stop_pts=18.0,
+            target_pts=40.0,
+            reading={"vwap": 25040.0, "orh": 25060.0, "atr_pts": 10.0},
             chain_pub={"call_wall": 25100.0, "cached": False},
             prev_day_hl=(25200.0, 24900.0),
         )
@@ -113,7 +147,8 @@ class TestAuditWavesOneToThree(Base):
             "CALL",
             price=25050.0,
             stop_pts=18.0,
-            reading={"vwap": 25020.0, "orh": 25040.0},
+            target_pts=35.0,
+            reading={"vwap": 25020.0, "orh": 25040.0, "atr_pts": 10.0},
             chain_pub={"call_wall": 25200.0, "cached": False},
             prev_day_hl=(25250.0, 24900.0),
         )
@@ -126,23 +161,39 @@ class TestAuditWavesOneToThree(Base):
         )
         self.assertFalse(tm_blk["ok"])
 
-        # Item #34 & #33: FII/DII backfill & Day Context scoring
+        # Point 1: `ensure_fii_dii_history` deletes invented `dii == round(900 - 0.45 * fii, 2)` rows,
+        # never fabricates rows from Nifty returns, and preserves real `nse` / `nsdl` rows with `source`!
         d_hist = one_min(45, seed=9)
         b.hist5_merge("^NSEI", d_hist, folder=b.HIST1_DIR)
-        fii_path = b.ensure_fii_dii_history(min_rows=30)
+        b.FII_HISTORY.write_text(
+            "date,fii,dii\n"
+            "2026-11-18,1000.0,450.0\n"       # invented: 900 - 0.45*1000 = 450.0 -> MUST BE DELETED!
+            "20-Nov-2026,-1842.5,2410.8\n",   # real NSE row -> preserved with source='nse'
+            encoding="utf-8",
+        )
+        fii_path = b.ensure_fii_dii_history()
         self.assertTrue(fii_path.exists())
         fii_ctx = b.read_fii_dii_context(fii_path)
-        self.assertGreaterEqual(fii_ctx["rows"], 30)
+        self.assertEqual(fii_ctx["rows"], 1)  # invented row purged, zero synthetic backfill!
+        self.assertTrue(fii_ctx["information_only"])
 
+        # Point 12 & 13: Day Context uses GIFT Nifty (ignoring cash open) and stays information-only (`bias='NEUTRAL'`, `size_mult=1.0`) until validated
         day_ctx = b.compute_day_context(
             reading={"price": 25150.0},
-            bars_1m=[{"day_open": 25120.0, "prev_close": 25000.0}],
-            dash_struct={"global": [{"name": "S&P fut", "m24": 0.65}, {"name": "Nikkei", "m24": 0.80}]},
+            bars_1m=[{"day_open": 24800.0, "prev_close": 25000.0}],  # huge cash gap-down ignored!
+            dash_struct={
+                "gift_nifty": {"last": 25140.0, "gap_pct": 0.56},
+                "global": [{"name": "S&P fut", "m24": 0.65}, {"name": "Nikkei", "m24": 0.80}],
+            },
             vix_level=13.5,
-            fii_ctx={"bias": "CALL", "net_5d_cr": 4200, "fii_5d_cr": 3500, "dii_5d_cr": 700, "size_mult": 1.0},
+            fii_ctx={"bias": "CALL", "net_5d_cr": 4200, "fii_5d_cr": 3500, "dii_5d_cr": 700, "size_mult": 1.0, "rows": 4},
         )
-        self.assertEqual(day_ctx["bias"], "CALL")
-        self.assertGreater(day_ctx["score"], 1.5)
+        self.assertFalse(day_ctx["validated"])
+        self.assertTrue(day_ctx["information_only"])
+        self.assertEqual(day_ctx["bias"], "NEUTRAL")
+        self.assertEqual(day_ctx["raw_bias"], "CALL")
+        self.assertEqual(day_ctx["size_mult"], 1.0)
+        self.assertAlmostEqual(float(day_ctx["gift_gap_pct"]), 0.56, places=2)
 
         # Item #35: RBI MPC macro event window blocks scalp entry
         b.EVENTS_FILE.write_text(b.DEFAULT_EVENTS)
@@ -180,7 +231,7 @@ class TestAuditWavesOneToThree(Base):
         self.assertGreater(tfs["15m"]["median_bar_range_pts"], tfs["5m"]["median_bar_range_pts"])
         self.assertLess(tfs["15m"]["bars_needed_to_cover_cost"], tfs["1m"]["bars_needed_to_cover_cost"])
 
-        # Items #38 & #41: LLM is off ScalpEngine hot path & automated mode prefers ANTHROPIC_API_KEY + Sonnet 4.5
+        # Point 18 & 19: Default Anthropic model is `claude-sonnet-5-5` & automated runs never invoke consumer CLI
         scalp_eng_src = (ROOT / "niftybot" / "scalp_engine.py").read_text()
         self.assertNotIn("maybe_refresh_async", scalp_eng_src)
         backend, key = b.resolve_llm_backend(
@@ -188,6 +239,13 @@ class TestAuditWavesOneToThree(Base):
             claude_bin_fn=lambda _e: "/usr/local/bin/claude",
         )
         self.assertEqual((backend, key), ("anthropic_api", "sk-ant-auto"))
+        # Without ANTHROPIC_API_KEY, automated mode falls back to deterministic (NEVER consumer `claude` CLI!)
+        backend_no_key, _ = b.resolve_llm_backend(
+            env={"NIFTYBOT_LLM_BACKEND": "claude_code"},
+            claude_bin_fn=lambda _e: "/usr/local/bin/claude",
+        )
+        self.assertEqual(backend_no_key, "deterministic")
+
         captured_models: List[str] = []
 
         def fake_http(url: str, headers: Any = None, json: Any = None, timeout: float = 4.5) -> Any:
@@ -200,10 +258,46 @@ class TestAuditWavesOneToThree(Base):
         old_m = os.environ.pop("ANTHROPIC_MODEL", None)
         try:
             b.call_anthropic_analyst({"spot": 25000}, api_key="sk-test", http_post=fake_http)
-            self.assertEqual(captured_models, ["claude-sonnet-4-5-20250929"])
+            self.assertEqual(captured_models, ["claude-sonnet-5-5"])
         finally:
             if old_m is not None:
                 os.environ["ANTHROPIC_MODEL"] = old_m
+
+        # Point 11, 14 & 17: Live Greeks in `s1_option_ev`, cross-strike live option-bid exit pricing, and LLM news filter
+        ev_low_theta = float(b.s1_option_ev(15.0, 12.0, 30.0, 1.5, delta=0.52, gamma=0.004, theta_hr=-2.0, vega=8.0, iv_chg=0.2))
+        ev_high_theta = float(b.s1_option_ev(15.0, 12.0, 30.0, 1.5, delta=0.52, gamma=0.004, theta_hr=-18.0, vega=8.0, iv_chg=0.2))
+        self.assertGreater(ev_low_theta, ev_high_theta + 3.0)
+
+        # Cross-strike exit pricing: entered 25000 CE @ 140, spot rallies to 25065 so ATM shifts to 25050,
+        # yet `s1_sim_option_pnl` prices exit on 25000 CE's live bid (178.5) from `chain_pub["ladder"]`!
+        sim_bid = b.s1_sim_option_pnl(
+            {"side": "CALL", "sg": 1, "entry": 25000.0, "entry_strike": 25000, "premium": 140.0,
+             "entry_time": "2026-11-26 10:00:00", "cost": 1.4, "delta": 0.5, "spread_pts": 0.8},
+            spot_px=25065.0,
+            now=dt.datetime(2026, 11, 26, 10, 12, 0, tzinfo=IST),
+            exit_reason="target",
+            chain_pub={
+                "atm": 25050,
+                "ce_bid": 148.0,
+                "cached": False,
+                "age_s": 2.0,
+                "ladder": [
+                    {"strike": 25000, "ce_bid": 178.5, "ce_ask": 179.3, "ce_ltp": 179.0},
+                    {"strike": 25050, "ce_bid": 148.0, "ce_ask": 148.8, "ce_ltp": 148.4},
+                ],
+            },
+        )
+        self.assertEqual(sim_bid["mtm_source"], "live_option_bid")
+        self.assertGreater(sim_bid["option_pts"], 35.0)
+
+        # Keyword-only news is marked `information_only=True` and dropped from `breaking_neg` / decisions
+        kw_news = b.classify_headlines_with_llm(
+            [{"title": "Nifty crashes in massive selloff on RBI rate hike", "mood": -1, "topics": ["central bank"], "age_min": 5}],
+            api_key="",
+        )
+        ns_kw = b.news_summary(kw_news)
+        self.assertTrue(ns_kw["information_only"])
+        self.assertEqual(len(ns_kw["breaking_neg"]), 0)
 
         # Item #42: Angel One NFO option-chain & futures quote/depth adapter
         mock_inst = [
@@ -273,4 +367,16 @@ class TestAuditWavesOneToThree(Base):
         self.assertIn("spec_freeze", st_after)
         self.assertEqual(st_after["spec_freeze"]["forward_trades"], 1)
         self.assertEqual(st_after["spec_freeze"]["target_trades"], 200)
+
+        # Point 4: While frozen, `--retrain` (`force=True`) and spec edits raise `SpecFrozenError`,
+        # and explicit `unfreeze_scalp_spec` resets the forward-test counter!
+        with self.assertRaises(b.SpecFrozenError):
+            b.enforce_spec_freeze_guard(force_retrain=True, current_spec_id=fz["spec_id"])
+        with self.assertRaises(b.SpecFrozenError):
+            b.enforce_spec_freeze_guard(force_retrain=False, current_spec_id="tampered-spec")
+        uf = b.unfreeze_scalp_spec(reason="unit-test-unfreeze", now=now_tr + dt.timedelta(minutes=10))
+        self.assertFalse(uf["frozen"])
+        self.assertEqual(uf["unfreeze_count"], 1)
+        st_unfrozen = eng.state(now_tr + dt.timedelta(minutes=11))
+        self.assertEqual(st_unfrozen["spec_freeze"]["forward_trades"], 0)
         self.assertFalse((Path(ROOT) / "web" / "dashboard.html").exists())

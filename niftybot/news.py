@@ -1,15 +1,23 @@
 """News headlines and global market snapshot."""
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import time
 from datetime import datetime
+from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
+import httpx
 import numpy as np
 import pandas as pd
 
 from .config import IST
 from .data import DataFeed
+
+DEFAULT_NEWS_LLM_MODEL = "claude-sonnet-5-5"
+_LLM_NEWS_CACHE: dict[str, dict[str, Any]] = {}
 
 # ---- news headlines (live context; cannot be back-tested, so never inside the %) ----
 NEWS_FEEDS = [
@@ -135,8 +143,99 @@ def parse_rss(xml_text: str, source: str) -> list[dict]:
 _NEWS_CACHE: dict = {}
 
 
+def classify_headlines_with_llm(
+    items: list[dict[str, Any]],
+    api_key: str | None = None,
+    model: str | None = None,
+    http_post: Callable[..., Any] | None = None,
+    timeout_s: float = 5.0,
+) -> list[dict[str, Any]]:
+    """Point 17: Classify news headlines with the LLM (`claude-sonnet-5-5` via `ANTHROPIC_API_KEY`)
+    for India-market relevance (`india_relevant`) and direction (`CALL` / `PUT` / `NEUTRAL`).
+    When `ANTHROPIC_API_KEY` is unset or unreachable, headlines are marked `classification_source='keyword_info_only'`
+    and `information_only=True` so keyword tagging NEVER drives trading or blocking decisions."""
+    if not items:
+        return items
+    use_key = (api_key if api_key is not None else os.environ.get("ANTHROPIC_API_KEY") or "").strip()
+    use_model = (model or os.environ.get("ANTHROPIC_MODEL") or DEFAULT_NEWS_LLM_MODEL).strip()
+
+    uncached: list[tuple[int, str, str]] = []
+    for idx, it in enumerate(items):
+        h = hashlib.sha256(str(it.get("title") or "").strip().lower().encode()).hexdigest()[:16]
+        if h in _LLM_NEWS_CACHE and use_key:
+            c = _LLM_NEWS_CACHE[h]
+            it.update(c)
+        elif use_key and idx < 12:
+            uncached.append((idx, h, str(it.get("title") or "")))
+        else:
+            it.setdefault("classification_source", "keyword_info_only")
+            it.setdefault("india_relevant", False)
+            it.setdefault("information_only", True)
+
+    if use_key and uncached:
+        payload_list = [{"id": idx, "title": title[:180]} for idx, _, title in uncached]
+        sys_prompt = (
+            "Classify each financial headline for immediate Indian equity market (NSE Nifty 50) relevance and direction. "
+            "Output ONLY a JSON object {\"items\": [{\"id\": int, \"india_relevant\": bool, "
+            "\"side\": \"CALL\"|\"PUT\"|\"NEUTRAL\", \"high_impact\": bool}]}."
+        )
+        payload = {
+            "model": use_model,
+            "max_tokens": 500,
+            "temperature": 0.0,
+            "system": sys_prompt,
+            "messages": [{"role": "user", "content": json.dumps(payload_list)}],
+        }
+        headers = {
+            "x-api-key": use_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+        try:
+            post_fn = http_post or httpx.post
+            resp = post_fn("https://api.anthropic.com/v1/messages", headers=headers, json=payload, timeout=timeout_s)
+            resp.raise_for_status()
+            body = resp.json()
+            txt = "".join(str(b.get("text", "")) for b in (body.get("content") or []) if isinstance(b, dict)).strip()
+            s_i, e_i = txt.find("{"), txt.rfind("}")
+            parsed = json.loads(txt[s_i : e_i + 1]) if s_i >= 0 and e_i > s_i else {}
+            by_id = {int(r["id"]): r for r in (parsed.get("items") or []) if isinstance(r, dict) and "id" in r}
+            for idx, h, _ in uncached:
+                r_cls = by_id.get(idx)
+                if r_cls is not None:
+                    ind_rel = bool(r_cls.get("india_relevant", False))
+                    side_s = str(r_cls.get("side") or "NEUTRAL").upper()
+                    mood_v = 1 if (ind_rel and side_s == "CALL") else (-1 if (ind_rel and side_s == "PUT") else 0)
+                    meta = {
+                        "mood": mood_v,
+                        "side": "CALL" if mood_v > 0 else ("PUT" if mood_v < 0 else "NEUTRAL"),
+                        "india_relevant": ind_rel,
+                        "llm_high_impact": bool(r_cls.get("high_impact", False)),
+                        "classification_source": "llm",
+                        "information_only": False,
+                    }
+                    _LLM_NEWS_CACHE[h] = meta
+                    items[idx].update(meta)
+                else:
+                    items[idx].update(
+                        classification_source="keyword_info_only", india_relevant=False, information_only=True
+                    )
+        except Exception:
+            for idx, _, _ in uncached:
+                items[idx].update(
+                    classification_source="keyword_info_only", india_relevant=False, information_only=True
+                )
+
+    for it in items:
+        it.setdefault("side", {1: "CALL", -1: "PUT", 0: "NEUTRAL"}.get(int(it.get("mood", 0)), "NEUTRAL"))
+        it.setdefault("classification_source", "keyword_info_only")
+        it.setdefault("india_relevant", False)
+        it.setdefault("information_only", it.get("classification_source") != "llm")
+    return items
+
+
 def fetch_news(feeds: list = NEWS_FEEDS, max_age_h: float = 6.0, now: datetime | None = None,
-               getter=None) -> tuple[list[dict], list[str]]:
+               getter=None, llm_http_post: Callable[..., Any] | None = None) -> tuple[list[dict], list[str]]:
     """Recent headlines from all feeds (cached 5 min). Returns (items, failed feed names)."""
     import requests
     now = now or datetime.now(IST)
@@ -175,21 +274,41 @@ def fetch_news(feeds: list = NEWS_FEEDS, max_age_h: float = 6.0, now: datetime |
         if not is_market_relevant_headline(it["title"]):
             continue
         seen.add(key)
+        it = dict(it)
         it["mood"], it["topics"] = news_score(it["title"])
         it["age_min"] = max(0, int(age_h * 60))
         out.append(it)
+    classify_headlines_with_llm(out, http_post=llm_http_post)
     return out, failed
 
 
 def news_summary(items: list[dict], breaking_min: int = 30) -> dict:
-    hi = [i for i in items if i["topics"]]
-    recent_hi = [i for i in hi if i["age_min"] <= breaking_min]
-    moods = [i["mood"] for i in items]
+    """Point 17: Summarize headlines while separating LLM-verified India-market items from keyword info-only items.
+    Decision-affecting `breaking_neg` / `breaking_pos` ONLY include LLM-classified India-relevant items."""
+    llm_items = [
+        i for i in items
+        if i.get("classification_source") == "llm" and bool(i.get("india_relevant")) and not i.get("information_only")
+    ]
+    hi_display = [i for i in items if i.get("topics") or i.get("llm_high_impact")]
+    hi_decision = [i for i in llm_items if i.get("topics") or i.get("llm_high_impact")]
+    recent_hi_decision = [i for i in hi_decision if i["age_min"] <= breaking_min]
+    moods = [i["mood"] for i in (llm_items if llm_items else items)]
     mood = float(np.mean(moods)) if moods else 0.0
-    return {"n": len(items), "mood": mood, "pos": moods.count(1), "neg": moods.count(-1), "all": items,
-            "high_impact": hi, "breaking": recent_hi,
-            "breaking_neg": [i for i in recent_hi if i["mood"] < 0],
-            "breaking_pos": [i for i in recent_hi if i["mood"] > 0]}
+    return {
+        "n": len(items),
+        "llm_classified_count": len(llm_items),
+        "information_only": len(llm_items) == 0,
+        "mood": mood,
+        "pos": sum(1 for i in llm_items if i["mood"] == 1),
+        "neg": sum(1 for i in llm_items if i["mood"] == -1),
+        "display_pos": [i["mood"] for i in items].count(1),
+        "display_neg": [i["mood"] for i in items].count(-1),
+        "all": items,
+        "high_impact": hi_display,
+        "breaking": recent_hi_decision,
+        "breaking_neg": [i for i in recent_hi_decision if i["mood"] < 0],
+        "breaking_pos": [i for i in recent_hi_decision if i["mood"] > 0],
+    }
 
 
 def news_lines(ns: dict, failed: list[str], top: int = 6) -> list[str]:

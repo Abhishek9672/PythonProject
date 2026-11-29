@@ -173,13 +173,13 @@ class TestAuditFixes1To15(Base):
 
         today_s = str(b.today_ist())
         # Scalper loses Rs 1,600 today; swing loses Rs 500 today -> combined -Rs 2,100 > 2% (Rs 2,000)
-        pd.DataFrame([{
+        b.ScalpPaper.seed_trades([{
             "kind": "signal", "side": "CALL", "entry_time": f"{today_s} 10:05:00",
-            "entry": 25000.0, "target": 25040.0, "stop": 24980.0, "trail": "",
+            "entry": 25000.0, "target": 25040.0, "stop": 24980.0,
             "exit_time": f"{today_s} 10:12:00", "exit": 24975.0, "reason": "stop",
             "nifty_pts": -25.0, "option_pts": -24.6, "rs": -1600.0, "regime": "UP", "ev": 1.2,
             "lots": 1, "premium": 150.0,
-        }]).to_csv(b.S1_TRADES_FILE, index=False)
+        }])
 
         bot = b.Bot()
         bot.state.realised_today = -500.0
@@ -188,7 +188,7 @@ class TestAuditFixes1To15(Base):
         self.assertTrue(any("Daily loss limit" in r for r in appr.reasons), appr.reasons)
 
         # Reset daily P&L, open an active scalper position with Rs 4,200 risk -> swing Rs 1,000 risk exceeds Rs 5,000 cap
-        b.S1_TRADES_FILE.unlink()
+        b.ScalpPaper.seed_trades([])
         bot.state.realised_today = 0.0
         eng = b.ScalpEngine(None)
         eng.paper.pos = {"kind": "signal", "side": "CALL", "risk_rs": 4200.0, "used": 15000.0}
@@ -431,7 +431,7 @@ class TestNineFollowupFixes(Base):
             d_mo += dt.timedelta(days=1)
 
         # 0 swing trades! Losses happen purely in scalper (`signal`) and `m5_advisor`
-        pd.DataFrame([
+        b.ScalpPaper.seed_trades([
             {"kind": "signal", "side": "CALL", "entry_time": f"{d_mo} 10:00:00", "entry": 25000.0,
              "target": 25040.0, "stop": 24980.0, "exit_time": f"{d_mo} 10:05:00", "exit": 24980.0,
              "reason": "stop", "nifty_pts": -20.0, "option_pts": -12.0, "rs": -3200.0, "regime": "UP",
@@ -444,7 +444,7 @@ class TestNineFollowupFixes(Base):
              "target": 24960.0, "stop": 25020.0, "exit_time": f"{today} 11:05:00", "exit": 25020.0,
              "reason": "stop", "nifty_pts": -20.0, "option_pts": -12.0, "rs": -1500.0, "regime": "DOWN",
              "ev": 0.5, "lots": 1, "premium": 150.0},
-        ]).to_csv(b.S1_TRADES_FILE, index=False)
+        ])
 
         pd.DataFrame([
             {"opened": f"{today}T11:20:00+05:30", "closed": f"{today}T11:45:00+05:30",
@@ -464,7 +464,7 @@ class TestNineFollowupFixes(Base):
         self.assertIn("Consecutive losses", failed)
 
     def test_item3_shared_risk_budget_across_processes_via_disk_ipc(self):
-        # Dashboard process opens an execution scalp -> persists to S1_OPEN_POS_FILE
+        # Dashboard process opens an execution scalp -> persists to SQLite scalp_open_pos
         eng = b.ScalpEngine(None, enforce_prod=False)
         today = b.today_ist()
         if today.weekday() >= 5:
@@ -475,17 +475,19 @@ class TestNineFollowupFixes(Base):
              "setup": {"hold": 15, "target_pts": 35.0, "stop_pts": 22.0}}
         pos = eng.paper.open(R, open_dt, premium=200.0, kind="signal")
         self.assertIsNotNone(pos)
-        self.assertTrue(b.S1_OPEN_POS_FILE.exists())
+        with b.ExecDB(b.DB_FILE) as db:
+            self.assertIsNotNone(db.fetch_scalp_open_pos())
 
-        # Isolated Bot subprocess has _ACTIVE_SCALP = None, yet sees scalp risk from S1_OPEN_POS_FILE!
+        # Isolated Bot subprocess has _ACTIVE_SCALP = None, yet sees scalp risk from SQLite scalp_open_pos!
         b._ACTIVE_SCALP = None
         exp_sub = b.RISK_BUDGET.exposure(scalp_engine=None, day=today)
         self.assertEqual(exp_sub["books"]["scalp_signal"]["open_count"], 1)
         self.assertGreater(exp_sub["open_risk_rs"], 800.0)
 
-        # Closing scalp unlinks S1_OPEN_POS_FILE immediately
+        # Closing scalp clears SQLite scalp_open_pos immediately
         eng.paper.close_now(25510.0, open_dt + dt.timedelta(minutes=3), "target")
-        self.assertFalse(b.S1_OPEN_POS_FILE.exists())
+        with b.ExecDB(b.DB_FILE) as db:
+            self.assertIsNone(db.fetch_scalp_open_pos())
         exp_after = b.RISK_BUDGET.exposure(scalp_engine=None, day=today)
         self.assertEqual(exp_after["books"]["scalp_signal"]["open_count"], 0)
 
@@ -540,9 +542,9 @@ class TestNineFollowupFixes(Base):
         # Default ScalpEngine has enforce_prod=True
         self.assertTrue(b.ScalpEngine(None).enforce_prod)
 
-        # After-hours manual trade row in CSV NEVER counts in ScalpPaper.today() or portfolio_exposure()
+        # After-hours manual trade row in SQLite NEVER counts in ScalpPaper.today() or portfolio_exposure()
         day_d = dt.date(2026, 11, 26)
-        pd.DataFrame([
+        b.ScalpPaper.seed_trades([
             {"kind": "manual", "side": "CALL", "entry_time": "2026-11-26 10:15:00", "entry": 25800.0,
              "target": 25835.0, "stop": 25782.0, "exit_time": "2026-11-26 10:20:00", "exit": 25820.0,
              "reason": "manual flatten", "nifty_pts": 20.0, "option_pts": 8.0, "rs": 520.0,
@@ -551,7 +553,7 @@ class TestNineFollowupFixes(Base):
              "target": 25835.0, "stop": 25782.0, "exit_time": "2026-11-26 22:04:36", "exit": 25800.0,
              "reason": "market closing", "nifty_pts": 0.0, "option_pts": -2.0, "rs": -260.0,
              "regime": "MANUAL", "ev": 0.0, "lots": 2, "premium": 150.0},
-        ]).to_csv(b.S1_TRADES_FILE, index=False)
+        ])
         T = b.ScalpPaper.today(day_d)
         self.assertEqual(T["manual"]["trades"], 1)
         self.assertEqual(T["manual"]["rs"], 520.0)

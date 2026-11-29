@@ -104,9 +104,13 @@ class TestMasterChecklistItems1To32(Base):
         self.assertIn("short leg", plan_bad.lower())
 
     def test_item3_item4_fail_closed_corrupt_ledger_and_cross_process_lock(self):
-        # Corrupt S1_TRADES_FILE must fail closed across BOTH RiskManager.approve() and portfolio_risk_check()
-        b.S1_TRADES_FILE.write_text("not,a,valid,scalp,csv\n1,2,3,4,abc\n")
+        # Corrupt SQLite scalp_trades ledger must fail closed across BOTH RiskManager.approve() and portfolio_risk_check()
         bot = b.Bot()
+        bot.db.con.execute(
+            "INSERT INTO scalp_trades(kind, side, entry_time, option_pts, valid) VALUES (?, ?, ?, ?, ?)",
+            ("signal", "CALL", "2026-11-26 10:00:00", "corrupt_non_numeric", 1),
+        )
+        bot.db.con.commit()
         dec = bot.risk.approve("stock", "ABC", 100.0, 5, 95.0)
         self.assertFalse(dec.ok)
         self.assertTrue(any("Cross-book" in r or "ledger" in r.lower() for r in dec.reasons), dec.reasons)
@@ -114,9 +118,17 @@ class TestMasterChecklistItems1To32(Base):
         port_chk = b.portfolio_risk_check("CALL", 800.0, 10000.0, None)
         self.assertFalse(port_chk["ok"])
         self.assertTrue(any("ledger" in r.lower() for r in port_chk["reasons"]), port_chk["reasons"])
+        bot.db.close()
+
+        # Byte-corrupt SQLite file on disk also fails closed in portfolio_risk_check()
+        b.DB_FILE.write_bytes(b"corrupt-sqlite-header-bytes")
+        port_chk_raw = b.portfolio_risk_check("CALL", 800.0, 10000.0, None)
+        self.assertFalse(port_chk_raw["ok"])
+        self.assertTrue(any("ledger" in r.lower() for r in port_chk_raw["reasons"]), port_chk_raw["reasons"])
 
         # Re-entrant cross-process lock creates lock file and supports nested acquisition without deadlock
-        b.S1_TRADES_FILE.unlink(missing_ok=True)
+        b.DB_FILE.unlink(missing_ok=True)
+        bot = b.Bot()
         with b.cross_process_risk_lock():
             with b.cross_process_risk_lock():
                 dec_ok = bot.risk.approve("stock", "ABC", 100.0, 5, 95.0)
@@ -124,7 +136,7 @@ class TestMasterChecklistItems1To32(Base):
         self.assertTrue(b.RISK_APPROVAL_LOCK_FILE.exists())
 
     def test_item5_item6_item7_item12_valid_column_net_m5_charges_and_unified_window(self):
-        # Item 6: After-hours scalp gets valid=0 written once in CSV and excluded from execution balance;
+        # Item 6: After-hours scalp gets valid=0 written once in SQLite and excluded from execution balance;
         # regular session scalp gets valid=1 and counts.
         P = b.ScalpPaper()
         R = {"signal": "BUY CALL", "shadow": False, "best": "CALL", "price": 25000.0, "cost_pts": 2.0,
@@ -137,7 +149,7 @@ class TestMasterChecklistItems1To32(Base):
         P.open(R, reg_dt, premium=180.0, kind="signal", side="CALL")
         row_ok = P.close_now(25020.0, reg_dt + dt.timedelta(minutes=2), "target")
 
-        df_s1 = pd.read_csv(b.S1_TRADES_FILE)
+        df_s1 = b.ScalpPaper.trades(strict=True)
         self.assertIn("valid", df_s1.columns)
         self.assertEqual(df_s1["valid"].astype(int).tolist(), [0, 1])
         T = b.ScalpPaper.today(dt.date(2026, 11, 26))
@@ -305,14 +317,15 @@ class TestMasterChecklistItems1To32(Base):
         self.assertEqual(arr_exp.tolist(), [1.0, 0.0])
         b.KNOWN_HOLIDAYS = None
 
-        # A5: s1_read_open_pos checks file age (~30s): stale file keeps counting open risk, zeroes out stale unrealized P&L
+        # A5: s1_read_open_pos checks SQLite ts age (~30s): stale row keeps counting open risk, zeroes out stale unrealized P&L
         day_s1 = dt.date(2026, 11, 26)
-        b.S1_OPEN_POS_FILE.write_text(json.dumps({
-            "pos": {"kind": "signal", "side": "CALL", "entry_time": "2026-11-26 10:15:00",
-                    "entry": 25000.0, "lots": 1, "used": 12000.0, "risk_rs": 1400.0, "valid": 1},
-            "unrealised_rs": 3500.0,
-            "ts": 1000.0,
-        }))
+        with b.ExecDB(b.DB_FILE) as db_op:
+            db_op.upsert_scalp_open_pos(
+                {"kind": "signal", "side": "CALL", "entry_time": "2026-11-26 10:15:00",
+                 "entry": 25000.0, "lots": 1, "used": 12000.0, "risk_rs": 1400.0, "valid": 1},
+                unrealised_rs=3500.0,
+                ts=1000.0,
+            )
         p_fresh, u_fresh = b.s1_read_open_pos(day=day_s1, now_ts=1010.0)
         self.assertEqual(u_fresh, 3500.0)
         self.assertFalse(p_fresh["stale_open_pos"])
@@ -320,7 +333,7 @@ class TestMasterChecklistItems1To32(Base):
         self.assertEqual(u_stale, 0.0)
         self.assertTrue(p_stale["stale_open_pos"])
         self.assertEqual(p_stale["risk_rs"], 1400.0)
-        b.S1_OPEN_POS_FILE.unlink(missing_ok=True)
+        b.s1_write_open_pos(None, 0.0)
 
         # A6: Watchdog updates spawned_ts when a new PID appears outside _try_respawn AND resume_bot_watchdog clears halt
         b._BOT_WATCH_STATE.update(pid=111, spawned_ts=100.0, restarts=[1, 2, 3], halted=True)
@@ -353,12 +366,12 @@ class TestPostUpgradeRound2(Base):
     def test_clear_manual_preserves_valid_losses_open_pos_and_archives_invalid_atomically(self):
         day = dt.date(2026, 11, 26)
         now = dt.datetime(2026, 11, 26, 11, 30, 0, tzinfo=b.IST)
-        # Seed S1_TRADES_FILE with:
+        # Seed SQLite scalp_trades with:
         # 1) valid=1 in-session manual loss of Rs -2,500 (breaches 2% = Rs -2,000 daily loss cap!)
         # 2) valid=0 off-hours manual test row of Rs -500
         # 3) valid=1 signal trade of Rs +300
         base_row = {c: None for c in b.ScalpPaper.COLS}
-        pd.DataFrame([
+        b.ScalpPaper.seed_trades([
             base_row | {
                 "kind": "manual", "side": "CALL", "entry_time": "2026-11-26 10:15:00",
                 "exit_time": "2026-11-26 10:20:00", "regime": "DOWN", "option_pts": -25.0,
@@ -374,7 +387,7 @@ class TestPostUpgradeRound2(Base):
                 "exit_time": "2026-11-26 09:52:00", "regime": "UP", "option_pts": 3.0,
                 "lots": 1, "rs": 300.0, "valid": 1,
             },
-        ]).to_csv(b.S1_TRADES_FILE, index=False)
+        ])
 
         eng = b.ScalpEngine(b.DataFeed(), enforce_prod=False)
         # Simulate an open manual position — clear_manual MUST NEVER drop an open position!
@@ -395,14 +408,13 @@ class TestPostUpgradeRound2(Base):
         self.assertIsNotNone(eng.paper.pos)
         self.assertEqual(eng.paper.pos["entry_time"], "2026-11-26 11:25:00")
 
-        # Valid=1 manual loss (-2500) and signal trade (+300) remain in S1_TRADES_FILE
+        # Valid=1 manual loss (-2500) and signal trade (+300) remain in SQLite scalp_trades
         kept = b.ScalpPaper.trades(strict=True)
         self.assertEqual(len(kept), 2)
         self.assertEqual(sorted(kept["rs"].tolist()), [-2500.0, 300.0])
 
-        # Off-hours valid=0 row was moved to S1_ARCHIVE_FILE, not deleted silently
-        self.assertTrue(b.S1_ARCHIVE_FILE.exists())
-        arch = pd.read_csv(b.S1_ARCHIVE_FILE)
+        # Off-hours valid=0 row was moved to SQLite scalp_trades_archive, not deleted silently
+        arch = b.ScalpPaper.archived_trades()
         self.assertEqual(len(arch), 1)
         self.assertEqual(float(arch.iloc[0]["rs"]), -500.0)
         self.assertEqual(int(arch.iloc[0]["valid"]), 0)
@@ -455,13 +467,13 @@ class TestPostUpgradeRound2(Base):
         # Seed a Rs -1,200 loss today: allowed under default 2.0% of Rs 1,00,000 (-2,000),
         # then tighten CFG.risk.daily_loss_limit_pct to 1.0% (-1,000) -> server ticket_gates immediately blocks!
         base_row = {c: None for c in b.ScalpPaper.COLS}
-        pd.DataFrame([
+        b.ScalpPaper.seed_trades([
             base_row | {
                 "kind": "signal", "side": "CALL", "entry_time": "2026-11-26 09:50:00",
                 "exit_time": "2026-11-26 09:56:00", "regime": "UP", "option_pts": -12.0,
                 "lots": 1, "rs": -1200.0, "valid": 1,
             },
-        ]).to_csv(b.S1_TRADES_FILE, index=False)
+        ])
 
         self.assertTrue(eng.state(now)["ticket_gates"]["can_arm_call"])
         keep_dl = b.CFG.risk.daily_loss_limit_pct
