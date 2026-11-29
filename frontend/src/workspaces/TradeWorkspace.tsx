@@ -89,7 +89,7 @@ export function TradeWorkspace({
               <div>
                 <div className="sec-title">Price Action, Regime Shading &amp; Trade Markers</div>
                 <div className="sec-sub">
-                  {D?.history_days || 0}d history · Session VWAP, EMA 20, Prev Close, Day Open &amp; Entry/Exit markers
+                  {D?.history_days || 0}d history · Session VWAP, EMA {chartTf === "15m" ? 8 : chartTf === "5m" ? 12 : 20}, Prev Close, Day Open &amp; Entry/Exit markers
                 </div>
               </div>
               <div className="seg">

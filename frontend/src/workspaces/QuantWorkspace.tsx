@@ -86,7 +86,7 @@ export function QuantWorkspace({
             <div className="pos-box" style={{ marginBottom: 12 }} data-testid="spec-freeze-card">
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                 <strong style={{ fontSize: 12.5 }}>
-                  Forward-Test Gate ({D.spec_freeze.forward_trades} / {D.spec_freeze.target_trades} trades)
+                  Forward-Test Plan ({D.spec_freeze.days_elapsed} / {D.spec_freeze.review_window_days || 90}d · {D.spec_freeze.forward_trades} tr)
                 </strong>
                 <span className={`chip ${D.spec_freeze.frozen ? "ok" : "warn"}`}>
                   {D.spec_freeze.frozen
@@ -106,9 +106,10 @@ export function QuantWorkspace({
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, marginTop: 5 }} className="mut">
                 <span>
                   {D.spec_freeze.tf || M?.tf || "15m"} · #{D.spec_freeze.spec_id.slice(0, 8)} · {D.spec_freeze.forward_calls}C / {D.spec_freeze.forward_puts}P
+                  {D.spec_freeze.stability_audit?.stable ? ` · 3x Stable` : ""}
                 </span>
                 <span>
-                  {D.spec_freeze.days_elapsed}d elapsed · Net {fmtRs(D.spec_freeze.forward_net_rs)}
+                  3m review (~{D.spec_freeze.expected_trades_in_review_window || 4} est. tr) · Net {fmtRs(D.spec_freeze.forward_net_rs)}
                 </span>
               </div>
               {D.spec_freeze.forward_gate && (

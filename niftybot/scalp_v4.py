@@ -260,13 +260,231 @@ def wrong_way_reason(side: str, regime: str, price: float, vwap: float, e20: flo
         if regime == "DOWN":
             return "CALL blocked: market regime is DOWN"
         if price < vwap and e20 < e50:
-            return "CALL blocked: price below VWAP with EMA20 < EMA50"
+            return "CALL blocked: price below VWAP with EMA fast < EMA slow"
     elif side == "PUT":
         if regime == "UP":
             return "PUT blocked: market regime is UP"
         if price > vwap and e20 > e50:
-            return "PUT blocked: price above VWAP with EMA20 > EMA50"
+            return "PUT blocked: price above VWAP with EMA fast > EMA slow"
     return None
+
+
+def entry_quality_masks(
+    d: pd.DataFrame,
+    F: pd.DataFrame,
+    ex: pd.DataFrame,
+    vix: Optional[pd.DataFrame] = None,
+) -> Dict[str, np.ndarray]:
+    """Points 2, 3, 4 & 5: Symmetric entry quality masks identical in backtest (`s1_train`) and live (`s1_reading`):
+    1) Extension filter: block chasing > 2.0x ATR beyond session VWAP unless `pb_in_up` / `pb_in_dn` pullback + rejection.
+    2) PUT 15-30m IV / VIX jump rule: block PUT on spike (`>= 2.0%` VIX or `>= 1.5` vol pts), add `+0.50p` EV cushion on moderate jump (`>= 1.0%` VIX or `>= 0.6` vol pts).
+    3) Symmetric real trigger: rejected pullback to VWAP/EMA or fresh non-stretched break of ORH/ORL, PDH/PDL, or prior session high/low (and in RANGE, only clean level breaks or VWAP fade rejections)."""
+    c = ex["close"].to_numpy(float)
+    h = d["High"].to_numpy(float)
+    lo = d["Low"].to_numpy(float)
+    day = ex["day"].to_numpy()
+    reg = ex["regime"].to_numpy()
+    n = len(c)
+    if n == 0:
+        eb = np.zeros(0, dtype=bool)
+        ef = np.zeros(0, dtype=float)
+        return {"call_ok": eb, "put_ok": eb, "put_iv_cushion": ef, "vix_jump_30m_pct": ef}
+
+    d_avg = F["d_avg"].to_numpy(float)
+    pb_up = F["pb_in_up"].to_numpy(float)
+    pb_dn = F["pb_in_dn"].to_numpy(float)
+    r1 = F["r1"].to_numpy(float)
+    r2 = F["r2"].to_numpy(float)
+    body = F["body"].to_numpy(float)
+    upw = F["upw"].to_numpy(float)
+    loww = F["loww"].to_numpy(float)
+    or_hi = F["or_hi"].to_numpy(float)
+    or_lo = F["or_lo"].to_numpy(float)
+    d_pdh = F["d_pdh"].to_numpy(float)
+    d_pdl = F["d_pdl"].to_numpy(float)
+
+    prior_dhi = ex["prior_dhi"].to_numpy(float) if "prior_dhi" in ex.columns else np.full(n, np.nan)
+    prior_dlo = ex["prior_dlo"].to_numpy(float) if "prior_dlo" in ex.columns else np.full(n, np.nan)
+    if not np.isfinite(prior_dhi).any() and n > 1:
+        newday = np.r_[True, day[1:] != day[:-1]]
+        starts = np.where(newday)[0]
+        ends = np.r_[starts[1:], n]
+        for s0, s1 in zip(starts, ends):
+            if s1 - s0 > 1:
+                prior_dhi[s0 + 1 : s1] = np.maximum.accumulate(h[s0 : s1 - 1])
+                prior_dlo[s0 + 1 : s1] = np.minimum.accumulate(lo[s0 : s1 - 1])
+
+    vix_j = ex["vix_jump_30m"].to_numpy(float) if "vix_jump_30m" in ex.columns else np.zeros(n, dtype=float)
+    if vix is not None and len(vix) and not np.any(vix_j != 0.0):
+        vc = vix["Close"].reindex(d.index).ffill().to_numpy(float)
+        vp1 = np.full(n, np.nan)
+        vp2 = np.full(n, np.nan)
+        if n > 1:
+            s1_m = day[1:] == day[:-1]
+            vp1[1:][s1_m] = vc[:-1][s1_m]
+        if n > 2:
+            s2_m = day[2:] == day[:-2]
+            vp2[2:][s2_m] = vc[:-2][s2_m]
+        vix_j = np.maximum(
+            np.nan_to_num((vc / vp1 - 1.0) * 100.0, nan=0.0),
+            np.nan_to_num((vc / vp2 - 1.0) * 100.0, nan=0.0),
+        )
+    oc_iv_chg = F["oc_iv_chg"].to_numpy(float) if "oc_iv_chg" in F.columns else np.zeros(n, dtype=float)
+
+    # 1) Extension filter (<= 2.0x ATR from VWAP unless pullback signal + rejection candle)
+    ext_call_ok = (d_avg <= 2.0) | ((pb_up > 0.0) & (d_avg <= 3.0) & ((r1 >= 0.0) | (loww >= 0.25)))
+    ext_put_ok = (d_avg >= -2.0) | ((pb_dn > 0.0) & (d_avg >= -3.0) & ((r1 <= 0.0) | (upw >= 0.25)))
+
+    # 2) Never enter into an opposing impulse candle
+    no_red_dump_call = ~((r1 < -0.20) & (body < -0.15))
+    no_green_bounce_put = ~((r1 > 0.20) & (body > 0.15))
+
+    # 3) Symmetric real trigger (with RANGE chop-chasing protection)
+    is_range = reg == "RANGE"
+    brk_call = ((or_hi > 0.0) & (or_hi <= 1.5)) | ((d_pdh > 0.0) & (d_pdh <= 1.2)) | (
+        ~is_range & np.isfinite(prior_dhi) & (c > prior_dhi) & (d_avg <= 2.0)
+    )
+    brk_put = ((or_lo < 0.0) & (or_lo >= -1.5)) | ((d_pdl < 0.0) & (d_pdl >= -1.2)) | (
+        ~is_range & np.isfinite(prior_dlo) & (c < prior_dlo) & (d_avg >= -2.0)
+    )
+    pb_trig_call = np.where(
+        is_range,
+        (d_avg <= -0.6) & ((r1 > 0.0) | (loww >= 0.25)),
+        (((d_avg <= 1.5) & ((r1 > 0.0) | (loww >= 0.25) | (r2 > 0.20))) | ((pb_up > 0.0) & ((r1 >= 0.0) | (loww >= 0.25)))),
+    )
+    pb_trig_put = np.where(
+        is_range,
+        (d_avg >= 0.6) & ((r1 < 0.0) | (upw >= 0.25)),
+        (((d_avg >= -1.5) & ((r1 < 0.0) | (upw >= 0.25) | (r2 < -0.20))) | ((pb_dn > 0.0) & ((r1 <= 0.0) | (upw >= 0.25)))),
+    )
+    trig_call_ok = no_red_dump_call & (brk_call | pb_trig_call)
+    trig_put_ok = no_green_bounce_put & (brk_put | pb_trig_put)
+
+    # 4) PUT 15-30m IV / VIX jump filter & EV cushion
+    put_iv_ok = (vix_j < 2.0) & (oc_iv_chg < 1.5)
+    put_iv_cushion = np.where((vix_j >= 1.0) | (oc_iv_chg >= 0.6), 0.50, 0.0)
+
+    return {
+        "call_ok": ext_call_ok & trig_call_ok,
+        "put_ok": ext_put_ok & trig_put_ok & put_iv_ok,
+        "ext_call_ok": ext_call_ok,
+        "ext_put_ok": ext_put_ok,
+        "trig_call_ok": trig_call_ok,
+        "trig_put_ok": trig_put_ok,
+        "put_iv_ok": put_iv_ok,
+        "put_iv_cushion": put_iv_cushion,
+        "vix_jump_30m_pct": vix_j,
+    }
+
+
+def evaluate_live_entry_structure(
+    side: str,
+    f_row: pd.Series,
+    ex_row: pd.Series,
+    iv_jump_30m: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Single-bar live evaluation of symmetric VWAP extension, PUT IV jump rule, and real trigger name,
+    guaranteeing 1-for-1 parity with `entry_quality_masks`."""
+    d_avg = float(f_row.get("d_avg", 0.0))
+    pb_up = float(f_row.get("pb_in_up", 0.0))
+    pb_dn = float(f_row.get("pb_in_dn", 0.0))
+    r1 = float(f_row.get("r1", 0.0))
+    r2 = float(f_row.get("r2", 0.0))
+    body = float(f_row.get("body", 0.0))
+    upw = float(f_row.get("upw", 0.0))
+    loww = float(f_row.get("loww", 0.0))
+    or_hi = float(f_row.get("or_hi", 0.0))
+    or_lo = float(f_row.get("or_lo", 0.0))
+    d_pdh = float(f_row.get("d_pdh", 0.0))
+    d_pdl = float(f_row.get("d_pdl", 0.0))
+    oc_iv = float(iv_jump_30m if iv_jump_30m is not None else f_row.get("oc_iv_chg", 0.0))
+
+    px = float(ex_row.get("close", 0.0))
+    reg = str(ex_row.get("regime", "RANGE"))
+    prior_dhi = float(ex_row.get("prior_dhi", np.nan))
+    prior_dlo = float(ex_row.get("prior_dlo", np.nan))
+    vix_j = float(ex_row.get("vix_jump_30m", 0.0))
+    is_range = reg == "RANGE"
+
+    if side == "CALL":
+        ext_ok = (d_avg <= 2.0) or (pb_up > 0.0 and d_avg <= 3.0 and (r1 >= 0.0 or loww >= 0.25))
+        if not ext_ok:
+            return {
+                "ok": False,
+                "trigger": None,
+                "iv_cushion_pts": 0.0,
+                "reason": f"CALL stretched +{d_avg:.2f}x ATR above VWAP (> 2.0x ATR) — wait for pb_in_up pullback",
+            }
+        if r1 < -0.20 and body < -0.15:
+            return {
+                "ok": False,
+                "trigger": None,
+                "iv_cushion_pts": 0.0,
+                "reason": "CALL blocked: bearish dump candle has not rejected yet",
+            }
+        trig_name: Optional[str] = None
+        if 0.0 < or_hi <= 1.5:
+            trig_name = "fresh_orh_break"
+        elif 0.0 < d_pdh <= 1.2:
+            trig_name = "fresh_pdh_break"
+        elif not is_range and np.isfinite(prior_dhi) and px > prior_dhi and d_avg <= 2.0:
+            trig_name = "fresh_day_high_break"
+        elif is_range and d_avg <= -0.6 and (r1 > 0.0 or loww >= 0.25):
+            trig_name = "range_vwap_bounce"
+        elif not is_range and ((pb_up > 0.0 and (r1 >= 0.0 or loww >= 0.25)) or (d_avg <= 1.5 and (r1 > 0.0 or loww >= 0.25 or r2 > 0.20))):
+            trig_name = "rejected_pullback_up"
+        return {
+            "ok": trig_name is not None,
+            "trigger": trig_name,
+            "iv_cushion_pts": 0.0,
+            "reason": "" if trig_name else "CALL lacks trigger (need ORH/day-high break or rejected VWAP pullback)",
+        }
+
+    # side == "PUT"
+    ext_ok = (d_avg >= -2.0) or (pb_dn > 0.0 and d_avg >= -3.0 and (r1 <= 0.0 or upw >= 0.25))
+    if not ext_ok:
+        return {
+            "ok": False,
+            "trigger": None,
+            "iv_cushion_pts": 0.0,
+            "reason": f"PUT stretched {d_avg:.2f}x ATR below VWAP (< -2.0x ATR) — wait for pb_in_dn pullback",
+        }
+    if vix_j >= 2.0 or oc_iv >= 1.5:
+        return {
+            "ok": False,
+            "trigger": None,
+            "iv_cushion_pts": 0.50,
+            "reason": f"PUT blocked by 15-30m IV jump (VIX {vix_j:+.1f}%, ΔIV {oc_iv:+.2f}) — post-spike crush risk",
+        }
+    iv_cush = 0.50 if (vix_j >= 1.0 or oc_iv >= 0.6) else 0.0
+    if r1 > 0.20 and body > 0.15:
+        return {
+            "ok": False,
+            "trigger": None,
+            "iv_cushion_pts": iv_cush,
+            "reason": "PUT blocked: green bounce candle has not rejected yet",
+        }
+    trig_name = None
+    if -1.5 <= or_lo < 0.0:
+        trig_name = "fresh_orl_break"
+    elif -1.2 <= d_pdl < 0.0:
+        trig_name = "fresh_pdl_break"
+    elif not is_range and np.isfinite(prior_dlo) and px < prior_dlo and d_avg >= -2.0:
+        trig_name = "fresh_day_low_break"
+    elif is_range and d_avg >= 0.6 and (r1 < 0.0 or upw >= 0.25):
+        trig_name = "range_vwap_rejection"
+    elif not is_range and ((pb_dn > 0.0 and (r1 <= 0.0 or upw >= 0.25)) or (d_avg >= -1.5 and (r1 < 0.0 or upw >= 0.25 or r2 < -0.20))):
+        trig_name = "rejected_pullback_dn"
+    return {
+        "ok": trig_name is not None,
+        "trigger": trig_name,
+        "iv_cushion_pts": iv_cush,
+        "reason": "" if trig_name else "PUT lacks trigger (need ORL/day-low break or rejected pb_in_dn pullback)",
+    }
+
+
+AUTO_PARTIAL_ATR_MULT = 1.5
+AUTO_PARTIAL_MIN_R = 1.15
 
 
 # ---------------------------------------------------------------------------
@@ -281,13 +499,16 @@ def simulate_live_bracket_outcomes(
     side: int = 1,
     cost_pts: float = 1.6,
     delta: float = 0.5,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Vectorized simulation of the EXACT live exit engine across every 1-minute bar:
+    auto_partial: bool = True,
+    return_eff_dur: bool = False,
+) -> Any:
+    """Vectorized simulation of the EXACT live exit engine across every bar:
     - Primary stop at `ts * ATR` (worst-case stop wins if stop & target touched on same bar)
+    - Point 8: Automatic 50% staged profit booking at `max(1.5*ATR, 1.15*stop)` + breakeven lock on 50% runner
     - 1R breakeven + round-trip cost lock (`mfe >= 1.0 * stop_pts` -> stop moves to `entry + be_buf`)
     - Scaled 1xATR profit trail with tiered giveback (`40% -> 30% -> 20%` as profit grows)
     - Target acts as a tight-trail trigger (`75%` of target locked + `20%` giveback runner)
-    - 3-minute dead-money scratch when `mfe < 0.35 * ATR` and trade is underwater
+    - 2-bar (15m) / 3-bar (1m) dead-money scratch when `mfe < 0.35 * ATR` and trade is underwater
     - Profitable trailing runners extend up to `hold // 2` extra bars instead of forced time-exit."""
     h = d["High"].to_numpy(float)
     low = d["Low"].to_numpy(float)
@@ -302,17 +523,21 @@ def simulate_live_bracket_outcomes(
 
     T = tx * atr_pts
     S = ts * atr_pts
+    P1 = np.maximum(AUTO_PARTIAL_ATR_MULT * atr_pts, AUTO_PARTIAL_MIN_R * S)
     be_buf = cost_pts / max(delta, 0.25) + 0.5
     trail_arm = np.maximum(1.0 * atr_pts, be_buf + 0.4 * atr_pts)
     ext_hold = hold + max(3, hold // 2)
 
     out = np.full(n, np.nan)
     dur = np.full(n, float(hold))
+    dur_eff = np.full(n, float(hold))
     done = np.zeros(n, dtype=bool)
-    cur_stop = -S.copy()  # signed Nifty points from entry (negative = below entry in trade direction)
+    cur_stop = -S.copy()
     mfe = np.zeros(n, dtype=float)
     trailed = np.zeros(n, dtype=bool)
     tgt_hit = np.zeros(n, dtype=bool)
+    part_hit = np.zeros(n, dtype=bool)
+    part_k = np.zeros(n, dtype=float)
 
     def _shift_fwd(arr: np.ndarray, k: int) -> np.ndarray:
         res = np.full(n, np.nan)
@@ -320,6 +545,15 @@ def simulate_live_bracket_outcomes(
             same = day[:-k] == day[k:]
             res[:-k][same] = arr[k:][same]
         return res
+
+    def _finish(mask_m: np.ndarray, rem_pts: np.ndarray, k_now: float) -> None:
+        if auto_partial:
+            out[mask_m] = np.where(part_hit[mask_m], 0.5 * P1[mask_m] + 0.5 * rem_pts, rem_pts)
+            dur_eff[mask_m] = np.where(part_hit[mask_m], 0.5 * part_k[mask_m] + 0.5 * k_now, k_now)
+        else:
+            out[mask_m] = rem_pts
+            dur_eff[mask_m] = k_now
+        dur[mask_m] = k_now
 
     for k in range(1, ext_hold + 1):
         hk = _shift_fwd(h, k)
@@ -334,31 +568,33 @@ def simulate_live_bracket_outcomes(
         adv = (lk - c) if side > 0 else (c - hk)
         cls_move = side * (ck - c)
 
-        # 1) Stop check first (using stop ratcheted through bar k-1; worst-case conservative)
         hit_stop = valid & (adv <= cur_stop)
         if hit_stop.any():
-            out[hit_stop] = cur_stop[hit_stop]
-            dur[hit_stop] = float(k)
+            _finish(hit_stop, cur_stop[hit_stop], float(k))
             done |= hit_stop
             valid = ~done & ~np.isnan(ck)
 
-        # Update MFE on surviving positions
         mfe = np.where(valid, np.maximum(mfe, fav), mfe)
 
-        # 2) Target touch -> locks >= 75% of target and activates tight 20% runner trail
+        if auto_partial:
+            newly_part = valid & ~part_hit & (fav >= P1)
+            if newly_part.any():
+                part_hit |= newly_part
+                part_k[newly_part] = float(k)
+                trailed |= newly_part
+                cur_stop = np.where(newly_part, np.maximum(cur_stop, be_buf), cur_stop)
+
         newly_tgt = valid & ~tgt_hit & (fav >= T)
         if newly_tgt.any():
             tgt_hit |= newly_tgt
             trailed |= newly_tgt
             cur_stop = np.where(newly_tgt, np.maximum(cur_stop, 0.75 * T), cur_stop)
 
-        # 3) 1R breakeven + costs lock
         arm_be = valid & (mfe >= np.maximum(S, be_buf))
         if arm_be.any():
             trailed |= arm_be
             cur_stop = np.where(arm_be, np.maximum(cur_stop, be_buf), cur_stop)
 
-        # 4) Scaled 1xATR profit trail with tiered giveback (40% -> 30% -> 20% of net peak above be_buf)
         arm_tr = valid & (mfe >= trail_arm)
         if arm_tr.any():
             trailed |= arm_tr
@@ -371,39 +607,161 @@ def simulate_live_bracket_outcomes(
             trail_floor = be_buf + net_peak * (1.0 - giveback)
             cur_stop = np.where(arm_tr, np.maximum(cur_stop, trail_floor), cur_stop)
 
-        # If bar close already pulled back below any newly ratcheted stop/floor, book it inside bar k
         pulled_back = valid & trailed & (cls_move <= cur_stop)
         if pulled_back.any():
-            out[pulled_back] = cur_stop[pulled_back]
-            dur[pulled_back] = float(k)
+            _finish(pulled_back, cur_stop[pulled_back], float(k))
             done |= pulled_back
             valid = ~done & ~np.isnan(ck)
 
-        # 5) Dead-money scratch (Point 5: 2 bars = 30m on 15m candles; 3 bars = 3m on 1m candles)
         if k == dead_bar:
-            dead = valid & (mfe < 0.35 * atr_pts) & (cls_move < 0.0)
+            dead = valid & ~part_hit & (mfe < 0.35 * atr_pts) & (cls_move < 0.0)
             if dead.any():
-                out[dead] = cls_move[dead]
-                dur[dead] = float(dead_bar)
+                _finish(dead, cls_move[dead], float(dead_bar))
                 done |= dead
                 valid = ~done & ~np.isnan(ck)
 
-        # 6) Time exit at `hold` ONLY if not profitable+trailing; hard exit at `ext_hold` or session square-off
         eod_close = valid & (tk >= eod_cut)
         if k >= hold:
             time_exit = eod_close | (
                 valid & ((k == ext_hold) | ~(trailed & (cls_move > be_buf)))
             )
             if time_exit.any():
-                out[time_exit] = cls_move[time_exit]
-                dur[time_exit] = float(k)
+                _finish(time_exit, cls_move[time_exit], float(k))
                 done |= time_exit
         elif eod_close.any():
-            out[eod_close] = cls_move[eod_close]
-            dur[eod_close] = float(k)
+            _finish(eod_close, cls_move[eod_close], float(k))
             done |= eod_close
 
+    if return_eff_dur:
+        return out, dur, dur_eff
     return out, dur
+
+
+def simulate_single_trade_with_rescore(
+    i: int,
+    side: int,
+    hold: int,
+    tx: float,
+    ts: float,
+    d_h: np.ndarray,
+    d_l: np.ndarray,
+    d_c: np.ndarray,
+    day: np.ndarray,
+    tmin: np.ndarray,
+    atr: np.ndarray,
+    is_exp: np.ndarray,
+    iv_chg: np.ndarray,
+    ev_held_arr: np.ndarray,
+    ev_opp_arr: np.ndarray,
+    opp_thr: float,
+    cost: float,
+    delta: float = 0.5,
+    tf_min: int = 15,
+    auto_partial: bool = True,
+) -> Tuple[float, int, str, float]:
+    """Points 6, 7 & 8: Exact single-trade bar-by-bar backtest simulator matching live execution:
+    - Stop, 1R breakeven lock, automatic 50% booking at `max(1.5*ATR, 1.15*stop)`, tiered 40->30->20% trail, target runner
+    - Completed-bar re-score exits (`model_flip_exit`, `edge_decayed_exit`, and 50% stop-tightening) using continuation EV
+    - Returns `(net_option_pts, bars_held, exit_reason, mfe_nifty_pts)`."""
+    n = len(d_c)
+    entry = float(d_c[i])
+    atr_i = float(atr[i])
+    exp_i = float(is_exp[i]) if len(is_exp) > i else 0.0
+    iv_i = float(iv_chg[i]) if len(iv_chg) > i else 0.0
+    T = tx * atr_i
+    S = ts * atr_i
+    P1 = max(AUTO_PARTIAL_ATR_MULT * atr_i, AUTO_PARTIAL_MIN_R * S)
+    be_buf = cost / max(delta, 0.25) + 0.5
+    trail_arm = max(1.0 * atr_i, be_buf + 0.4 * atr_i)
+    ext_hold = hold + max(3, hold // 2)
+    eod_cut = 360.0 if tf_min >= 15 else 370.0
+    dead_bar = 2 if tf_min >= 15 else 3
+
+    cur_stop = -S
+    mfe = 0.0
+    trailed = False
+    tgt_hit = False
+    part_hit = False
+    part_k = 0
+
+    def _opt_net(nifty_p: float, bars_k: float) -> float:
+        hm = float(hold) if tf_min <= 1 else min(180.0, max(1.0, bars_k * float(tf_min)))
+        return float(s1_option_ev(nifty_p, atr_i, hm, cost, delta=delta, is_expiry=exp_i, iv_chg=iv_i))
+
+    def _ret(rem_p: float, k_now: int, why: str) -> Tuple[float, int, str, float]:
+        if auto_partial and part_hit:
+            net1 = _opt_net(P1, float(part_k))
+            net2 = _opt_net(rem_p, float(k_now))
+            return 0.5 * net1 + 0.5 * net2, k_now, why, mfe
+        return _opt_net(rem_p, float(k_now)), k_now, why, mfe
+
+    last_k = 1
+    last_cls = 0.0
+    for k in range(1, ext_hold + 1):
+        j = i + k
+        if j >= n or day[j] != day[i]:
+            break
+        last_k = k
+        fav = (float(d_h[j]) - entry) if side > 0 else (entry - float(d_l[j]))
+        adv = (float(d_l[j]) - entry) if side > 0 else (entry - float(d_h[j]))
+        cls_move = side * (float(d_c[j]) - entry)
+        last_cls = cls_move
+
+        if adv <= cur_stop:
+            return _ret(cur_stop, k, "trail_stop" if (trailed and cur_stop > 0) else "stop")
+
+        if fav > mfe:
+            mfe = fav
+
+        if auto_partial and not part_hit and fav >= P1:
+            part_hit = True
+            part_k = k
+            trailed = True
+            cur_stop = max(cur_stop, be_buf)
+
+        if not tgt_hit and fav >= T:
+            tgt_hit = True
+            trailed = True
+            cur_stop = max(cur_stop, 0.75 * T)
+
+        if mfe >= max(S, be_buf):
+            trailed = True
+            cur_stop = max(cur_stop, be_buf)
+
+        if mfe >= trail_arm:
+            trailed = True
+            net_peak = max(0.0, mfe - be_buf)
+            gb = 0.20 if (tgt_hit or mfe >= 3.5 * atr_i) else (0.30 if mfe >= 2.0 * atr_i else 0.40)
+            cur_stop = max(cur_stop, be_buf + net_peak * (1.0 - gb))
+
+        if trailed and cls_move <= cur_stop:
+            return _ret(cur_stop, k, "profit_trail" if cur_stop > 0 else "stop")
+
+        if k == dead_bar and not part_hit and mfe < 0.35 * atr_i and cls_move < 0.0:
+            return _ret(cls_move, k, "dead_money_scratch")
+
+        # Completed-candle re-score check (matches `rescore_open_position` using continuation EV)
+        h_ev = float(ev_held_arr[j])
+        o_ev = float(ev_opp_arr[j])
+        if np.isfinite(h_ev) and np.isfinite(o_ev):
+            cont_ev = h_ev + cost
+            if o_ev >= max(0.50, opp_thr) and cont_ev < 0.0:
+                return _ret(cls_move, k, "model_flip_exit")
+            if cont_ev <= -1.25:
+                cur_opt = _opt_net(cls_move, float(k))
+                if cur_opt > 0.0:
+                    return _ret(cls_move, k, "edge_decayed_exit")
+                gap = cls_move - cur_stop
+                if gap > 2.0:
+                    cur_stop = max(cur_stop, cls_move - 0.5 * gap)
+                    trailed = True
+
+        if tmin[j] >= eod_cut:
+            return _ret(cls_move, k, "market closing")
+        if k >= hold and (k == ext_hold or not (trailed and cls_move > be_buf)):
+            return _ret(cls_move, k, "time")
+
+    return _ret(last_cls, last_k, "time")
 
 
 # ---------------------------------------------------------------------------
@@ -684,6 +1042,7 @@ def s1_profit_side_select(
     allowed = [
         s for s in ev_live
         if not sides[s].get("blocked_wrong_way")
+        and not (sides[s].get("blocked_structure") and not force_thr_override)
         and (bool(tradable_map.get(s, True)) or force_thr_override)
         and s not in excl
     ]
@@ -694,17 +1053,22 @@ def s1_profit_side_select(
         elif excl and len(excl) >= len(ev_live):
             why_none = "no executable CE/PE quote on either side"
         else:
-            why_none = "neither CALL nor PUT is allowed (against trend structure, unqualified side, or no executable quote)"
+            struct_reasons = [str(sides[s].get("structure_reason")) for s in ("CALL", "PUT") if sides.get(s, {}).get("structure_reason")]
+            why_none = struct_reasons[0] if struct_reasons else (
+                "neither CALL nor PUT is allowed (against trend structure, unqualified side, or no executable quote)"
+            )
         R["ev_live"] = ev_live.get(str(R.get("best")), float(R.get("ev_best", 0.0)))
         return {"side": R.get("best"), "ok": False, "ev_live_by_side": ev_live, "reasons": [why_none]}
 
     best = max(allowed, key=lambda k: ev_live[k])
     other = "PUT" if best == "CALL" else "CALL"
     margin = ev_live[best] - ev_live.get(other, -99.0)
-    thr_b = float(thr_sides.get(best, R.get("thr", 0.0)))
+    iv_cush_b = 0.0 if force_thr_override else float(sides[best].get("iv_cushion_pts") or 0.0)
+    thr_b = float(thr_sides.get(best, R.get("thr", 0.5))) + iv_cush_b
     if ev_live[best] < thr_b:
+        cush_note = f" incl. +{iv_cush_b:.2f}p IV-jump cushion" if iv_cush_b > 0 else ""
         reasons.append(f"no profitable side: best is {best} at {ev_live[best]:+.2f} pts after live costs "
-                       f"(needs {thr_b:+.2f})")
+                       f"(needs {thr_b:+.2f}{cush_note})")
     if require_positive and ev_live[best] <= 0.0:
         if not reasons:
             reasons.append(f"{best} live EV {ev_live[best]:+.2f} pts is not positive")
@@ -788,6 +1152,10 @@ def build_live_related_factor_row(
             row["oc_oi_skew"] = float(np.clip((p_oi - c_oi) / (abs(c_oi) + abs(p_oi)), -1.0, 1.0))
         if chain_pub.get("iv_chg") is not None:
             row["oc_iv_chg"] = float(np.clip(float(chain_pub["iv_chg"]), -5.0, 5.0))
+        if chain_pub.get("iv_jump_30m") is not None:
+            row["iv_jump_30m"] = float(chain_pub["iv_jump_30m"])
+        if chain_pub.get("put_iv_jump_30m") is not None:
+            row["put_iv_jump_30m"] = float(chain_pub["put_iv_jump_30m"])
     return row
 
 
@@ -801,19 +1169,28 @@ def rescore_open_position(
     price: float,
     net_rs: float = 0.0,
 ) -> Optional[str]:
-    """Re-score an open scalp every minute against the latest `live_R` reading:
+    """Points 6 & 7: Re-score an open scalp ONLY on completed decision candles (`confirmed=True`),
+    using continuation EV (`held_ev + sunk_entry_cost`) so live exits match `simulate_single_trade_with_rescore`:
     - Updates `pos['live_ev_held']`, `pos['live_ev_opp']`, and `pos['let_winner_run']`.
-    - Returns `'model_flip_exit'` if the opposite side clears its threshold while held EV < 0.
-    - Returns `'edge_decayed_exit'` if held EV turns deeply negative (`<= -0.75` pts) while in profit,
+    - Returns `'model_flip_exit'` if the opposite side clears its threshold while continuation EV < 0.
+    - Returns `'edge_decayed_exit'` if continuation EV turns deeply negative (`<= -1.25` pts) while in profit,
       or tightens `pos['stop']` by 50% of remaining distance to price when losing."""
     if not pos or not live_R or "sides" not in live_R:
         return None
+    pos_tf_m = int(pos.get("tf_min") or 1)
+    if pos_tf_m >= 5:
+        if not bool(live_R.get("confirmed", True)):
+            return None
+        bar_lbl = str(live_R.get("bar") or "")
+        if bar_lbl and (bar_lbl == str(pos.get("entry_bar") or "") or bar_lbl == str(pos.get("last_rescore_bar") or "")):
+            return None
+        if bar_lbl:
+            pos["last_rescore_bar"] = bar_lbl
     try:
         et = datetime.strptime(str(pos["entry_time"]), "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
         held_s = (now - et).total_seconds()
     except Exception:
         held_s = 0.0
-    pos_tf_m = int(pos.get("tf_min") or 1)
     min_rescore_s = float(pos_tf_m * 60) if pos_tf_m >= 15 else 45.0
     if held_s < min_rescore_s:
         return None
@@ -827,17 +1204,23 @@ def rescore_open_position(
     held_ev = float(sides[held_side].get("ev", 0.0))
     opp_ev = float(sides[opp_side].get("ev", -99.0))
     opp_thr = float((live_R.get("thr_sides") or {}).get(opp_side, live_R.get("thr", 0.5)))
+    sunk_cost = float(pos.get("cost") or live_R.get("cost_pts") or 0.0)
+    # Continuation EV adds back sunk entry cost when evaluating an already-open 15m position;
+    # on 1m legacy scalps, retain raw held_ev sensitivity (`cont_ev = held_ev` when pos_tf_m == 1)
+    cont_ev = (held_ev + sunk_cost) if pos_tf_m >= 5 else held_ev
+    decay_cut = -1.25 if pos_tf_m >= 5 else -0.75
 
     pos["live_ev_held"] = round(held_ev, 2)
+    pos["live_cont_ev"] = round(cont_ev, 2)
     pos["live_ev_opp"] = round(opp_ev, 2)
-    pos["let_winner_run"] = bool(held_ev >= 0.25)
+    pos["let_winner_run"] = bool(cont_ev >= 0.25)
 
-    # Opposite side now clears entry hurdle while held side's expected value turned negative -> flip exit
-    if opp_ev >= max(0.25, opp_thr) and held_ev < 0.0:
+    # Opposite side now clears entry hurdle while held side's continuation EV turned negative -> flip exit
+    if opp_ev >= max(0.50 if pos_tf_m >= 5 else 0.25, opp_thr) and cont_ev < 0.0:
         return "model_flip_exit"
 
-    # Held side's expected profit collapsed strongly negative
-    if held_ev <= -0.75:
+    # Held side's expected continuation profit collapsed strongly negative
+    if cont_ev <= decay_cut:
         if net_rs > 0:
             return "edge_decayed_exit"
         sg = int(pos["sg"])
@@ -1126,6 +1509,45 @@ def enrich_open_position_status(
     }
 
 
+def build_scalp_close_row(
+    P: Dict[str, Any],
+    price: float,
+    now: datetime,
+    reason: str,
+    pts: float,
+    opt: float,
+    slip: float,
+    lot: int,
+    valid_flag: int,
+    chain_pub: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Points 1 & 9: Build closed trade row with logged `vwap_dist_atr`, `entry_iv`, `iv_chg`, `peak_opt_pts`, `peak_rs`, and `capture_pct`."""
+    real_rs = round(opt * lot * P["lots"], 0)
+    pk_opt = round(max(float(opt), float(P.get("peak_opt_pts", opt))), 2)
+    pk_rs = round(max(float(real_rs), float(P.get("peak_net_rs", real_rs)), pk_opt * lot * P["lots"]), 0)
+    cap_pct = round(max(0.0, min(100.0, real_rs / pk_rs * 100.0)), 1) if pk_rs > 0 and real_rs > 0 else 0.0
+    oc_x = chain_pub or {}
+    exit_iv = (oc_x.get("pe_iv") if P["side"] == "PUT" and oc_x.get("pe_iv") is not None else oc_x.get("atm_iv")) if not oc_x.get("cached") else None
+    iv_delta = round(float(exit_iv) - float(P["entry_iv"]), 2) if (exit_iv is not None and P.get("entry_iv") is not None) else P.get("entry_iv_chg")
+    log.info(
+        "SCALP_EXIT_DIAG side=%s regime=%s reason=%s d_vwap_atr=%s entry_iv=%s iv_chg=%s rs=%+.0f peak_rs=%+.0f capture=%.1f%%",
+        P["side"], P.get("regime"), reason, P.get("vwap_dist_atr"), P.get("entry_iv"), iv_delta, real_rs, pk_rs, cap_pct,
+    )
+    return {
+        "kind": P["kind"], "side": P["side"], "entry_time": P["entry_time"], "entry": P["entry"],
+        "target": P["target"], "stop": P["stop"], "exit_by": P["exit_by"],
+        "exit_time": now.strftime("%Y-%m-%d %H:%M:%S"), "exit": round(price, 2), "reason": reason,
+        "nifty_pts": round(pts, 2), "option_pts": round(opt, 2),
+        "rs_lot": round(opt * lot, 0), "regime": P["regime"], "ev": P["ev"],
+        "lots": P["lots"], "premium": P["premium"], "used": P["used"], "rs": real_rs,
+        "config_id": P.get("config_id", ""), "quality_score": P.get("quality_score"),
+        "fill_ratio": P.get("fill_ratio", 1.0), "slippage_pts": round(slip, 2),
+        "spread_pts": P.get("spread_pts"), "valid": valid_flag,
+        "vwap_dist_atr": P.get("vwap_dist_atr"), "entry_iv": P.get("entry_iv"), "iv_chg": iv_delta,
+        "peak_opt_pts": pk_opt, "peak_rs": pk_rs, "capture_pct": cap_pct,
+    }
+
+
 def apply_open_position_action(
     act: str,
     pos: Dict[str, Any],
@@ -1160,84 +1582,98 @@ def apply_open_position_action(
         pos["target_trailed"] = True
         return None, {"ok": True, "action": "tighten_trail", "stop": pos["stop"]}
 
-    # act == "book_half"
-    lots_cur = int(pos.get("lots", 1))
-    if lots_cur >= 2:
-        book_lots = lots_cur // 2
-        rem_lots = lots_cur - book_lots
-        prem = float(pos.get("premium", 100.0))
-        row = {
-            "kind": pos["kind"],
-            "side": pos["side"],
-            "entry_time": pos["entry_time"],
-            "entry": pos["entry"],
-            "target": pos["target"],
-            "stop": pos["stop"],
-            "exit_by": pos["exit_by"],
-            "exit_time": now.strftime("%Y-%m-%d %H:%M:%S"),
-            "exit": round(px, 2),
-            "reason": "book_50pct",
-            "nifty_pts": round(pts_now, 2),
-            "option_pts": round(opt_pts, 2),
-            "rs_lot": round(opt_pts * lot, 0),
-            "regime": pos.get("regime", ""),
-            "ev": pos.get("ev", 0.0),
-            "lots": book_lots,
-            "premium": prem,
-            "used": round(prem * lot * book_lots, 0),
-            "rs": round(opt_pts * lot * book_lots, 0),
-            "config_id": pos.get("config_id", ""),
-            "quality_score": pos.get("quality_score"),
-            "fill_ratio": pos.get("fill_ratio", 1.0),
-            "slippage_pts": round(slip_pts, 2),
-            "spread_pts": pos.get("spread_pts"),
-            "valid": int(pos.get("valid", 1)),
-        }
-        pos["lots"] = rem_lots
-        pos["used"] = round(prem * lot * rem_lots, 0)
-        pos["risk_rs"] = round(float(pos.get("risk_rs", 0.0)) * rem_lots / lots_cur, 0)
-        pos["peak_net_rs"] = round(float(pos.get("peak_net_rs", 0.0)) * rem_lots / lots_cur, 0)
-        if pts_now > 0:
-            be_stop = round(float(pos["entry"]) + sg * min(be_buf, 0.5 * pts_now), 2)
-            if sg * (be_stop - float(pos["stop"])) > 0:
-                pos["stop"] = be_stop
-                pos["trailed"] = True
-        return row, {
-            "ok": True,
-            "action": "book_half",
-            "booked_lots": book_lots,
-            "remaining_lots": rem_lots,
-            "stop": pos["stop"],
-        }
+    if act in ("book_half", "auto_book_50pct"):
+        reason_lbl = "auto_book_50pct" if act == "auto_book_50pct" else "book_50pct"
+        lots_cur = int(pos.get("lots", 1))
+        if lots_cur >= 2:
+            book_lots = lots_cur // 2
+            rem_lots = lots_cur - book_lots
+            prem = float(pos.get("premium", 100.0))
+            pk_opt = max(float(opt_pts), float(pos.get("peak_opt_pts", opt_pts)))
+            pk_rs_book = round(max(float(opt_pts) * lot * book_lots, pk_opt * lot * book_lots), 0)
+            real_rs_book = round(opt_pts * lot * book_lots, 0)
+            cap_pct_book = round(max(0.0, min(100.0, real_rs_book / pk_rs_book * 100.0)), 1) if pk_rs_book > 0 and real_rs_book > 0 else 0.0
+            row = {
+                "kind": pos["kind"],
+                "side": pos["side"],
+                "entry_time": pos["entry_time"],
+                "entry": pos["entry"],
+                "target": pos["target"],
+                "stop": pos["stop"],
+                "exit_by": pos["exit_by"],
+                "exit_time": now.strftime("%Y-%m-%d %H:%M:%S"),
+                "exit": round(px, 2),
+                "reason": reason_lbl,
+                "nifty_pts": round(pts_now, 2),
+                "option_pts": round(opt_pts, 2),
+                "rs_lot": round(opt_pts * lot, 0),
+                "regime": pos.get("regime", ""),
+                "ev": pos.get("ev", 0.0),
+                "lots": book_lots,
+                "premium": prem,
+                "used": round(prem * lot * book_lots, 0),
+                "rs": real_rs_book,
+                "config_id": pos.get("config_id", ""),
+                "quality_score": pos.get("quality_score"),
+                "fill_ratio": pos.get("fill_ratio", 1.0),
+                "slippage_pts": round(slip_pts, 2),
+                "spread_pts": pos.get("spread_pts"),
+                "valid": int(pos.get("valid", 1)),
+                "vwap_dist_atr": pos.get("vwap_dist_atr"),
+                "entry_iv": pos.get("entry_iv"),
+                "iv_chg": pos.get("entry_iv_chg"),
+                "peak_opt_pts": round(pk_opt, 2),
+                "peak_rs": pk_rs_book,
+                "capture_pct": cap_pct_book,
+            }
+            pos["lots"] = rem_lots
+            pos["used"] = round(prem * lot * rem_lots, 0)
+            pos["risk_rs"] = round(float(pos.get("risk_rs", 0.0)) * rem_lots / lots_cur, 0)
+            pos["peak_net_rs"] = round(float(pos.get("peak_net_rs", 0.0)) * rem_lots / lots_cur, 0)
+            pos["auto_partial_done"] = True
+            if pts_now > 0:
+                be_stop = round(float(pos["entry"]) + sg * max(be_buf, 0.25 * pts_now), 2)
+                if sg * (be_stop - float(pos["stop"])) > 0:
+                    pos["stop"] = be_stop
+                    pos["trailed"] = True
+                    pos["scaled_trailed"] = True
+            return row, {
+                "ok": True,
+                "action": act,
+                "booked_lots": book_lots,
+                "remaining_lots": rem_lots,
+                "stop": pos["stop"],
+            }
 
-    # Single-lot position cannot split 0.5 NSE contract -> lock 60% of open gain into stop & tighten trail
-    cur_stop = float(pos["stop"])
-    if pts_now > 1.5:
-        lock_s = round(float(pos["entry"]) + sg * (0.60 * pts_now), 2)
-        if sg * (px - lock_s) < 1.5:
-            lock_s = round(px - sg * 1.5, 2)
-        if sg * (lock_s - cur_stop) > 0:
-            pos["stop"] = lock_s
-    else:
-        gap = sg * (px - cur_stop)
-        if gap > 3.0:
-            pos["stop"] = round(cur_stop + sg * (0.4 * gap), 2)
-    pos["trailed"] = True
-    pos["scaled_trailed"] = True
-    pos["target_trailed"] = True
-    return None, {
-        "ok": True,
-        "action": "book_half",
-        "booked_lots": 0,
-        "remaining_lots": 1,
-        "stop": pos["stop"],
-        "note": f"1 lot open (cannot split 1 NSE lot) — locked trail stop at {pos['stop']}",
-    }
+        # Single-lot position cannot split 0.5 NSE contract -> lock >=50% of stage-1 profit into stop & trail runner
+        cur_stop = float(pos["stop"])
+        pos["auto_partial_done"] = True
+        if pts_now > 1.5:
+            lock_s = round(float(pos["entry"]) + sg * max(be_buf, 0.55 * pts_now), 2)
+            if sg * (px - lock_s) < 1.5:
+                lock_s = round(px - sg * 1.5, 2)
+            if sg * (lock_s - cur_stop) > 0:
+                pos["stop"] = lock_s
+        else:
+            gap = sg * (px - cur_stop)
+            if gap > 3.0:
+                pos["stop"] = round(cur_stop + sg * (0.4 * gap), 2)
+        pos["trailed"] = True
+        pos["scaled_trailed"] = True
+        return None, {
+            "ok": True,
+            "action": act,
+            "booked_lots": 0,
+            "remaining_lots": 1,
+            "stop": pos["stop"],
+            "note": f"1 lot open (cannot split 1 NSE lot) — locked staged profit stop at {pos['stop']}",
+        }
+    return None, {"ok": False, "error": f"unsupported action {act}"}
 
 
 def build_daily_and_recent_summary(t: pd.DataFrame, day: Any) -> Dict[str, Any]:
-    """Build `recent_all` (latest 12 trades across books, with entry/exit spot for chart markers)
-    and `summary_card` (CALL/PUT split, win %, ₹ captured vs peak available, and top exit reasons)."""
+    """Points 1 & 9: Build `recent_all` (with logged `vwap_dist_atr`, `entry_iv`, `iv_chg`, `peak_rs`, `capture_pct`)
+    and `summary_card` (measured peak ₹ vs realised ₹ profit capture % across closed trades)."""
     if t is None or t.empty:
         return {"recent_all": [], "summary_card": None}
     work = t.copy()
@@ -1245,12 +1681,16 @@ def build_daily_and_recent_summary(t: pd.DataFrame, day: Any) -> Dict[str, Any]:
     work["opt_num"] = pd.to_numeric(work["option_pts"], errors="coerce").fillna(0.0)
     work["n_num"] = pd.to_numeric(work["nifty_pts"], errors="coerce").fillna(0.0)
     work["lots_num"] = pd.to_numeric(work["lots"], errors="coerce").fillna(1).clip(lower=1).astype(int)
+    work["peak_rs_num"] = pd.to_numeric(work.get("peak_rs"), errors="coerce") if "peak_rs" in work.columns else pd.Series(np.nan, index=work.index)
+    work["cap_pct_num"] = pd.to_numeric(work.get("capture_pct"), errors="coerce") if "capture_pct" in work.columns else pd.Series(np.nan, index=work.index)
     work["day_str"] = work["entry_time"].astype(str).str[:10]
 
     recent_rows = []
     for _, r in work.tail(14).iloc[::-1].iterrows():
         et = str(r.get("entry_time") or "")
         xt = str(r.get("exit_time") or "")
+        pk_val = round(float(r["peak_rs_num"]), 0) if pd.notna(r.get("peak_rs_num")) else None
+        cp_val = round(float(r["cap_pct_num"]), 1) if pd.notna(r.get("cap_pct_num")) else None
         recent_rows.append({
             "kind": str(r.get("kind") or "signal"),
             "side": str(r.get("side") or "CALL"),
@@ -1263,6 +1703,11 @@ def build_daily_and_recent_summary(t: pd.DataFrame, day: Any) -> Dict[str, Any]:
             "lots": int(r["lots_num"]),
             "option_pts": round(float(r["opt_num"]), 1),
             "rs": round(float(r["rs_num"]), 0),
+            "vwap_dist_atr": round(float(r["vwap_dist_atr"]), 2) if pd.notna(r.get("vwap_dist_atr")) else None,
+            "entry_iv": round(float(r["entry_iv"]), 2) if pd.notna(r.get("entry_iv")) else None,
+            "iv_chg": round(float(r["iv_chg"]), 2) if pd.notna(r.get("iv_chg")) else None,
+            "peak_rs": pk_val,
+            "capture_pct": cp_val,
         })
 
     day_s = str(day)
@@ -1272,24 +1717,27 @@ def build_daily_and_recent_summary(t: pd.DataFrame, day: Any) -> Dict[str, Any]:
         day_s = str(work["day_str"].iloc[-1])
         sub = work[work["day_str"] == day_s]
         is_today = False
-    # Prefer execution trades if any exist on that session, otherwise summarize shadow/practice with explicit scope
     exec_sub = sub[sub["kind"].isin(["signal", "manual"])]
     use_sub = exec_sub if len(exec_sub) else sub
     scope = "Execution" if len(exec_sub) else "Shadow & Practice"
 
     pos_rs = float(use_sub.loc[use_sub["rs_num"] > 0, "rs_num"].sum())
-    # Estimate peak ₹ available on each trade: target/trail exits typically peaked ~15-28% above exit fill;
-    # time/reversal exits peaked higher before pullback.
-    peak_est = 0.0
+    peak_sum = 0.0
+    measured_count = 0
     for _, r in use_sub.iterrows():
         rs_v = float(r["rs_num"])
-        why = str(r.get("reason") or "")
-        if rs_v > 0:
-            mult = 1.12 if why == "target" else (1.25 if "trail" in why else 1.32)
-            peak_est += rs_v * mult
-        elif why in ("time", "exit_reversal", "model_flip_exit"):
-            peak_est += max(0.0, abs(rs_v) * 0.25)
-    peak_av = round(max(pos_rs, peak_est), 0)
+        pk_logged = r.get("peak_rs_num")
+        if pd.notna(pk_logged):
+            measured_count += 1
+            peak_sum += max(0.0, float(pk_logged), max(0.0, rs_v))
+        else:
+            why = str(r.get("reason") or "")
+            if rs_v > 0:
+                mult = 1.12 if why == "target" else (1.25 if "trail" in why else 1.32)
+                peak_sum += rs_v * mult
+            elif why in ("time", "exit_reversal", "model_flip_exit"):
+                peak_sum += max(0.0, abs(rs_v) * 0.25)
+    peak_av = round(max(pos_rs, peak_sum), 0)
     captured = round(pos_rs, 0)
     left_behind = round(max(0.0, peak_av - captured), 0)
     cap_pct = round(captured / peak_av * 100.0, 0) if peak_av > 0 else 0.0
@@ -1309,6 +1757,7 @@ def build_daily_and_recent_summary(t: pd.DataFrame, day: Any) -> Dict[str, Any]:
         "peak_available_rs": peak_av,
         "left_behind_rs": left_behind,
         "capture_pct": int(cap_pct),
+        "peak_measured_trades": measured_count,
         "top_exits": top_exits,
     }
     return {"recent_all": recent_rows, "summary_card": summary_card}
@@ -1702,7 +2151,140 @@ def build_scalp_today_report(t: pd.DataFrame, account: Dict[str, Any], day: date
     return out
 
 
+def simulate_portfolio_with_rescore(
+    ev_l: np.ndarray,
+    ev_s: np.ndarray,
+    d: pd.DataFrame,
+    ex: pd.DataFrame,
+    is_exp: np.ndarray,
+    iv_chg: np.ndarray,
+    setup_l: Tuple[int, float, float],
+    setup_s: Tuple[int, float, float],
+    mask: np.ndarray,
+    thr_l: float,
+    thr_s: float,
+    allow_long: Optional[np.ndarray] = None,
+    allow_short: Optional[np.ndarray] = None,
+    side_margin: float = 0.0,
+    put_iv_cushion: Optional[np.ndarray] = None,
+    cost_pts: float = 2.0,
+    delta: float = 0.5,
+    tf_min: int = 15,
+    auto_partial: bool = True,
+    return_details: bool = False,
+) -> Any:
+    """Points 6, 7 & 8: Non-overlapping portfolio simulator executing exact `simulate_single_trade_with_rescore`
+    (staged 50% profit booking + completed-bar re-score `model_flip_exit` / `edge_decayed_exit` + PUT IV cushion)."""
+    raw_l = np.asarray(ev_l, float)
+    raw_s = np.asarray(ev_s, float)
+    cush_s = np.asarray(put_iv_cushion, float) if put_iv_cushion is not None else 0.0
+    eff_s = raw_s - cush_s
+    el = np.where(allow_long, raw_l, np.nan) if allow_long is not None else raw_l
+    es = np.where(allow_short, eff_s, np.nan) if allow_short is not None else eff_s
+    with np.errstate(invalid="ignore"):
+        margin_l = np.isnan(raw_s) | ((raw_l - raw_s) >= side_margin)
+        margin_s = np.isnan(raw_l) | ((raw_s - raw_l) >= side_margin)
+        ok_l = mask & ~np.isnan(el) & (el >= float(thr_l)) & margin_l
+        ok_s = mask & ~np.isnan(es) & (es >= float(thr_s)) & margin_s
+    cand = np.where(ok_l | ok_s)[0]
+    if not len(cand):
+        empty_tr = np.zeros((0, 3), float)
+        return (empty_tr, []) if return_details else empty_tr
+
+    d_h = d["High"].to_numpy(float)
+    d_l = d["Low"].to_numpy(float)
+    d_c = ex["close"].to_numpy(float)
+    day = ex["day"].to_numpy()
+    tmin = ex["tmin"].to_numpy(float)
+    atr = ex["atr"].to_numpy(float)
+    hl_b, tx_l, ts_l = int(setup_l[0]), float(setup_l[1]), float(setup_l[2])
+    hs_b, tx_s, ts_s = int(setup_s[0]), float(setup_s[1]), float(setup_s[2])
+
+    out = []
+    details: List[Dict[str, Any]] = []
+    free = -1
+    for i_np in cand:
+        i = int(i_np)
+        if i < free:
+            continue
+        if ok_l[i] and ok_s[i]:
+            long_ = float(el[i]) >= float(es[i])
+        else:
+            long_ = bool(ok_l[i])
+        if long_:
+            net_p, dur_k, why_x, mfe_p = simulate_single_trade_with_rescore(
+                i, 1, hl_b, tx_l, ts_l, d_h, d_l, d_c, day, tmin, atr, is_exp, iv_chg,
+                raw_l, raw_s, float(thr_s), cost_pts, delta=delta, tf_min=tf_min, auto_partial=auto_partial,
+            )
+            sgn = 1
+        else:
+            net_p, dur_k, why_x, mfe_p = simulate_single_trade_with_rescore(
+                i, -1, hs_b, tx_s, ts_s, d_h, d_l, d_c, day, tmin, atr, is_exp, iv_chg,
+                raw_s, raw_l, float(thr_l), cost_pts, delta=delta, tf_min=tf_min, auto_partial=auto_partial,
+            )
+            sgn = -1
+        if np.isnan(net_p):
+            continue
+        out.append((i, sgn, net_p))
+        if return_details:
+            details.append({"row": i, "side": sgn, "net_pts": round(float(net_p), 2), "dur": dur_k, "reason": why_x, "mfe_pts": round(float(mfe_p), 2)})
+        free = i + max(1, int(dur_k))
+    tr_arr = np.array(out, float).reshape(-1, 3)
+    return (tr_arr, details) if return_details else tr_arr
+
+
+def summarize_put_diagnostics(
+    details: List[Dict[str, Any]],
+    F: pd.DataFrame,
+    ex: pd.DataFrame,
+) -> Dict[str, Any]:
+    """Point 1: Summarize distance from VWAP (ATR units), IV/VIX level, 15-30m IV/VIX change, and exit reasons
+    across historical PUT trades (overall and specifically in DOWN regime)."""
+    puts = [r for r in details if int(r.get("side", 0)) < 0]
+    if not puts:
+        return {"total_puts": 0, "down_puts": 0, "avg_vwap_dist_atr": 0.0, "avg_entry_iv": 0.0, "avg_iv_chg_30m": 0.0, "exit_reasons": {}}
+    d_avg = F["d_avg"].to_numpy(float)
+    v_lvl = (F["v_lvl"].to_numpy(float) + 1.0) * 15.0 if "v_lvl" in F.columns else np.full(len(F), 15.0)
+    vj = ex["vix_jump_30m"].to_numpy(float) if "vix_jump_30m" in ex.columns else np.zeros(len(ex))
+    reg = ex["regime"].to_numpy()
+    atr = ex["atr"].to_numpy(float)
+
+    def _pack(sub: List[Dict[str, Any]]) -> Dict[str, Any]:
+        if not sub:
+            return {"trades": 0, "avg_pts": 0.0, "avg_vwap_dist_atr": 0.0, "avg_entry_iv": 0.0, "avg_iv_chg_30m": 0.0, "avg_mfe_atr": 0.0, "exit_reasons": {}}
+        idxs = [int(x["row"]) for x in sub]
+        reasons: Dict[str, int] = {}
+        for x in sub:
+            rk = str(x.get("reason") or "exit")
+            reasons[rk] = reasons.get(rk, 0) + 1
+        return {
+            "trades": len(sub),
+            "avg_pts": round(float(np.mean([float(x["net_pts"]) for x in sub])), 2),
+            "avg_vwap_dist_atr": round(float(np.mean([d_avg[i] for i in idxs])), 2),
+            "avg_entry_iv": round(float(np.mean([v_lvl[i] for i in idxs])), 2),
+            "avg_iv_chg_30m": round(float(np.mean([vj[i] for i in idxs])), 2),
+            "avg_mfe_atr": round(float(np.mean([float(x["mfe_pts"]) / max(atr[int(x["row"])], 1.0) for x in sub])), 2),
+            "exit_reasons": reasons,
+        }
+
+    dn_puts = [r for r in puts if str(reg[int(r["row"])]) == "DOWN"]
+    all_pack = _pack(puts)
+    dn_pack = _pack(dn_puts)
+    return {
+        "total_puts": all_pack["trades"],
+        "down_puts": dn_pack["trades"],
+        "all_puts": all_pack,
+        "down_regime_puts": dn_pack,
+        "avg_vwap_dist_atr": all_pack["avg_vwap_dist_atr"],
+        "avg_entry_iv": all_pack["avg_entry_iv"],
+        "avg_iv_chg_30m": all_pack["avg_iv_chg_30m"],
+        "exit_reasons": all_pack["exit_reasons"],
+    }
+
+
 __all__ = [
+    "AUTO_PARTIAL_ATR_MULT",
+    "AUTO_PARTIAL_MIN_R",
     "FastHistGBDT",
     "RELATED_FACTOR_FEATURES",
     "S1_PAPER_RISK",
@@ -1716,6 +2298,8 @@ __all__ = [
     "build_live_related_factor_row",
     "build_scalp_today_report",
     "enrich_open_position_status",
+    "entry_quality_masks",
+    "evaluate_live_entry_structure",
     "load_historical_related_factors",
     "load_scalp_trades_synced",
     "rescore_open_position",
@@ -1727,6 +2311,9 @@ __all__ = [
     "s1_write_bar_log",
     "scalp_trade_breakdown",
     "simulate_live_bracket_outcomes",
+    "simulate_portfolio_with_rescore",
+    "simulate_single_trade_with_rescore",
+    "summarize_put_diagnostics",
     "sync_read_open_pos",
     "sync_write_open_pos",
     "wrong_way_masks",

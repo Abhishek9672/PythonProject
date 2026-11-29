@@ -335,6 +335,7 @@ export function PriceChart({
 
   const lastRegime = bars.length > 0 ? bars[bars.length - 1]?.regime || "RANGE" : null;
   const tfTag = tf === "15m" ? "15m Decision" : tf === "5m" ? "5m Session" : "1m Micro";
+  const emaSpan = tf === "15m" ? 8 : tf === "5m" ? 12 : 20;
 
   return (
     <div className="chart-wrap" style={{ position: "relative", width: "100%" }}>
@@ -343,7 +344,7 @@ export function PriceChart({
         {" · "}
         <span style={{ color: "var(--warn)", fontWeight: 700 }}>— VWAP</span>
         {" · "}
-        <span style={{ color: "var(--accent)", fontWeight: 700 }}>— EMA 20</span>
+        <span style={{ color: "var(--accent)", fontWeight: 700 }}>— EMA {emaSpan}</span>
         {" · "}
         <span className="mut">- - Prev Close / Open</span>
         {lastRegime && (

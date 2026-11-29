@@ -22,6 +22,8 @@ from .logs import log
 from .scalp import S1_RULES, S1_VERSION, s1_spec_hash, s1_train
 
 S1_SPEC_FREEZE_FILE: Path = BASE_DIR / "scalp_spec_freeze.json"
+S1_STABILITY_AUDIT_FILE: Path = BASE_DIR / "scalp_stability_audit.json"
+S1_FII_SYNC_STATUS_FILE: Path = BASE_DIR / "fii_dii_sync_status.json"
 S1_TF_BENCHMARK_FILE: Path = BASE_DIR / "scalp_tf_benchmark.json"
 
 SECTOR_BASKETS: Dict[str, Tuple[str, ...]] = {
@@ -221,8 +223,9 @@ def fetch_and_append_nse_fii_dii(
     )
     after_ctx = read_fii_dii_context(path=target, validated=False)
     after_n = int(after_ctx.get("rows") or 0)
-    return {
+    res_sync = {
         "ok": True,
+        "synced_at": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
         "date": str(latest.get("date")),
         "fii": float(latest["fii"]),
         "dii": float(latest["dii"]),
@@ -231,6 +234,12 @@ def fetch_and_append_nse_fii_dii(
         "added": max(0, after_n - before_n),
         "information_only": True,
     }
+    try:
+        S1_FII_SYNC_STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        S1_FII_SYNC_STATUS_FILE.write_text(json.dumps(res_sync, indent=2))
+    except Exception:
+        pass
+    return res_sync
 
 
 def read_fii_dii_context(path: Optional[Path] = None, validated: bool = False) -> Dict[str, Any]:
@@ -1284,10 +1293,13 @@ def freeze_scalp_spec(
     path: Optional[Path] = None,
     now: Optional[datetime] = None,
     target_trades: int = 200,
+    review_window_days: int = 90,
     require_clean_git: bool = False,
+    stability_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Freeze the active scalper specification (`spec_id`, `tf`, `version`, `config_id`, `git_commit`, `frozen_since`)
-    so forward paper/shadow trades accumulate cleanly on new days without holdout re-tuning."""
+    """Points 10, 12, 13 & 14: Freeze the active scalper specification (`spec_id`, `tf`, `version`, `config_id`, `git_commit`),
+    embedding the 3-run stability proof and a realistic 3-month (`90`-day) review horizon alongside the strict
+    100-trade / 0.95-DSR / CI>0 live-capital gate."""
     import subprocess
 
     from .governance import git_head_commit
@@ -1320,9 +1332,36 @@ def freeze_scalp_spec(
     now_s = now_dt.strftime("%Y-%m-%d %H:%M:%S")
     reset_at = str(prev.get("forward_reset_at") or "")
     since_s = max(now_s, reset_at) if reset_at else now_s
+    cur_spec = s1_spec_hash()
+
+    stab_summary: Optional[Dict[str, Any]] = None
+    stab_file = stability_path or S1_STABILITY_AUDIT_FILE
+    if stab_file.exists():
+        try:
+            st_raw = json.loads(stab_file.read_text())
+            if st_raw.get("spec_id") == cur_spec:
+                stab_summary = {
+                    "stable": bool(st_raw.get("stable")),
+                    "runs_checked": int(st_raw.get("runs_checked", 3)),
+                    "checked_at": st_raw.get("checked_at"),
+                    "sel_trades": st_raw.get("sel_trades"),
+                    "sel_calls": st_raw.get("sel_calls"),
+                    "sel_puts": st_raw.get("sel_puts"),
+                    "tradable_sides": st_raw.get("tradable_sides"),
+                }
+        except Exception:
+            stab_summary = None
+
+    sel_rep = ((M or {}).get("report") or {}).get("selection") or {}
+    sel_days = max(1, int(sel_rep.get("days") or 969))
+    sel_trades_n = int(sel_rep.get("trades") or 0)
+    est_per_day = round(sel_trades_n / sel_days, 3) if sel_trades_n > 0 else 0.1
+    trading_sessions_90d = int(round(review_window_days * 5.0 / 7.0 * 0.96))
+    est_90d_trades = max(1, int(round(est_per_day * trading_sessions_90d)))
+
     payload = {
         "frozen": True,
-        "spec_id": s1_spec_hash(),
+        "spec_id": cur_spec,
         "tf": str((M or {}).get("tf") or "15m"),
         "version": (M or {}).get("version", S1_VERSION),
         "config_id": s1_config_fingerprint(M) if M and M.get("ok") else f"{S1_VERSION}-frozen",
@@ -1331,9 +1370,15 @@ def freeze_scalp_spec(
         "frozen_date": since_s[:10],
         "holdout_last_date": str((M or {}).get("last") or ""),
         "target_trades": int(target_trades),
+        "review_window_days": int(review_window_days),
+        "review_horizon_months": round(review_window_days / 30.0, 1),
+        "expected_trades_per_day": est_per_day,
+        "expected_trades_in_review_window": est_90d_trades,
         "go_live_min_trades": 100,
         "go_live_min_dsr": 0.95,
-        "target_weeks": 6,
+        "require_ci_positive": True,
+        "no_retrain_during_forward_test": True,
+        "stability_audit": stab_summary,
         "reset_count": int(prev.get("reset_count") or 0),
     }
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -1482,7 +1527,10 @@ def get_spec_freeze_status(
             if "rs" in non_prac.columns:
                 fwd_net_rs = round(float(pd.to_numeric(non_prac["rs"], errors="coerce").fillna(0.0).sum()), 0)
 
-    pct = round(min(100.0, 100.0 * fwd_all / target_n), 1)
+    pct_trades = round(min(100.0, 100.0 * fwd_all / target_n), 1)
+    rev_days = max(1, int(meta.get("review_window_days", 90)))
+    pct_time = round(min(100.0, 100.0 * days_elapsed / rev_days), 1)
+    pct = max(pct_trades, pct_time)
     return {
         "frozen": bool(meta.get("frozen", True) and spec_matches),
         "spec_matches": spec_matches,
@@ -1494,6 +1542,8 @@ def get_spec_freeze_status(
         "frozen_since": frozen_since,
         "frozen_date": frozen_date,
         "days_elapsed": days_elapsed,
+        "review_window_days": rev_days,
+        "expected_trades_in_review_window": int(meta.get("expected_trades_in_review_window") or 0),
         "target_trades": target_n,
         "forward_trades": fwd_all,
         "forward_exec_trades": fwd_exec,
@@ -1501,7 +1551,8 @@ def get_spec_freeze_status(
         "forward_puts": fwd_puts,
         "forward_net_rs": fwd_net_rs,
         "progress_pct": pct,
-        "ready_for_review": fwd_all >= target_n,
+        "ready_for_review": bool(fwd_all >= target_n or days_elapsed >= rev_days),
+        "stability_audit": meta.get("stability_audit"),
         "reset_count": int(meta.get("reset_count") or 0),
         "forward_breakdown": scalp_trade_breakdown(non_prac, target_review_trades=target_n),
         "forward_gate": _forward_go_live_metrics(non_prac, min_trades=min_live_n, min_dsr=min_live_dsr),

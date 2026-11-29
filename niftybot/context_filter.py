@@ -273,7 +273,10 @@ def build_context_inputs(
         "options": {
             "atm_strike": oc.get("atm"),
             "atm_iv": oc.get("atm_iv"),
+            "pe_iv": oc.get("pe_iv"),
             "iv_chg": oc.get("iv_chg"),
+            "iv_jump_30m": oc.get("iv_jump_30m"),
+            "put_iv_jump_30m": oc.get("put_iv_jump_30m"),
             "iv_skew_pe_minus_ce": oc.get("iv_skew"),
             "pcr": oc.get("pcr"),
             "max_pain": oc.get("max_pain"),
@@ -378,13 +381,17 @@ def evaluate_microstructure_gates(
         if reg == "FLAT" and ev < 0.75:
             reasons.append("midday chop window (11:30–13:30 IST) with FLAT regime & weak EV")
 
-    # 3. IV Crush & VIX Direction Filter
+    # 3. IV Crush, 15-30m PUT IV Jump, & VIX Direction Filter (Point 3)
     vix_chg = inputs.get("vix_chg_pct")
     if side == "PUT" and vix_chg is not None and float(vix_chg) <= -3.5:
         reasons.append(f"India VIX falling sharply ({float(vix_chg):+.1f}%) — high PUT IV-crush risk")
-    use_iv_chg = iv_change_pts if iv_change_pts is not None else (inputs.get("options") or {}).get("iv_chg")
+    opt_in = inputs.get("options") or {}
+    use_iv_chg = iv_change_pts if iv_change_pts is not None else opt_in.get("iv_chg")
     if use_iv_chg is not None and float(use_iv_chg) <= -1.2:
         reasons.append(f"ATM IV crushing ({float(use_iv_chg):+.2f} vol pts) — option vega headwind")
+    put_iv_j30 = opt_in.get("put_iv_jump_30m") if opt_in.get("put_iv_jump_30m") is not None else opt_in.get("iv_jump_30m")
+    if side == "PUT" and put_iv_j30 is not None and float(put_iv_j30) >= 1.5:
+        reasons.append(f"ATM Put IV jumped {float(put_iv_j30):+.2f} vol pts in last 15-30m — post-spike IV-crush risk")
 
     return {"ok": len(reasons) == 0, "reasons": reasons}
 
@@ -1027,7 +1034,8 @@ def manage_scalp_tick(
             pos["scaled_trailed"] = True
             pos["trailed"] = True
 
-    # Item #16 & #9: Check primary stops & target BEFORE reversal/dead-money so same-tick target labels stay accurate!
+    # Item #16 & #9: Check primary stops & full target BEFORE intermediate staged partial or reversal/dead-money
+    # so an instant full-target fill closes cleanly in one order rather than splitting into two same-tick orders!
     if sg * (price - float(pos["stop"])) <= 0:
         return ("trail_stop" if pos.get("trailed") and pts > 0 else "stop"), net_rs, opt_pts
     if net_rs <= -hard_loss_cap_rs:
@@ -1043,6 +1051,23 @@ def manage_scalp_tick(
                 pos["stop"] = tgt_lock
         else:
             return "target", net_rs, opt_pts
+
+    # Point 8: Automatic staged profit booking (`50%` at `max(1.5*ATR, 1.15*stop)`, remainder trails with breakeven+cost lock)
+    stop_r_part = abs(float(pos.get("stop_pts") or (float(pos["entry"]) - float(pos.get("init_stop", pos["stop"])))))
+    if trail and not pos.get("auto_partial_done") and atr_pts > 0 and stop_r_part > 0:
+        partial_trig_pts = max(1.5 * atr_pts, 1.15 * stop_r_part)
+        if pos["mfe_pts"] >= partial_trig_pts and pts > 0:
+            from .scalp_v4 import apply_open_position_action
+
+            partial_row, _ = apply_open_position_action(
+                "auto_book_50pct", pos, float(price), now, lot, opt_pts, 0.0
+            )
+            if partial_row is not None:
+                pos.setdefault("_pending_partial_rows", []).append(partial_row)
+            opt_pts = float(s1_sim_option_pnl(pos, float(price), now, None, chain_pub)["option_pts"]) if realistic else (
+                float(pos.get("delta", delta)) * pts - float(pos["cost"])
+            )
+            net_rs = round(opt_pts * lot * int(pos["lots"]), 0)
 
     if trail and pos.get("scaled_trailed") and atr_opt > 0 and peak_opt > 0:
         giveback = (
@@ -1393,6 +1418,14 @@ def s1_text(M: Dict[str, Any], R: Optional[Dict[str, Any]] = None) -> str:
         ("by regime " if rp.get("regime_basis") != "anyway" else "anyway by regime ")
         + " | ".join(f"{r} {v.get('trades', 0)} tr {v.get('avg_pts', 0):+.2f}" for r, v in rp["by_regime"].items())
     )
+    pdiag = rp.get("put_diagnostics") or {}
+    if pdiag.get("total_puts"):
+        dn_d = pdiag.get("down_regime_puts") or {}
+        lines.append(
+            f"put-diag  {pdiag['total_puts']} PUTs (DOWN: {dn_d.get('trades', 0)} tr {dn_d.get('avg_pts', 0.0):+.2f}p) | "
+            f"d_vwap {pdiag.get('avg_vwap_dist_atr', 0.0):+.2f}xATR, IV {pdiag.get('avg_entry_iv', 0.0):.1f} "
+            f"(30m Δ{pdiag.get('avg_iv_chg_30m', 0.0):+.2f}%), exits {pdiag.get('exit_reasons', {})}"
+        )
     lines.append("VERDICT   " + ("EDGE PROVEN - " if M["gate"]["ok"] else "NO TRADE - ") + str(M["gate"]["why"]))
     if R:
         lines.append(

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import types
 from pathlib import Path
@@ -462,3 +463,117 @@ class TestAuditWavesOneToThree(Base):
         self.assertEqual(r1["added"], 1)
         self.assertEqual(r2["added"], 0)  # duplicate date in ISO format deduplicated cleanly!
         self.assertTrue(r1["information_only"])
+
+    def test_wave5_put_call_extension_iv_trigger_closed_rescore_staged_exits_and_forward_plan(self) -> None:
+        from niftybot.scalp_v4 import (
+            build_daily_and_recent_summary,
+            evaluate_live_entry_structure,
+            rescore_open_position,
+            simulate_single_trade_with_rescore,
+        )
+
+        # Point 11: Production EV grid floor >= +0.50 option pts after costs
+        self.assertGreaterEqual(float(b.S1_EV_GRID[0]), 0.50)
+
+        # Points 2, 3, 4 & 5: Symmetric VWAP extension cap, PUT 15-30m IV jump rule, and real trigger check
+        base_f = {
+            "d_avg": -2.4, "pb_in_dn": 0.0, "pb_in_up": 0.0, "r1": -0.35, "r2": -0.5,
+            "body": -0.4, "upw": 0.1, "loww": 0.1, "or_hi": 0.0, "or_lo": 0.0,
+            "d_pdh": -1.0, "d_pdl": 1.0, "oc_iv_chg": 0.0,
+        }
+        base_ex = {"close": 24800.0, "regime": "DOWN", "prior_dhi": 25000.0, "prior_dlo": 24790.0, "vix_jump_30m": 0.0}
+        # Stretched PUT (> 2x ATR below VWAP without pb_in_dn) -> blocked
+        st_str_p = evaluate_live_entry_structure("PUT", pd.Series(base_f), pd.Series(base_ex))
+        self.assertFalse(st_str_p["ok"])
+        self.assertIn("stretched", st_str_p["reason"])
+        # Pullback bounce + bearish rejection (`pb_in_dn > 0`) -> allowed with `rejected_pullback_dn` trigger
+        st_pb_p = evaluate_live_entry_structure("PUT", pd.Series({**base_f, "pb_in_dn": 0.6}), pd.Series(base_ex))
+        self.assertTrue(st_pb_p["ok"])
+        self.assertEqual(st_pb_p["trigger"], "rejected_pullback_dn")
+        # Stretched CALL (> 2x ATR above VWAP without pb_in_up) -> blocked; with pb_in_up + bullish candle -> allowed
+        f_call_str = {**base_f, "d_avg": 2.4, "r1": 0.35, "r2": 0.5, "body": 0.4}
+        ex_up = {**base_ex, "regime": "UP"}
+        self.assertFalse(evaluate_live_entry_structure("CALL", pd.Series(f_call_str), pd.Series(ex_up))["ok"])
+        self.assertTrue(evaluate_live_entry_structure("CALL", pd.Series({**f_call_str, "pb_in_up": 0.6}), pd.Series(ex_up))["ok"])
+        # PUT IV jump rule: moderate jump (+0.8 vol pts) adds +0.50p EV cushion; spike (+1.8 vol pts) blocks PUT
+        f_put_ok = pd.Series({**base_f, "d_avg": -1.1})
+        st_mod_iv = evaluate_live_entry_structure("PUT", f_put_ok, pd.Series(base_ex), iv_jump_30m=0.8)
+        self.assertTrue(st_mod_iv["ok"])
+        self.assertEqual(st_mod_iv["iv_cushion_pts"], 0.50)
+        st_spk_iv = evaluate_live_entry_structure("PUT", f_put_ok, pd.Series(base_ex), iv_jump_30m=1.8)
+        self.assertFalse(st_spk_iv["ok"])
+        self.assertIn("IV jump", st_spk_iv["reason"])
+
+        # Points 6 & 7: Re-score runs ONLY on completed 15m candles (`confirmed=True`) and matches backtest rescore
+        pos_rs = {
+            "side": "CALL", "sg": 1, "entry": 25000.0, "stop": 24950.0, "cost": 2.0,
+            "tf_min": 15, "entry_bar": "10:00", "entry_time": "2026-11-26 10:15:00",
+        }
+        r_forming = {
+            "confirmed": False, "bar": "10:15", "cost_pts": 2.0, "thr_sides": {"CALL": 0.5, "PUT": 0.5},
+            "sides": {"CALL": {"ev": -4.0}, "PUT": {"ev": 2.5}},
+        }
+        now_20m = dt.datetime(2026, 11, 26, 10, 36, 0, tzinfo=IST)
+        self.assertIsNone(rescore_open_position(pos_rs, r_forming, now_20m, 25010.0, net_rs=500.0))
+        r_closed = {**r_forming, "confirmed": True, "bar": "10:30"}
+        self.assertEqual(rescore_open_position(pos_rs, r_closed, now_20m, 25010.0, net_rs=500.0), "model_flip_exit")
+
+        # Backtest single-trade rescore simulator triggers `model_flip_exit` on bar close
+        _, dur_bt, why_bt, _ = simulate_single_trade_with_rescore(
+            0, 1, 6, 3.0, 1.7,
+            np.array([25000.0, 25010.0, 25015.0]), np.array([24990.0, 24995.0, 25000.0]), np.array([25000.0, 25006.0, 25010.0]),
+            np.array([20261126, 20261126, 20261126]), np.array([60.0, 75.0, 90.0]), np.array([30.0, 30.0, 30.0]),
+            np.zeros(3), np.zeros(3),
+            np.array([1.2, -3.5, -3.5]), np.array([-2.0, 1.2, 1.2]),
+            0.5, 2.0, delta=0.5, tf_min=15,
+        )
+        self.assertEqual(why_bt, "model_flip_exit")
+        self.assertEqual(dur_bt, 1)
+
+        # Point 8, 1 & 9: Automatic 50% staged profit booking on 2-lot position + exact peak vs realized capture % in summary
+        eng = b.ScalpEngine(types.SimpleNamespace(intraday=lambda *a, **k: None), enforce_prod=False)
+        now_p = dt.datetime(2026, 11, 26, 10, 15, 0, tzinfo=IST)
+        R_put = {
+            "bar": "10:00", "tf": "15m", "tf_min": 15, "signal": "BUY PUT", "best": "PUT",
+            "price": 25000.0, "vwap": 25030.0, "vwap_dist_atr": -1.0, "vix_lvl": 14.8, "vix_jump_30m_pct": 0.2,
+            "trigger": "rejected_pullback_dn", "cost_pts": 1.0, "live_cost_pts": 1.0, "regime": "DOWN",
+            "ev_best": 1.1, "ev_live": 1.1, "atr_pts": 12.0, "delta": 0.5,
+            "sides": {"PUT": {"ev": 1.1, "p_win": 0.62, "trigger": "rejected_pullback_dn"}, "CALL": {"ev": -2.0, "p_win": 0.3}},
+            "setup": {"hold": 6, "hold_min": 90, "target_pts": 40.0, "stop_pts": 10.0},
+        }
+        oc_live = {"atm": 25000, "atm_iv": 14.6, "pe_iv": 15.1, "put_iv_jump_30m": 0.25, "pe": 70.0, "pe_bid": 69.5, "pe_ask": 70.5, "spread_pts": 1.0}
+        opened = eng.paper.open(R_put, now_p, premium=70.0, kind="signal", side="PUT", chain_pub=oc_live, config_id="s1-v7-test")
+        self.assertIsNotNone(opened)
+        self.assertGreaterEqual(opened["lots"], 2)
+        # Move +22 Nifty pts in PUT favor (> max(1.5*12=18, 1.15*10=11.5), < 40 target) -> auto_book_50pct fires!
+        oc_win1 = {**oc_live, "pe": 81.5, "pe_bid": 81.0, "pe_ask": 82.0}
+        oc_win2 = {**oc_live, "pe": 79.5, "pe_bid": 79.0, "pe_ask": 80.0}
+        eng.paper.on_tick(24978.0, now_p + dt.timedelta(minutes=16), delta=0.5, chain_pub=oc_win1)
+        self.assertIsNotNone(eng.paper.pos)
+        self.assertTrue(eng.paper.pos["auto_partial_done"])
+        # Close remaining runner at 24982.0
+        eng.paper.close_now(24982.0, now_p + dt.timedelta(minutes=25), reason="profit_trail", delta=0.5, chain_pub=oc_win2)
+        trades_df = b.ScalpPaper.trades()
+        self.assertTrue((trades_df["reason"] == "auto_book_50pct").any())
+        self.assertTrue(trades_df["vwap_dist_atr"].notna().all())
+        self.assertTrue(trades_df["entry_iv"].notna().all())
+        self.assertTrue(trades_df["peak_rs"].notna().all())
+        sum_rep = build_daily_and_recent_summary(trades_df, now_p.date())
+        self.assertGreater(sum_rep["summary_card"]["peak_measured_trades"], 0)
+        self.assertGreater(sum_rep["summary_card"]["capture_pct"], 50)
+
+        # Points 10, 12 & 13: Stability file saved next to freeze + 90d (3m) review window + strict 100tr / 0.95 DSR go-live gate
+        stab_file = b.BASE_DIR / "scalp_stability_audit.json"
+        stab_file.write_text(json.dumps({
+            "stable": True, "runs_checked": 3, "checked_at": "2026-11-29 21:00:00",
+            "spec_id": b.s1_spec_hash(), "sel_trades": 64, "sel_calls": 44, "sel_puts": 20,
+            "tradable_sides": {"CALL": True, "PUT": True},
+        }))
+        fz_v7 = b.freeze_scalp_spec(
+            {"tf": "15m", "version": b.S1_VERSION, "ok": True, "last": "2026-11-27", "report": {"selection": {"days": 969, "trades": 64}}},
+            now=now_p, stability_path=stab_file,
+        )
+        self.assertEqual(fz_v7["review_window_days"], 90)
+        self.assertEqual(fz_v7["go_live_min_trades"], 100)
+        self.assertEqual(fz_v7["go_live_min_dsr"], 0.95)
+        self.assertTrue(fz_v7["stability_audit"]["stable"])

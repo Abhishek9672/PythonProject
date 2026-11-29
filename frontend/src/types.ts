@@ -368,6 +368,8 @@ export interface SpecFreezeStatus {
   frozen_since: string;
   frozen_date: string;
   days_elapsed: number;
+  review_window_days?: number;
+  expected_trades_in_review_window?: number;
   target_trades: number;
   forward_trades: number;
   forward_exec_trades: number;
@@ -376,6 +378,13 @@ export interface SpecFreezeStatus {
   forward_net_rs: number;
   progress_pct: number;
   ready_for_review: boolean;
+  stability_audit?: {
+    stable: boolean;
+    runs_checked: number;
+    sel_trades?: number;
+    sel_calls?: number;
+    sel_puts?: number;
+  } | null;
   forward_gate?: {
     ok: boolean;
     trades: number;

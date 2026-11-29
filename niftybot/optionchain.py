@@ -138,6 +138,7 @@ def oc_summary(js: dict, spot: float | None = None, now: datetime | None = None)
            "spot": round(spot, 2), "atm": atm, "ce": ce["ltp"], "pe": pe["ltp"],
            "ce_bid": ce["bid"], "ce_ask": ce["ask"], "ce_spread": ce_sp, "ce_oi": int(ce["oi"]), "ce_vol": int(ce["vol"]),
            "pe_bid": pe["bid"], "pe_ask": pe["ask"], "pe_spread": pe_sp, "pe_oi": int(pe["oi"]), "pe_vol": int(pe["vol"]),
+           "ce_iv": ce["iv"], "pe_iv": pe["iv"],
            "atm_iv": atm_iv, "iv_skew": iv_skew, "max_pain": max_pain,
            "greeks": {"CALL": g_ce, "PUT": g_pe},
            "ladder": ladder,
@@ -346,6 +347,7 @@ class OptionChainWatch:
         self.on_update = on_update or (lambda s: None)
         self.last: dict | None = None
         self.prev: dict | None = None
+        self._iv_hist: list[tuple[float, float, float | None]] = []
         self.error: str | None = None
         self.error_count: int = 0
         self.heartbeat_t: float = 0.0
@@ -357,12 +359,25 @@ class OptionChainWatch:
         S = oc_summary(js, cur_spot, now)
         if S is None:
             raise RuntimeError("option chain reply had no usable rows")
+        now_ep = now.timestamp()
         if self.last:
             self.prev = self.last
             if self.prev.get("atm_iv") and S.get("atm_iv"):
                 S["iv_chg"] = round(S["atm_iv"] - self.prev["atm_iv"], 2)
             if self.prev.get("pcr") and S.get("pcr"):
                 S["pcr_chg"] = round(S["pcr"] - self.prev["pcr"], 3)
+        cur_atm_iv = S.get("atm_iv")
+        cur_pe_iv = S.get("pe_iv") if S.get("pe_iv") is not None else cur_atm_iv
+        if cur_atm_iv is not None:
+            self._iv_hist = [(t0, a0, p0) for (t0, a0, p0) in self._iv_hist if (now_ep - t0) <= 2100.0]
+            win_15_30 = [(t0, a0, p0) for (t0, a0, p0) in self._iv_hist if 600.0 <= (now_ep - t0) <= 2100.0]
+            if win_15_30:
+                S["iv_jump_30m"] = round(max(float(cur_atm_iv) - a0 for _, a0, _ in win_15_30), 2)
+                if cur_pe_iv is not None:
+                    pe_refs = [p0 for _, _, p0 in win_15_30 if p0 is not None]
+                    if pe_refs:
+                        S["put_iv_jump_30m"] = round(max(float(cur_pe_iv) - float(p0) for p0 in pe_refs), 2)
+            self._iv_hist.append((now_ep, float(cur_atm_iv), float(cur_pe_iv) if cur_pe_iv is not None else None))
         S["t"] = time.time()
         self.last, self.error = S, None
         oc_record({k: v for k, v in S.items() if k != "t"}, now.date())

@@ -34,7 +34,15 @@ ALLOWED_TRANSITIONS = {
     "CANCEL_PENDING": {"CANCEL_PENDING", "CANCELLED", "COMPLETE", "UNKNOWN"},
     "UNKNOWN": set(ORDER_STATES),            # resolved later from the broker's records
 }
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
+SCALP_EXTRA_SCHEMA_COLS: tuple[tuple[str, str], ...] = (
+    ("vwap_dist_atr", "REAL"),
+    ("entry_iv", "REAL"),
+    ("iv_chg", "REAL"),
+    ("peak_opt_pts", "REAL"),
+    ("peak_rs", "REAL"),
+    ("capture_pct", "REAL"),
+)
 
 
 class ExecDB:
@@ -69,7 +77,8 @@ class ExecDB:
             kind TEXT, side TEXT, entry_time TEXT, entry REAL, target REAL, stop REAL, exit_by TEXT,
             exit_time TEXT, exit REAL, reason TEXT, nifty_pts REAL, option_pts REAL, rs_lot REAL,
             regime TEXT, ev REAL, lots REAL, premium REAL, used REAL, rs REAL, config_id TEXT,
-            quality_score REAL, fill_ratio REAL, slippage_pts REAL, spread_pts REAL, valid INTEGER
+            quality_score REAL, fill_ratio REAL, slippage_pts REAL, spread_pts REAL, valid INTEGER,
+            vwap_dist_atr REAL, entry_iv REAL, iv_chg REAL, peak_opt_pts REAL, peak_rs REAL, capture_pct REAL
         );
         CREATE TABLE IF NOT EXISTS scalp_trades_archive(
             seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -77,6 +86,7 @@ class ExecDB:
             exit_time TEXT, exit REAL, reason TEXT, nifty_pts REAL, option_pts REAL, rs_lot REAL,
             regime TEXT, ev REAL, lots REAL, premium REAL, used REAL, rs REAL, config_id TEXT,
             quality_score REAL, fill_ratio REAL, slippage_pts REAL, spread_pts REAL, valid INTEGER,
+            vwap_dist_atr REAL, entry_iv REAL, iv_chg REAL, peak_opt_pts REAL, peak_rs REAL, capture_pct REAL,
             archived_at TEXT
         );
         CREATE TABLE IF NOT EXISTS scalp_open_pos(
@@ -122,6 +132,11 @@ class ExecDB:
             cols = {r[1] for r in self.con.execute("PRAGMA table_info(orders)")}
             if "stop_price" not in cols:
                 self.con.execute("ALTER TABLE orders ADD COLUMN stop_price REAL")
+        for tbl_name in ("scalp_trades", "scalp_trades_archive"):
+            existing_sc = {r[1] for r in self.con.execute(f"PRAGMA table_info({tbl_name})")}
+            for col_n, col_t in SCALP_EXTRA_SCHEMA_COLS:
+                if col_n not in existing_sc:
+                    self.con.execute(f"ALTER TABLE {tbl_name} ADD COLUMN {col_n} {col_t}")
         if ver < SCHEMA_VERSION:
             self.con.execute("INSERT OR REPLACE INTO meta VALUES('schema_version', ?)", (str(SCHEMA_VERSION),))
             self.event("-", "SCHEMA_MIGRATED", f"{ver} -> {SCHEMA_VERSION}")

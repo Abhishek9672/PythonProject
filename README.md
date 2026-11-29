@@ -20,11 +20,11 @@ Paper trading with ₹1,00,000 by default. Live trading uses Angel One. Not inve
 
 <!-- AUTO-DOC:START -->
 ### Live Code & Validation Snapshot (Auto-Synced by `python nifty50_bot.py docs`)
-- **Scalper Version & Config Fingerprint**: `s1-v6` (`s1-v6:production:8e63b92:aa0ee52ffb`) · Mode: `PAPER SIMULATION`
+- **Scalper Version & Config Fingerprint**: `s1-v7` (`s1-v7:production:830e292:05e3077b7c`) · Mode: `PAPER SIMULATION`
 - **Modern Tech Stack**: `FastAPI` + `Pydantic v2` + `APScheduler` + `DuckDB/Parquet` + `React/TypeScript/Vite` (`Lightweight Charts` + `TanStack Query`) + `Docker/systemd`
-- **Causal 1m Inputs & Automated Tests**: `76` features · `313` unit & integration tests
-- **Purged Walk-Forward (`1209`d, Purge `12` bars, Embargo `1`d)**: Selection `295` tr (`+1.49p`, PF `1.19`) · Untouched Holdout `7` tr (`71.4%` win, **`+7.06p`**, **PF `2.22`**)
-- **Selection-Bias Audit (`296` trials)**: Deflated Sharpe `DSR = 0.022` · `PBO = 27.3%` · Holdout 95% Block-Bootstrap CI `[-10.69, 26.97]p` (`P(>0) = 0.822`)
+- **Causal 1m Inputs & Automated Tests**: `76` features · `314` unit & integration tests
+- **Purged Walk-Forward (`1209`d, Purge `12` bars, Embargo `1`d)**: Selection `50` tr (`+1.92p`, PF `1.26`) · Untouched Holdout `0` tr (`—%` win, **`+0.00p`**, **PF `—`**)
+- **Selection-Bias Audit (`392` trials)**: Deflated Sharpe `DSR = 0.0` · `PBO = 100.0%` · Holdout 95% Block-Bootstrap CI `[0.0, 0.0]p` (`P(>0) = 0.0`)
 - **Canonical Full Specification**: [docs/SYSTEM_SPEC.md](docs/SYSTEM_SPEC.md)
 <!-- AUTO-DOC:END -->
 
@@ -133,7 +133,7 @@ To run the live pre-trade **Claude Context Analyst** on your **Claude Pro / Max 
 | `python nifty50_bot.py history-volume --years 5` | Downloads 5-min or `--minutes 1` candles with volume for the 15 heaviest Nifty stocks into `data/history_vol/` |
 | `python nifty50_bot.py volume-test` | Tests on unseen days whether 15-stock price-volume inputs add proven edge (`--minutes 1` for 1m flow) |
 | `python nifty50_bot.py flow-test` | Tests recorded 5-second live money flow (`data/flow/`) once 15+ trading days are collected |
-| `python -m unittest discover -s tests -v` | Runs all **313** offline automated unit & integration tests |
+| `python -m unittest discover -s tests -v` | Runs all **314** offline automated unit & integration tests |
 
 ## Daily schedule (automatic on Mac)
 - **9:05 AM, Mon–Fri:** the bot starts by itself and runs the pre-market checks. On NSE holidays it exits; it uses NSE's official holiday list.

@@ -6,7 +6,7 @@ import json
 import time
 import uuid
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -26,6 +26,7 @@ from .scalp_v4 import (
     FastHistGBDT,
     apply_open_position_action,
     archive_invalid_manual_rows,
+    evaluate_live_entry_structure,
     s1_option_ev,
     wrong_way_reason,
 )
@@ -114,6 +115,86 @@ def build_fold_parity_payload(
     }
 
 
+def fit_live_scalp_heads(
+    X: np.ndarray,
+    rv: np.ndarray,
+    Ylive: np.ndarray,
+    allow_call: np.ndarray,
+    allow_put: np.ndarray,
+    reg_at: np.ndarray,
+    outs: Dict[Tuple[int, int], Any],
+    active_setups: Sequence[Tuple[int, float, float]],
+    si_mid: int,
+    tx_mid: float,
+    L: Tuple[int, int],
+    S: Tuple[int, int],
+    d: pd.DataFrame,
+    atr_pts: np.ndarray,
+    dir_rep: Dict[str, Any],
+    l2: float,
+    l2_reg: float,
+) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+    """Fit live global, side-conditioned, per-regime Ridge, and residual Histogram GBDT heads."""
+    from .scalp import S1_REGIMES, _daycode, _ridge_multi_fit, _shift
+
+    mu_l, sd_l, ym_l, W_l = _ridge_multi_fit(X[rv], Ylive, l2)
+    Plive_tr = ym_l + ((X[rv] - mu_l) / sd_l) @ W_l
+    c_rv, p_rv = allow_call[rv], allow_put[rv]
+    mu_lc, sd_lc, ym_lc, W_lc = (
+        _ridge_multi_fit(X[rv[c_rv]], Ylive[c_rv][:, [0, 2]], l2) if c_rv.sum() >= 200 else (mu_l, sd_l, ym_l[[0, 2]], W_l[:, [0, 2]])
+    )
+    mu_lp, sd_lp, ym_lp, W_lp = (
+        _ridge_multi_fit(X[rv[p_rv]], Ylive[p_rv][:, [1, 3]], l2) if p_rv.sum() >= 200 else (mu_l, sd_l, ym_l[[1, 3]], W_l[:, [1, 3]])
+    )
+    Plive_tr[:, [0, 2]] = ym_lc + ((X[rv] - mu_lc) / sd_lc) @ W_lc
+    Plive_tr[:, [1, 3]] = ym_lp + ((X[rv] - mu_lp) / sd_lp) @ W_lp
+
+    regime_models: Dict[str, Any] = {}
+    reg_rv = reg_at[rv]
+    for rg in S1_REGIMES:
+        m_rg = reg_rv == rg
+        if m_rg.sum() >= 160:
+            mu_r, sd_r, ym_r, W_r = _ridge_multi_fit(X[rv[m_rg]], Ylive[m_rg], l2_reg)
+            Plive_tr[m_rg] = 0.25 * Plive_tr[m_rg] + 0.75 * (ym_r + ((X[rv[m_rg]] - mu_r) / sd_r) @ W_r)
+            regime_models[rg] = {"mu": mu_r.tolist(), "sd": sd_r.tolist(), "ym": [float(v) for v in ym_r], "w": W_r.tolist()}
+
+    rv_m = rv[np.isfinite(outs[(si_mid, 1)][3][rv]) & np.isfinite(outs[(si_mid, -1)][3][rv])]
+    if len(rv_m) < 40:
+        rv_m = rv
+    ymid = np.nan_to_num(np.column_stack([outs[(si_mid, 1)][3][rv_m], outs[(si_mid, -1)][3][rv_m]]), nan=0.0)
+    c_rvm, p_rvm, reg_rvm = allow_call[rv_m], allow_put[rv_m], reg_at[rv_m]
+    mu_m, sd_m, ym_m, W_m = _ridge_multi_fit(X[rv_m], ymid, l2)
+    Pmid_tr = ym_m + ((X[rv_m] - mu_m) / sd_m) @ W_m
+    if c_rvm.sum() >= 200:
+        mu_mc, sd_mc, ym_mc, W_mc = _ridge_multi_fit(X[rv_m[c_rvm]], ymid[c_rvm, 0:1], l2)
+        Pmid_tr[:, 0:1] = ym_mc + ((X[rv_m] - mu_mc) / sd_mc) @ W_mc
+    if p_rvm.sum() >= 200:
+        mu_mp, sd_mp, ym_mp, W_mp = _ridge_multi_fit(X[rv_m[p_rvm]], ymid[p_rvm, 1:2], l2)
+        Pmid_tr[:, 1:2] = ym_mp + ((X[rv_m] - mu_mp) / sd_mp) @ W_mp
+    for rg in S1_REGIMES:
+        m_rg = reg_rvm == rg
+        if m_rg.sum() >= 160:
+            mu_mr, sd_mr, ym_mr, W_mr = _ridge_multi_fit(X[rv_m[m_rg]], ymid[m_rg], l2_reg)
+            Pmid_tr[m_rg] = 0.25 * Pmid_tr[m_rg] + 0.75 * (ym_mr + ((X[rv_m[m_rg]] - mu_mr) / sd_mr) @ W_mr)
+    rv_gb_l = rv_m[c_rvm] if c_rvm.sum() >= 200 else rv_m
+    res_l = (ymid[c_rvm, 0] - Pmid_tr[c_rvm, 0]) if c_rvm.sum() >= 200 else (ymid[:, 0] - Pmid_tr[:, 0])
+    rv_gb_s = rv_m[p_rvm] if p_rvm.sum() >= 200 else rv_m
+    res_s = (ymid[p_rvm, 1] - Pmid_tr[p_rvm, 1]) if p_rvm.sum() >= 200 else (ymid[:, 1] - Pmid_tr[:, 1])
+    gbdt_live = {
+        "long": FastHistGBDT(n_trees=12, lr=0.10, min_leaf=60, l2_leaf=35.0).fit(X[rv_gb_l], res_l).to_dict(),
+        "short": FastHistGBDT(n_trees=12, lr=0.10, min_leaf=60, l2_leaf=35.0).fit(X[rv_gb_s], res_s).to_dict(),
+        "dir": FastHistGBDT(n_trees=10, lr=0.08, min_leaf=90, l2_leaf=50.0).fit(X[rv], Ylive[:, 4] - Plive_tr[:, 4]).to_dict(),
+    }
+    live: Dict[str, Any] = {"_side_fits": ((mu_lc, sd_lc, ym_lc, W_lc), (mu_lp, sd_lp, ym_lp, W_lp))}
+    mv = np.abs(_shift(d["Close"].to_numpy(float), _daycode(d.index), -1) - d["Close"].to_numpy(float)) / atr_pts
+    live["dir"] = {
+        "mu": mu_l.tolist(), "sd": sd_l.tolist(),
+        "ym": float(ym_l[4]), "w": W_l[:, 4].tolist(),
+        "cal": dir_rep.get("cal", [0.0, 1.0]), "move_x_atr": float(np.nanmean(mv[rv])) if len(rv) else float(np.nanmean(mv)),
+    }
+    return live, regime_models, gbdt_live
+
+
 def ridge_pred_one(mm: Dict[str, Any], x_row: np.ndarray, ym_key: str = "ym", w_key: str = "w") -> Tuple[float, np.ndarray]:
     mu = np.asarray(mm["mu"], float)
     sd = np.asarray(mm["sd"], float)
@@ -194,13 +275,22 @@ def s1_reading(
         L_mod.mu, L_mod.sd, L_mod.w = np.array(md["mu"]), np.array(md["sd"]), np.array(md["w"])
         p_up = m5_apply_cal(float(L_mod.predict(x.reshape(1, -1))[0]), _cal2(md["cal"]))
 
-    is_exp_bar = float(F["is_exp"].iloc[-1]) if "is_exp" in F.columns else 0.0
+    is_exp_bar = float(F["is_exp"].iloc[-1]) if "is_exp" in F.columns else float(F["expiry"].iloc[-1]) if "expiry" in F.columns else 0.0
     iv_chg_bar = float((related or {}).get("oc_iv_chg", F["oc_iv_chg"].iloc[-1] if "oc_iv_chg" in F.columns else 0.0))
+    iv_jump_30m_bar = float(
+        (related or {}).get(
+            "put_iv_jump_30m",
+            (related or {}).get("iv_jump_30m", iv_chg_bar),
+        )
+    )
+    f_last_row = F.iloc[-1]
+    enforce_struct = bool(M.get("enforce_entry_structure", str(M.get("version", "")) >= "s1-v7"))
     setup_overridden = ("_init_setup" in M) and (M["setup"] != M["_init_setup"])
     st_map = {} if setup_overridden else (M.get("setups_by_side") or {})
     sides: Dict[str, Any] = {}
     contribs: Dict[str, np.ndarray] = {}
     wrong_way: Dict[str, Optional[str]] = {}
+    struct_eval: Dict[str, Dict[str, Any]] = {}
     for idx_s, (name, key) in enumerate((("CALL", "long"), ("PUT", "short"))):
         mm = M["models"][key]
         st_side = st_map.get(name) or M["setup"]
@@ -239,11 +329,20 @@ def s1_reading(
             contribs[name] = np.zeros(len(feat_names))
         ww = wrong_way_reason(name, regime, px, vwap_px, e20_px, e50_px)
         wrong_way[name] = ww
+        se = evaluate_live_entry_structure(
+            name, f_last_row, last_ex, iv_jump_30m=iv_jump_30m_bar if name == "PUT" else 0.0
+        )
+        struct_eval[name] = se
+        blk_struct = bool(enforce_struct and not se["ok"])
         sides[name] = {
             "p_win": round(p, 3),
             "ev": round(ev, 2),
             "exp_nifty_pts": round(exp_nifty_pts, 1),
             "blocked_wrong_way": bool(ww),
+            "blocked_structure": blk_struct,
+            "structure_reason": se["reason"] if blk_struct else "",
+            "trigger": se["trigger"],
+            "iv_cushion_pts": round(float(se["iv_cushion_pts"]), 2) if enforce_struct else 0.0,
             "greeks_src": "live_option_chain" if g_side else "analytical_fallback",
         }
 
@@ -260,7 +359,9 @@ def s1_reading(
 
     allowed_sides = [
         s for s in ("CALL", "PUT")
-        if not wrong_way[s] and (bool(tradable_map.get(s, True)) or force_thr_override)
+        if not wrong_way[s]
+        and not (sides[s].get("blocked_structure") and not force_thr_override)
+        and (bool(tradable_map.get(s, True)) or force_thr_override)
     ]
     no_tradable = not any(bool(tradable_map.get(s, True)) for s in ("CALL", "PUT")) and not force_thr_override
     both_blocked = (len(allowed_sides) == 0) and not force_thr_override
@@ -283,7 +384,8 @@ def s1_reading(
     T, S_pts = st["tx"] * atr_pts, st["ts"] * atr_pts
     hold_bars = int(st["hold"])
     hold_min = int(st.get("hold_min") or min(350, hold_bars * tf_min))
-    thr_best = thr_sides[best]
+    iv_cush_best = 0.0 if force_thr_override else float(sides[best].get("iv_cushion_pts") or 0.0)
+    thr_best = round(thr_sides[best] + iv_cush_best, 2)
 
     lot = nifty_lot_size()
     cb_best = contribs[best]
@@ -314,9 +416,12 @@ def s1_reading(
     elif not bool(tradable_map.get(best, True)) and not force_thr_override:
         why.append(f"no tradable {best} setup qualified on selection - WAIT")
     elif both_blocked:
-        why.append("both CALL & PUT blocked (regime conflicts with VWAP/EMA) - WAIT")
+        st_reasons = [str(sides[s].get("structure_reason")) for s in ("CALL", "PUT") if sides[s].get("structure_reason")]
+        why.append(st_reasons[0] if st_reasons else "both CALL & PUT blocked (regime/extension/trigger check) - WAIT")
     elif wrong_way[best] and not force_thr_override:
         why.append(str(wrong_way[best]))
+    elif sides[best].get("blocked_structure") and not force_thr_override:
+        why.append(str(sides[best].get("structure_reason") or f"{best} lacks structural trigger"))
     if ev_best < thr_best and not no_tradable:
         why.append(f"expected {ev_best:+.2f} pts after costs (needs {thr_best:+.2f} for {best})")
     if ev_margin < req_margin and not force_thr_override:
@@ -337,6 +442,10 @@ def s1_reading(
         "atr_pts": round(atr_pts, 1),
         "delta": round(delta, 3),
         "vwap": round(vwap_px, 1),
+        "vwap_dist_atr": round(float(f_last_row.get("d_avg", 0.0)), 2),
+        "vix_lvl": round((float(f_last_row.get("v_lvl", 0.0)) + 1.0) * 15.0, 2),
+        "vix_jump_30m_pct": round(float(last_ex.get("vix_jump_30m", 0.0)), 2),
+        "trigger": sides[best].get("trigger"),
         "ema20": round(e20_px, 1),
         "ema50": round(e50_px, 1),
         "orh": None if np.isnan(last_ex["orh"]) else round(float(last_ex["orh"]), 1),
@@ -594,10 +703,14 @@ def verify_retrain_stability(
     rules: Optional[Dict[str, Any]] = None,
     related: Optional[pd.DataFrame] = None,
     runs: int = 3,
+    save_path: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Points 8 & 16: Train `runs` times on the same dataset (plus a 1-session rolling slice check when enough days exist)
-    and verify deterministic CALL/PUT qualification, side mix, setups, and stable trade counts."""
-    from .scalp import _infer_bar_minutes, s1_cost_pts, s1_train
+    """Points 8, 10 & 16: Train `runs` times on the same dataset and verify deterministic CALL/PUT qualification,
+    side mix, setups, regime breakdown, and trade counts — optionally saving next to the spec freeze."""
+    import os as _os
+    from pathlib import Path as _Path
+
+    from .scalp import S1_VERSION, _infer_bar_minutes, s1_cost_pts, s1_spec_hash, s1_train
 
     use_cost = float(s1_cost_pts() if cost is None else cost)
     tf_m = int((rules or {}).get("tf_min") or _infer_bar_minutes(d))
@@ -611,6 +724,10 @@ def verify_retrain_stability(
     for idx_m, m in enumerate(models):
         sel = m["report"]["selection"]
         hold = m["report"]["holdout"]
+        by_reg = {
+            rk: {"trades": int(rv.get("trades", 0)), "avg_pts": float(rv.get("avg_pts", 0.0))}
+            for rk, rv in (m["report"].get("by_regime") or {}).items()
+        }
         run_summaries.append({
             "run": idx_m + 1,
             "tradable_sides": dict(m.get("tradable_sides") or {}),
@@ -623,6 +740,7 @@ def verify_retrain_stability(
             "hold_puts": int(hold.get("puts", 0)),
             "setups_by_side": m.get("setups_by_side"),
             "thr_sides": m.get("thr_sides"),
+            "by_regime": by_reg,
         })
 
     ref = run_summaries[0]
@@ -634,15 +752,29 @@ def verify_retrain_stability(
         and r["hold_trades"] == ref["hold_trades"]
         and r["setups_by_side"] == ref["setups_by_side"]
         and r["thr_sides"] == ref["thr_sides"]
+        and r["by_regime"] == ref["by_regime"]
         for r in run_summaries[1:]
     )
-    return {
+    out = {
         "ok": True,
         "stable": bool(exact_match),
+        "checked_at": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
+        "version": S1_VERSION,
+        "spec_id": s1_spec_hash(f"{tf_m}m"),
         "tf": f"{tf_m}m",
+        "runs_checked": n_runs,
         "runs": run_summaries,
         "tradable_sides": ref["tradable_sides"],
         "sel_trades": ref["sel_trades"],
         "sel_calls": ref["sel_calls"],
         "sel_puts": ref["sel_puts"],
+        "by_regime": ref["by_regime"],
+        "put_diagnostics": models[0]["report"].get("put_diagnostics"),
     }
+    if save_path is not None:
+        sp = _Path(save_path)
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        tmp = sp.with_name(f".{sp.name}.{_os.getpid()}.tmp")
+        tmp.write_text(json.dumps(out, indent=2, default=str))
+        _os.replace(tmp, sp)
+    return out

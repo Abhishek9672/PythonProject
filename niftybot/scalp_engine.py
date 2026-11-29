@@ -12,15 +12,7 @@ from datetime import date, datetime, timedelta
 import pandas as pd
 
 from .advisor import M5_OPTION_RULES
-from .config import (
-    CFG,
-    IST,
-    KILL_FILE,
-    RISK_LOCK_FILE,
-    SCALP_ENTRY_END,
-    SCALP_ENTRY_START,
-    today_ist,
-)
+from .config import CFG, IST, KILL_FILE, RISK_LOCK_FILE, SCALP_ENTRY_END, SCALP_ENTRY_START, today_ist
 from .context_filter import (
     AsyncContextFilter,
     context_ab_summary,
@@ -91,6 +83,7 @@ from .scalp_pipeline import (
 )
 from .scalp_v4 import (
     build_live_related_factor_row,
+    build_scalp_close_row,
     build_scalp_today_report,
     enrich_open_position_status,
     load_scalp_trades_synced,
@@ -134,7 +127,8 @@ class ScalpPaper:
     target / stop / trailing-lock / time from live ticks, with realistic bid/ask/slippage/gamma/theta fills."""
     COLS = ["kind", "side", "entry_time", "entry", "target", "stop", "exit_by", "exit_time", "exit",
             "reason", "nifty_pts", "option_pts", "rs_lot", "regime", "ev", "lots", "premium", "used", "rs",
-            "config_id", "quality_score", "fill_ratio", "slippage_pts", "spread_pts", "valid"]
+            "config_id", "quality_score", "fill_ratio", "slippage_pts", "spread_pts", "valid",
+            "vwap_dist_atr", "entry_iv", "iv_chg", "peak_opt_pts", "peak_rs", "capture_pct"]
 
     def __init__(self, trail: bool = False, realistic: bool = False, persist_open: bool = False, live_adapter=None):
         self.pos: dict | None = None
@@ -275,11 +269,27 @@ class ScalpPaper:
         if now < sess_close_cap:
             exit_dt = min(exit_dt, sess_close_cap)
             hard_dt = min(hard_dt, sess_close_cap)
-        self.pos = {"kind": kind, "side": side, "sg": sg, "entry_time": entry_ts,
+        atr_entry = float(R.get("atr_pts") or 0.0)
+        vwap_dist_atr = round((float(R["price"]) - float(entry_vwap)) / max(atr_entry, 1.0), 2) if entry_vwap else round(float(R.get("vwap_dist_atr") or 0.0), 2)
+        oc_snap = chain_pub or {}
+        entry_iv_val = (oc_snap.get("pe_iv") if side == "PUT" and oc_snap.get("pe_iv") is not None else oc_snap.get("atm_iv")) if not oc_snap.get("cached") else None
+        if entry_iv_val is None:
+            entry_iv_val = R.get("vix_lvl")
+        iv_chg_val = oc_snap.get("put_iv_jump_30m") if side == "PUT" and oc_snap.get("put_iv_jump_30m") is not None else (
+            oc_snap.get("iv_jump_30m") if oc_snap.get("iv_jump_30m") is not None else oc_snap.get("iv_chg")
+        )
+        if iv_chg_val is None:
+            iv_chg_val = R.get("vix_jump_30m_pct", 0.0)
+        trig_lbl = ((R.get("sides") or {}).get(side) or {}).get("trigger") or R.get("trigger")
+        self.pos = {"kind": kind, "side": side, "sg": sg, "entry_time": entry_ts, "entry_bar": str(R.get("bar") or ""),
                     "entry": R["price"], "target": round(R["price"] + sg * st["target_pts"], 2),
                     "stop": init_stop, "init_stop": init_stop, "target_pts": st["target_pts"], "stop_pts": st["stop_pts"],
-                    "atr_pts": float(R.get("atr_pts") or 0.0), "tf_min": int(R.get("tf_min") or 1),
+                    "atr_pts": atr_entry, "tf_min": int(R.get("tf_min") or 1),
                     "entry_vwap": entry_vwap, "entry_on_vwap_side": on_vwap_side,
+                    "vwap_dist_atr": vwap_dist_atr,
+                    "entry_iv": round(float(entry_iv_val), 2) if entry_iv_val is not None else None,
+                    "entry_iv_chg": round(float(iv_chg_val), 2) if iv_chg_val is not None else 0.0,
+                    "trigger": trig_lbl,
                     "exit_by": exit_dt.strftime("%Y-%m-%d %H:%M:%S"),
                     "hard_exit_by": hard_dt.strftime("%Y-%m-%d %H:%M:%S"),
                     "cost": R["cost_pts"], "regime": R["regime"], "delta": delta,
@@ -292,8 +302,13 @@ class ScalpPaper:
                     "context_source": ctx_snap.get("source", "uninitialized"),
                     "context_hash": ctx_snap.get("inputs_hash", ""),
                     "valid": is_valid,
-                    "mfe_pts": 0.0, "mae_pts": 0.0, "peak_net_rs": -round(R["cost_pts"] * s1_account()["lot"] * lots, 0),
-                    "trailed": False, "rupee_trailed": False, **fill_meta}
+                    "mfe_pts": 0.0, "mae_pts": 0.0, "peak_opt_pts": -round(float(R["cost_pts"]), 2),
+                    "peak_net_rs": -round(R["cost_pts"] * s1_account()["lot"] * lots, 0),
+                    "trailed": False, "rupee_trailed": False, "auto_partial_done": False, **fill_meta}
+        log.info(
+            "SCALP_ENTRY_DIAG side=%s kind=%s regime=%s d_vwap_atr=%+.2f entry_iv=%s iv_chg=%s trigger=%s",
+            side, kind, R.get("regime"), vwap_dist_atr, self.pos["entry_iv"], self.pos["entry_iv_chg"], trig_lbl,
+        )
         if not defer_side_effects:
             self._flush_open_side_effects(self.pos)
         return self.pos
@@ -357,19 +372,25 @@ class ScalpPaper:
             slip = 0.0
         lot = s1_account()["lot"]
         valid_flag = int(P["valid"]) if "valid" in P else int(is_regular_session_timestamp(P.get("entry_time")))
-        row = {"kind": P["kind"], "side": P["side"], "entry_time": P["entry_time"], "entry": P["entry"],
-               "target": P["target"], "stop": P["stop"], "exit_by": P["exit_by"],
-               "exit_time": now.strftime("%Y-%m-%d %H:%M:%S"), "exit": round(price, 2), "reason": reason,
-               "nifty_pts": round(pts, 2), "option_pts": round(opt, 2),
-               "rs_lot": round(opt * lot, 0), "regime": P["regime"], "ev": P["ev"],
-               "lots": P["lots"], "premium": P["premium"], "used": P["used"], "rs": round(opt * lot * P["lots"], 0),
-               "config_id": P.get("config_id", ""), "quality_score": P.get("quality_score"),
-               "fill_ratio": P.get("fill_ratio", 1.0), "slippage_pts": round(slip, 2),
-               "spread_pts": P.get("spread_pts"), "valid": valid_flag}
+        row = build_scalp_close_row(P, float(price), now, reason, pts, opt, slip, lot, valid_flag, chain_pub=chain_pub)
         self.pos = None
         self._last_disk_sig = None
         self._last_disk_sync_t = 0.0
         return row, P
+
+    def _flush_pending_partials(self) -> list[dict]:
+        """Persist any automatic 50% staged partial rows queued during `manage_scalp_tick`."""
+        P = self.pos
+        if not P or not P.get("_pending_partial_rows"):
+            return []
+        rows_p = list(P.pop("_pending_partial_rows", []))
+        if rows_p:
+            with self._io_lock:
+                from . import config as _c
+
+                for prow in rows_p:
+                    persist_closed_scalp(prow, P, self.COLS, db_file=_c.DB_FILE)
+        return rows_p
 
     def _flush_close_transition(self, row: dict, closed_pos: dict) -> dict:
         if self.live_adapter and closed_pos.get("sl_order_id"):
@@ -377,6 +398,8 @@ class ScalpPaper:
         with self._io_lock:
             from . import config as _c
 
+            for prow in closed_pos.pop("_pending_partial_rows", []) or []:
+                persist_closed_scalp(prow, closed_pos, self.COLS, db_file=_c.DB_FILE)
             persist_closed_scalp(row, closed_pos, self.COLS, db_file=_c.DB_FILE)
             if self.persist_open and self.pos is None:
                 s1_write_open_pos(None, unrealised_rs=0.0)
@@ -410,6 +433,7 @@ class ScalpPaper:
         )
         if close_tr is not None:
             return self._flush_close_transition(*close_tr)
+        self._flush_pending_partials()
         if self.live_adapter and self.pos is not None:
             self.live_adapter.sync_live_protection(self.pos)
         if open_sync is not None:
@@ -582,6 +606,8 @@ class ScalpEngine:
                             "WARNING" if float(closed_row.get("rs", 0)) < 0 else "INFO",
                         )
                 else:
+                    if self.paper._flush_pending_partials():
+                        self.invalidate_today()
                     if live_pos_ref is not None and self.paper.live_adapter is not None:
                         self.paper.live_adapter.sync_live_protection(live_pos_ref)
                     cur_p = self.paper.pos
@@ -1081,6 +1107,31 @@ class ScalpEngine:
                         self.last_conf, self.conf_R = bar_boundary, R
                         s1_log(R, s1_config_fingerprint(M))
                         oc_pub = oc_live
+                        # Point 6: Re-score open positions ONLY on completed decision candles (`self.conf_R`)!
+                        rescore_paper_tr = None
+                        rescore_prac_tr = None
+                        px_bar = float(self.last_px or R["price"])
+                        with self.lock:
+                            if self.paper.pos is not None:
+                                st_p = self.paper.status(px_bar, (M or {}).get("delta", 0.5), now, oc_live, persist_disk=False)
+                                why_rs = rescore_open_position(self.paper.pos, R, now, px_bar, net_rs=float((st_p or {}).get("rs") or 0.0))
+                                if why_rs:
+                                    rescore_paper_tr = self.paper._pop_close_transition(
+                                        px_bar, now, why_rs, self._live_delta(self.paper.pos["side"]), chain_pub=oc_live
+                                    )
+                                    self.invalidate_today()
+                            if self.practice.pos is not None:
+                                st_pr = self.practice.status(px_bar, (M or {}).get("delta", 0.5), now, oc_live, persist_disk=False)
+                                why_pr = rescore_open_position(self.practice.pos, R, now, px_bar, net_rs=float((st_pr or {}).get("rs") or 0.0))
+                                if why_pr:
+                                    rescore_prac_tr = self.practice._pop_close_transition(
+                                        px_bar, now, why_pr, self._live_delta(self.practice.pos["side"]), chain_pub=oc_live
+                                    )
+                                    self.invalidate_today()
+                        if rescore_paper_tr is not None:
+                            self.paper._flush_close_transition(*rescore_paper_tr)
+                        if rescore_prac_tr is not None:
+                            self.practice._flush_close_transition(*rescore_prac_tr)
                         prem = (R.get("quote") or {}).get("ask") or (
                             (oc_pub or {}).get("ce" if R["best"] == "CALL" else "pe")
                             if oc_pub and not oc_pub.get("cached") else None)
@@ -1141,33 +1192,23 @@ class ScalpEngine:
                     )
                     self.live_R = self._apply_live_gates(R_l, now, log_blocks=False)
                 self._update_chart_bars(d_live, now)
-                # Item #11: Re-score open positions every minute against `live_R`
-                rescore_paper_tr = None
-                rescore_prac_tr = None
-                px_now = float(self.last_px or R_l["price"])
-                with self.lock:
-                    if self.paper.pos is not None:
-                        st_p = self.paper.status(px_now, (M or {}).get("delta", 0.5), now, oc_live, persist_disk=False)
-                        rs_p = float((st_p or {}).get("rs") or 0.0)
-                        why_rs = rescore_open_position(self.paper.pos, self.live_R, now, px_now, net_rs=rs_p)
-                        if why_rs:
-                            rescore_paper_tr = self.paper._pop_close_transition(
-                                px_now, now, why_rs, self._live_delta(self.paper.pos["side"]), chain_pub=oc_live
-                            )
-                            self.invalidate_today()
-                    if self.practice.pos is not None:
-                        st_pr = self.practice.status(px_now, (M or {}).get("delta", 0.5), now, oc_live, persist_disk=False)
-                        rs_pr = float((st_pr or {}).get("rs") or 0.0)
-                        why_pr = rescore_open_position(self.practice.pos, self.live_R, now, px_now, net_rs=rs_pr)
-                        if why_pr:
-                            rescore_prac_tr = self.practice._pop_close_transition(
-                                px_now, now, why_pr, self._live_delta(self.practice.pos["side"]), chain_pub=oc_live
-                            )
-                            self.invalidate_today()
-                if rescore_paper_tr is not None:
-                    self.paper._flush_close_transition(*rescore_paper_tr)
-                if rescore_prac_tr is not None:
-                    self.practice._flush_close_transition(*rescore_prac_tr)
+                # Point 6: On 1m legacy bars ONLY, allow 1m rescore; on 15m/5m bars, between candle closes ONLY trail, stop & 2-of-3 reversal run!
+                if tf_m <= 1:
+                    rescore_paper_1m = None
+                    px_now = float(self.last_px or R_l["price"])
+                    with self.lock:
+                        if self.paper.pos is not None:
+                            st_p = self.paper.status(px_now, (M or {}).get("delta", 0.5), now, oc_live, persist_disk=False)
+                            why_rs = rescore_open_position(self.paper.pos, self.live_R, now, px_now, net_rs=float((st_p or {}).get("rs") or 0.0))
+                            if why_rs:
+                                rescore_paper_1m = self.paper._pop_close_transition(
+                                    px_now, now, why_rs, self._live_delta(self.paper.pos["side"]), chain_pub=oc_live
+                                )
+                                self.invalidate_today()
+                    if rescore_paper_1m is not None:
+                        self.paper._flush_close_transition(*rescore_paper_1m)
+                self.paper._flush_pending_partials()
+                self.practice._flush_pending_partials()
             self.status = "ready (drift shadow)" if (self.drift.last_eval or {}).get("shadow_active") else "ready"
         except Exception as e:
             log.info("Scalp reading failed: %s", e)

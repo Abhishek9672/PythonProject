@@ -256,26 +256,28 @@ class DataFeed:
                     out["dii"] = net
                 elif "FII" in cat or "FPI" in cat:
                     out["fii"] = net
-                out["date"] = r.get("date")
-            if "fii" not in out or "dii" not in out:
+                if r.get("date"):
+                    out["date"] = str(r.get("date")).strip()
+            if "fii" not in out or "dii" not in out or not out.get("date"):
                 raise ValueError("unexpected format")
         except Exception as e:
             log.warning("FII/DII data unavailable (%s)", e)
             self.mark("NSE FII/DII", False, err=e)
             return None
+        for fmt in ("%d-%b-%Y", "%d-%m-%Y", "%Y-%m-%d"):
+            try:
+                out["date"] = datetime.strptime(str(out["date"]), fmt).strftime("%Y-%m-%d")
+                break
+            except ValueError:
+                continue
         self.mark("NSE FII/DII", True, out.get("date"))
-        cols = ["date", "fii", "dii", "source"]
-        if FII_HISTORY.exists():
-            hist = pd.read_csv(FII_HISTORY)
-            if "source" not in hist.columns:
-                hist["source"] = "nse"
-            hist = hist[hist["source"].astype(str).str.lower().isin(["nse", "nsdl"])].reindex(columns=cols)
-        else:
-            hist = pd.DataFrame(columns=cols)
-        if str(out["date"]) not in hist["date"].astype(str).values:
-            row_df = pd.DataFrame([{"date": out["date"], "fii": out["fii"], "dii": out["dii"], "source": "nse"}])
-            hist = pd.concat([hist, row_df], ignore_index=True)
-            hist[cols].to_csv(FII_HISTORY, index=False)
+        from .scalp_pipeline import ensure_fii_dii_history
+
+        ensure_fii_dii_history(
+            path=FII_HISTORY,
+            real_rows=[{"date": out["date"], "fii": out["fii"], "dii": out["dii"], "source": "nse"}],
+        )
+        hist = pd.read_csv(FII_HISTORY) if FII_HISTORY.exists() else pd.DataFrame(columns=["date", "fii", "dii", "source"])
         out["fii_5d"] = float(hist["fii"].tail(5).sum()) if len(hist) >= 3 else None
         out["fii_20d"] = float(hist["fii"].tail(20).sum()) if len(hist) >= 10 else None
         out["days_in_history"] = len(hist)

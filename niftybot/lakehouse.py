@@ -180,8 +180,9 @@ class ParquetLakehouse:
             lows_r = np.array([x["low"] for x in ordered], dtype=float)
             tp_r = (highs_r + lows_r + closes_r) / 3.0
             vw_r = np.cumsum(tp_r) / (np.arange(len(tp_r)) + 1.0)
-            em20_r = pd.Series(closes_r).ewm(span=20, adjust=False).mean().to_numpy()
-            em50_r = pd.Series(closes_r).ewm(span=50, adjust=False).mean().to_numpy()
+            sp_fast_r, sp_slow_r = (8, 21) if step_min >= 15 else ((12, 30) if step_min >= 5 else (20, 50))
+            em20_r = pd.Series(closes_r).ewm(span=sp_fast_r, adjust=False).mean().to_numpy()
+            em50_r = pd.Series(closes_r).ewm(span=sp_slow_r, adjust=False).mean().to_numpy()
             out_r: List[Dict[str, Any]] = []
             for bk, vw_v, e20_v, e50_v in list(zip(ordered, vw_r, em20_r, em50_r))[-lim:]:
                 dt_ist = datetime.strptime(f"{day_str} {bk['label']}", "%Y-%m-%d %H:%M").replace(tzinfo=_cfg.IST)
@@ -248,8 +249,8 @@ class ParquetLakehouse:
                 lows = np.array([float(x["l"]) for x in today_bars], dtype=float)
                 tp = (highs + lows + closes) / 3.0
                 vwap_arr = np.cumsum(tp) / (np.arange(len(tp)) + 1.0)
-                ema_arr = pd.Series(closes).ewm(span=20, adjust=False).mean().to_numpy()
-                ema50_arr = pd.Series(closes).ewm(span=50, adjust=False).mean().to_numpy()
+                ema_arr = pd.Series(closes).ewm(span=12, adjust=False).mean().to_numpy()
+                ema50_arr = pd.Series(closes).ewm(span=30, adjust=False).mean().to_numpy()
                 day_open_5m = round(float(today_bars[0]["o"]), 2)
                 out_5m: List[Dict[str, Any]] = []
                 for b, vw, em, em50 in list(zip(today_bars, vwap_arr, ema_arr, ema50_arr))[-lim:]:
@@ -323,8 +324,9 @@ class ParquetLakehouse:
         closes = day_df["close"].to_numpy(float)
         tp = (day_df["high"].to_numpy(float) + day_df["low"].to_numpy(float) + closes) / 3.0
         vwap = np.cumsum(tp) / (np.arange(len(tp)) + 1.0)
-        e20 = pd.Series(closes).ewm(span=20, adjust=False).mean().to_numpy()
-        e50 = pd.Series(closes).ewm(span=50, adjust=False).mean().to_numpy()
+        sp_fast_f, sp_slow_f = (12, 30) if tf_norm == "5m" else (20, 50)
+        e20 = pd.Series(closes).ewm(span=sp_fast_f, adjust=False).mean().to_numpy()
+        e50 = pd.Series(closes).ewm(span=sp_slow_f, adjust=False).mean().to_numpy()
         day_open_val = round(float(day_df["open"].iloc[0]), 2) if len(day_df) else None
         bars_out: List[Dict[str, Any]] = []
         start_i = max(0, len(day_df) - lim)

@@ -306,6 +306,7 @@ def main():
         from .scalp import S1_DEFAULT_TF, s1_cost_pts, s1_history, s1_train
         from .scalp_parity import verify_retrain_stability
         from .scalp_pipeline import (
+            S1_STABILITY_AUDIT_FILE,
             SpecFrozenError,
             ensure_fii_dii_history,
             fetch_and_append_nse_fii_dii,
@@ -340,8 +341,12 @@ def main():
                 "first_min": max(5, tf_min_st) if tf_min_st > 1 else 5,
                 "last_min": 345 if tf_min_st >= 15 else 355,
             }
-            stab = verify_retrain_stability(d_n, d_b, d_v, cost=s1_cost_pts(), rules=st_rules, related=rel_st, runs=3)
+            stab = verify_retrain_stability(
+                d_n, d_b, d_v, cost=s1_cost_pts(), rules=st_rules, related=rel_st, runs=3,
+                save_path=S1_STABILITY_AUDIT_FILE,
+            )
             print(json.dumps(stab, indent=2, default=str))
+            print(f"Saved 3-run stability audit to {S1_STABILITY_AUDIT_FILE}")
             if not stab.get("stable"):
                 sys.exit("STABILITY CHECK FAILED: retrain outputs differed across runs")
             return
@@ -396,7 +401,8 @@ def main():
                     sys.exit(f"FREEZE REFUSED: {exc_fz}")
                 print(
                     f"\nSPEC FROZEN: {fz['version']} ({fz['tf']} · {fz['spec_id']} · commit {fz['git_commit']}) "
-                    f"at {fz['frozen_since']} -> target {fz['target_trades']} forward trades."
+                    f"at {fz['frozen_since']} -> 90d (3m) review window (~{fz['expected_trades_in_review_window']} est. trades) "
+                    f"| strict go-live gate >= {fz['go_live_min_trades']} trades, DSR >= {fz['go_live_min_dsr']}."
                 )
 
     elif args.cmd == "dashboard":
