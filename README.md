@@ -20,7 +20,7 @@ Paper trading with ₹1,00,000 by default. Live trading uses Angel One. Not inve
 
 <!-- AUTO-DOC:START -->
 ### Live Code & Validation Snapshot (Auto-Synced by `python nifty50_bot.py docs`)
-- **Scalper Version & Config Fingerprint**: `s1-v4` (`s1-v4:production:d9e4bb0:d2caece484`) · Mode: `PAPER SIMULATION`
+- **Scalper Version & Config Fingerprint**: `s1-v4` (`s1-v4:production:999c4ba:3c76fbcb4d`) · Mode: `PAPER SIMULATION`
 - **Modern Tech Stack**: `FastAPI` + `Pydantic v2` + `APScheduler` + `DuckDB/Parquet` + `React/TypeScript/Vite` (`Lightweight Charts` + `TanStack Query`) + `Docker/systemd`
 - **Causal 1m Inputs & Automated Tests**: `76` features · `300` unit & integration tests
 - **Purged Walk-Forward (`1209`d, Purge `45` bars, Embargo `1`d)**: Selection `180` tr (`+2.44p`, PF `1.46`) · Untouched Holdout `8` tr (`50.0%` win, **`-5.72p`**, **PF `0.29`**)
