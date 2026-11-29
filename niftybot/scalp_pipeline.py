@@ -19,7 +19,7 @@ from .context_filter import upcoming_event_within
 from .governance import is_nse_trading_session, s1_config_fingerprint
 from .history5m import AngelData
 from .logs import log
-from .scalp import S1_RULES, S1_VERSION, s1_spec_hash, s1_train
+from .scalp import S1_DEFAULT_TF, S1_DEFAULT_TF_MIN, S1_RULES, S1_VERSION, s1_spec_hash, s1_train
 
 S1_SPEC_FREEZE_FILE: Path = BASE_DIR / "scalp_spec_freeze.json"
 S1_STABILITY_AUDIT_FILE: Path = BASE_DIR / "scalp_stability_audit.json"
@@ -794,7 +794,10 @@ def evaluate_six_stage_pipeline(
     both_blk = bool(r.get("both_blocked"))
     ww_blk = bool(s_best.get("blocked_wrong_way"))
     ev_margin = float(r.get("ev_margin_live", r.get("ev_margin", 0.0)))
-    tf_lbl = str(r.get("tf") or "15m")
+    tf_lbl = str(r.get("tf") or S1_DEFAULT_TF)
+    trad_map = r.get("tradable_sides") or {}
+    best_disabled = (s_best.get("tradable") is False) or (trad_map.get(best) is False)
+    other_disabled = ((sides.get(other) or {}).get("tradable") is False) or (trad_map.get(other) is False)
 
     # Stage 1: Day Context (labeled Information Only until validated!) & Macro Calendar
     st1_ok = bool(event_g.get("ok", True))
@@ -807,15 +810,20 @@ def evaluate_six_stage_pipeline(
     )
 
     # Stage 2: Side Selection (CALL vs PUT EV + Live Greeks + Side Margin + Wrong-Way Guard)
-    st2_ok = bool(r and not both_blk and not ww_blk and float(ev_now) >= float(thr_need) and ev_margin >= 0.25)
+    st2_ok = bool(
+        r and not both_blk and not ww_blk and not best_disabled and float(ev_now) >= float(thr_need) and ev_margin >= 0.25
+    )
     if not r:
         st2_sum = f"Calibrating {tf_lbl} model…"
+    elif best_disabled:
+        st2_sum = f"{best} disabled – no proven edge"
     elif both_blk:
         st2_sum = "Both CALL & PUT blocked against regime/VWAP — WAIT"
     elif ww_blk:
         st2_sum = f"{best} blocked against trend/VWAP structure"
     else:
-        st2_sum = f"{best} EV {float(ev_now):+.2f}p (need {float(thr_need):+.2f}p) · Δ{ev_margin:+.2f}p vs {other}"
+        dis_note = f" · {other} disabled – no proven edge" if other_disabled else ""
+        st2_sum = f"{best} EV {float(ev_now):+.2f}p (need {float(thr_need):+.2f}p) · Δ{ev_margin:+.2f}p vs {other}{dis_note}"
 
     # Stage 3: Confirmation (Feeds, Quote/Spread, Flow/Quality, Microstructure)
     f_ok = bool((gate_map.get("feeds") or {}).get("ok", True))
@@ -897,7 +905,7 @@ def build_backend_decision_summary(
             "trigger": "",
         }
     r = reading or {}
-    tf_lbl = str(r.get("tf") or "15m")
+    tf_lbl = str(r.get("tf") or S1_DEFAULT_TF)
     sig = str(r.get("signal") or "WAIT")
     state = sig if (not drift_shadow and sig in ("BUY CALL", "BUY PUT")) else "WAIT"
     best = str(r.get("best") or "CALL")
@@ -943,9 +951,15 @@ def build_backend_decision_summary(
         return {"state": "WAIT", "reason": f"Waiting for first confirmed {tf_lbl} session bar.", "trigger": ""}
 
     reg_phrase = "Market down" if regime == "DOWN" else "Market up" if regime == "UP" else f"Market {regime.lower()}"
+    best_side_info = (r.get("sides") or {}).get(best) or {}
+    best_disabled = (best_side_info.get("tradable") is False) or ((r.get("tradable_sides") or {}).get(best) is False)
     if not event_g.get("ok", True) and event_g.get("reasons"):
         reason = f"{reg_phrase} — {event_g['reasons'][0]}."
         trigger = "Resumes once scheduled macro/expiry no-trade window ends."
+    elif best_disabled:
+        other_s = "PUT" if best == "CALL" else "CALL"
+        reason = f"{reg_phrase} — {best} disabled – no proven edge."
+        trigger = f"Only {other_s} setups with proven edge can qualify on confirmed {tf_lbl} bars."
     elif r.get("both_blocked"):
         reason = f"{reg_phrase}, but price vs VWAP/EMA conflicts with regime — both sides blocked."
         trigger = f"Needs {tf_lbl} close aligned with session VWAP ({vwap:,.0f}) and EMA20/50 trend."
@@ -1052,7 +1066,7 @@ def build_engine_pipeline_bundle(
         now,
         int(((active_R or {}).get("setup") or {}).get("hold", 15)),
         chain_pub=oc,
-        tf_min=int((engine.M or {}).get("tf_min", 15)),
+        tf_min=int((engine.M or {}).get("tf_min", S1_DEFAULT_TF_MIN)),
     )
     pipeline = evaluate_six_stage_pipeline(
         active_R, day_ctx, ev_g, rm_g, tm_g, ticket_gates, pos_ui, trail_on=engine.paper.trail
@@ -1174,7 +1188,7 @@ def s1_benchmark_timeframes(
         })
 
     best_ok = [r for r in rows if r.get("ok") and int(r.get("sel_trades", 0)) > 0] or [r for r in rows if r.get("ok")]
-    rec_tf = max(best_ok, key=lambda r: float(r.get("hold_avg_pts", -999.0)))["tf"] if best_ok else "15m"
+    rec_tf = max(best_ok, key=lambda r: float(r.get("hold_avg_pts", -999.0)))["tf"] if best_ok else S1_DEFAULT_TF
     out = {
         "generated_at": datetime.now(IST).strftime("%Y-%m-%d %H:%M"),
         "cost_pts": round(cost, 2),
@@ -1240,7 +1254,8 @@ def enforce_spec_freeze_guard(
     frozen, meta = is_spec_frozen(path=path)
     if not frozen or not meta:
         return
-    cur_spec = str(current_spec_id or s1_spec_hash())
+    frozen_tf = str(meta.get("tf") or S1_DEFAULT_TF)
+    cur_spec = str(current_spec_id or s1_spec_hash(frozen_tf))
     exp_spec = str(meta.get("spec_id") or "")
     if exp_spec and cur_spec != exp_spec:
         raise SpecFrozenError(
@@ -1334,7 +1349,8 @@ def freeze_scalp_spec(
     now_s = now_dt.strftime("%Y-%m-%d %H:%M:%S")
     reset_at = str(prev.get("forward_reset_at") or "")
     since_s = max(now_s, reset_at) if reset_at else now_s
-    cur_spec = s1_spec_hash()
+    use_tf = str((M or {}).get("tf") or S1_DEFAULT_TF)
+    cur_spec = s1_spec_hash(use_tf)
 
     sel_rep = ((M or {}).get("report") or {}).get("selection") or {}
     sel_days = max(1, int(sel_rep.get("days") or 969))
@@ -1373,7 +1389,7 @@ def freeze_scalp_spec(
     payload = {
         "frozen": True,
         "spec_id": cur_spec,
-        "tf": str((M or {}).get("tf") or "15m"),
+        "tf": use_tf,
         "version": (M or {}).get("version", S1_VERSION),
         "config_id": s1_config_fingerprint(M) if M and M.get("ok") else f"{S1_VERSION}-frozen",
         "git_commit": git_head_commit(),
@@ -1455,9 +1471,10 @@ def get_spec_freeze_status(
 
     now_dt = now or datetime.now(IST)
     target = _spec_freeze_path(path)
-    cur_spec = s1_spec_hash()
+    use_tf = str((M or {}).get("tf") or S1_DEFAULT_TF)
+    cur_spec = s1_spec_hash(use_tf)
     cur_ver = (M or {}).get("version", S1_VERSION)
-    cur_tf = str((M or {}).get("tf") or "15m")
+    cur_tf = use_tf
     cur_cfg = s1_config_fingerprint(M) if M and M.get("ok") else ""
 
     meta: Optional[Dict[str, Any]] = None
@@ -1497,7 +1514,9 @@ def get_spec_freeze_status(
     target_n = max(1, int(meta.get("target_trades", 200)))
     min_live_n = max(1, int(meta.get("go_live_min_trades", 100)))
     min_live_dsr = float(meta.get("go_live_min_dsr", 0.95))
-    spec_matches = str(meta.get("spec_id") or "") == cur_spec
+    frozen_tf = str(meta.get("tf") or cur_tf)
+    spec_for_frozen_tf = s1_spec_hash(frozen_tf)
+    spec_matches = (str(meta.get("spec_id") or "") == spec_for_frozen_tf) and (frozen_tf == cur_tf)
     hold_last = str(meta.get("holdout_last_date") or "")
 
     fwd_exec = 0

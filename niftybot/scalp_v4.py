@@ -339,11 +339,10 @@ def entry_quality_masks(
     no_red_dump_call = ~((r1 < -0.20) & (body < -0.15))
     no_green_bounce_put = ~((r1 > 0.20) & (body > 0.15))
 
-    # 3) Symmetric real trigger (with RANGE chop-chasing protection & tightened UP-regime CALL filter, Point 7)
+    # 3) Symmetric real trigger for CALL and PUT (with RANGE chop-chasing protection)
     is_range = reg == "RANGE"
-    is_up = reg == "UP"
-    brk_call = ((or_hi > 0.0) & (or_hi <= 1.2)) | ((d_pdh > 0.0) & (d_pdh <= 1.0)) | (
-        ~is_range & np.isfinite(prior_dhi) & (c > prior_dhi) & (d_avg <= np.where(is_up, 1.2, 2.0))
+    brk_call = ((or_hi > 0.0) & (or_hi <= 1.5)) | ((d_pdh > 0.0) & (d_pdh <= 1.2)) | (
+        ~is_range & np.isfinite(prior_dhi) & (c > prior_dhi) & (d_avg <= 2.0)
     )
     brk_put = ((or_lo < 0.0) & (or_lo >= -1.5)) | ((d_pdl < 0.0) & (d_pdl >= -1.2)) | (
         ~is_range & np.isfinite(prior_dlo) & (c < prior_dlo) & (d_avg >= -2.0)
@@ -351,13 +350,7 @@ def entry_quality_masks(
     pb_trig_call = np.where(
         is_range,
         (d_avg <= -0.6) & ((r1 > 0.0) | (loww >= 0.25)),
-        np.where(
-            is_up,
-            # Point 7: Tighten UP-market CALLs — require true pb_in_up pullback or near-VWAP rejection (no mid-air green bars)
-            ((pb_up > 0.0) & (d_avg <= 3.0) & ((r1 >= 0.0) | (loww >= 0.25)))
-            | ((d_avg >= -1.0) & (d_avg <= 0.35) & ((r1 > 0.05) | (loww >= 0.30))),
-            (((d_avg <= 1.5) & ((r1 > 0.0) | (loww >= 0.25) | (r2 > 0.20))) | ((pb_up > 0.0) & ((r1 >= 0.0) | (loww >= 0.25)))),
-        ),
+        (((d_avg <= 1.5) & ((r1 > 0.0) | (loww >= 0.25) | (r2 > 0.20))) | ((pb_up > 0.0) & ((r1 >= 0.0) | (loww >= 0.25)))),
     )
     pb_trig_put = np.where(
         is_range,
@@ -367,10 +360,10 @@ def entry_quality_masks(
     trig_call_ok = no_red_dump_call & (brk_call | pb_trig_call)
     trig_put_ok = no_green_bounce_put & (brk_put | pb_trig_put)
 
-    # 4) PUT 15-30m IV / VIX jump filter & EV cushion + UP-regime CALL EV cushion (+0.25p, Point 7)
+    # 4) PUT 15-30m IV / VIX jump filter & EV cushion (CALL cushion 0.0 for symmetric trend participation)
     put_iv_ok = (vix_j < 2.0) & (oc_iv_chg < 1.5)
     put_iv_cushion = np.where((vix_j >= 1.0) | (oc_iv_chg >= 0.6), 0.50, 0.0)
-    call_up_cushion = np.where(is_up, 0.25, 0.0)
+    call_up_cushion = np.zeros(n, dtype=float)
 
     return {
         "call_ok": ext_call_ok & trig_call_ok,
@@ -416,47 +409,39 @@ def evaluate_live_entry_structure(
     is_range = reg == "RANGE"
 
     if side == "CALL":
-        is_up = reg == "UP"
-        c_cush = 0.25 if is_up else 0.0
         ext_ok = (d_avg <= 2.0) or (pb_up > 0.0 and d_avg <= 3.0 and (r1 >= 0.0 or loww >= 0.25))
         if not ext_ok:
             return {
                 "ok": False,
                 "trigger": None,
-                "iv_cushion_pts": c_cush,
+                "iv_cushion_pts": 0.0,
                 "reason": f"CALL stretched +{d_avg:.2f}x ATR above VWAP (> 2.0x ATR) — wait for pb_in_up pullback",
             }
         if r1 < -0.20 and body < -0.15:
             return {
                 "ok": False,
                 "trigger": None,
-                "iv_cushion_pts": c_cush,
+                "iv_cushion_pts": 0.0,
                 "reason": "CALL blocked: bearish dump candle has not rejected yet",
             }
         trig_name: Optional[str] = None
-        max_d_brk = 1.2 if is_up else 2.0
-        if 0.0 < or_hi <= 1.2:
+        if 0.0 < or_hi <= 1.5:
             trig_name = "fresh_orh_break"
-        elif 0.0 < d_pdh <= 1.0:
+        elif 0.0 < d_pdh <= 1.2:
             trig_name = "fresh_pdh_break"
-        elif not is_range and np.isfinite(prior_dhi) and px > prior_dhi and d_avg <= max_d_brk:
+        elif not is_range and np.isfinite(prior_dhi) and px > prior_dhi and d_avg <= 2.0:
             trig_name = "fresh_day_high_break"
         elif is_range and d_avg <= -0.6 and (r1 > 0.0 or loww >= 0.25):
             trig_name = "range_vwap_bounce"
-        elif is_up and (
-            (pb_up > 0.0 and d_avg <= 3.0 and (r1 >= 0.0 or loww >= 0.25))
-            or (-1.0 <= d_avg <= 0.35 and (r1 > 0.05 or loww >= 0.30))
-        ):
-            trig_name = "rejected_pullback_up"
-        elif (not is_range and not is_up) and (
+        elif not is_range and (
             (pb_up > 0.0 and (r1 >= 0.0 or loww >= 0.25)) or (d_avg <= 1.5 and (r1 > 0.0 or loww >= 0.25 or r2 > 0.20))
         ):
             trig_name = "rejected_pullback_up"
         return {
             "ok": trig_name is not None,
             "trigger": trig_name,
-            "iv_cushion_pts": c_cush,
-            "reason": "" if trig_name else "CALL lacks trigger (need ORH/day-high break or true VWAP/pb_in_up pullback)",
+            "iv_cushion_pts": 0.0,
+            "reason": "" if trig_name else "CALL lacks trigger (need ORH/day-high break or rejected VWAP/pb_in_up pullback)",
         }
 
     # side == "PUT"
@@ -1068,14 +1053,18 @@ def s1_profit_side_select(
     reasons: List[str] = []
     if not allowed:
         if not any(bool(tradable_map.get(s, True)) for s in ("CALL", "PUT")) and not force_thr_override:
-            why_none = "no tradable setup qualified on historical selection"
+            why_none = "CALL & PUT disabled – no proven edge"
         elif excl and len(excl) >= len(ev_live):
             why_none = "no executable CE/PE quote on either side"
         else:
+            disabled_sides = [s for s in ("CALL", "PUT") if not bool(tradable_map.get(s, True)) and not sides.get(s, {}).get("blocked_wrong_way")]
             struct_reasons = [str(sides[s].get("structure_reason")) for s in ("CALL", "PUT") if sides.get(s, {}).get("structure_reason")]
-            why_none = struct_reasons[0] if struct_reasons else (
-                "neither CALL nor PUT is allowed (against trend structure, unqualified side, or no executable quote)"
-            )
+            if disabled_sides:
+                why_none = f"{disabled_sides[0]} disabled – no proven edge"
+            else:
+                why_none = struct_reasons[0] if struct_reasons else (
+                    "neither CALL nor PUT is allowed (against trend structure, unqualified side, or no executable quote)"
+                )
         R["ev_live"] = ev_live.get(str(R.get("best")), float(R.get("ev_best", 0.0)))
         return {"side": R.get("best"), "ok": False, "ev_live_by_side": ev_live, "reasons": [why_none]}
 

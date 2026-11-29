@@ -93,17 +93,28 @@ def load_instruments(force: bool = False) -> dict:
         fallback = json.loads(INSTRUMENTS_FILE.read_text()) if INSTRUMENTS_FILE.exists() else {}
         _INST_CACHE.update(path=str(INSTRUMENTS_FILE), day=today_s, data=fallback)
         return fallback
-    eq, lots = {}, []
+    eq, lots, nfo_opts = {}, [], []
     for r in rows:
         seg, sym = r.get("exch_seg"), str(r.get("symbol", ""))
         if seg == "NSE" and sym.endswith("-EQ"):
             eq[sym[:-3]] = {"token": r["token"], "tick": float(r.get("tick_size") or 5) / 100}
         elif seg == "NFO" and r.get("name") == "NIFTY" and r.get("instrumenttype") == "OPTIDX":
             try:
-                lots.append(int(float(r["lotsize"])))
+                lot_v = int(float(r["lotsize"]))
+                lots.append(lot_v)
+                nfo_opts.append({
+                    "exch_seg": "NFO",
+                    "name": "NIFTY",
+                    "instrumenttype": "OPTIDX",
+                    "symbol": sym,
+                    "token": str(r.get("token") or ""),
+                    "expiry": str(r.get("expiry") or ""),
+                    "strike": r.get("strike"),
+                    "lotsize": lot_v,
+                })
             except Exception as e:
                 log.debug("Invalid NIFTY lotsize entry in scrip master (%s): %s", r.get("lotsize"), e)
-    d = {"day": today_s, "eq": eq,
+    d = {"day": today_s, "eq": eq, "nfo_nifty_opt": nfo_opts,
          "nifty_option_lot": max(set(lots), key=lots.count) if lots else None}
     INSTRUMENTS_FILE.write_text(json.dumps(d))
     _INST_CACHE.update(path=str(INSTRUMENTS_FILE), day=today_s, data=d)

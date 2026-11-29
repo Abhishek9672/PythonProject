@@ -99,9 +99,9 @@ def main():
     vt.add_argument("--minutes", type=int, choices=[1, 5], default=5,
                     help="1 = minute-by-minute money flow (needs history-volume --minutes 1)")
     sub.add_parser("flow-test", help="does the recorded live money flow predict the next 1 / 30 minutes?")
-    sc = sub.add_parser("scalp", help="15-minute (default) / 5-minute / 1-minute scalp model: honest test report and reading")
+    sc = sub.add_parser("scalp", help="5-minute (default) / 15-minute / 1-minute scalp model: honest test report and reading")
     sc.add_argument("--retrain", action="store_true", help="train again (refused while spec is frozen unless --unfreeze)")
-    sc.add_argument("--tf", choices=["1m", "5m", "15m"], default="15m", help="decision-bar timeframe (default: 15m)")
+    sc.add_argument("--tf", choices=["1m", "5m", "15m"], default="5m", help="decision-bar timeframe (default: 5m)")
     sc.add_argument("--compare-tf", action="store_true", help="benchmark 1m vs 5m vs 15m decision bars against option costs")
     sc.add_argument("--lock-tf", action="store_true", help="lock the production timeframe benchmark choice once")
     sc.add_argument("--check-stability", action="store_true", help="run 3 retrains on the same data and verify identical side/trade stability")
@@ -114,6 +114,8 @@ def main():
     db.add_argument("--port", type=int, default=8050)
     db.add_argument("--no-browser", action="store_true", help="don't open the browser automatically")
     db.add_argument("--no-worker", action="store_true", help="don't auto-spawn paper bot subprocess")
+    db.add_argument("--live", action="store_true", help="connect live NFO option broker adapter (requires confirm-live + Mac readiness)")
+    db.add_argument("--broker", choices=["angel", "zerodha"], default="angel")
     wk = sub.add_parser("worker", help="standalone order & risk engine worker service (for systemd / Docker)")
     wk.add_argument("--live", action="store_true", help="place REAL orders")
     wk.add_argument("--broker", choices=["angel", "zerodha"], default="angel")
@@ -414,12 +416,23 @@ def main():
                 )
 
     elif args.cmd == "dashboard":
+        if getattr(args, "live", False):
+            from .worker_service import verify_live_worker_authorization
+            try:
+                verify_live_worker_authorization(live=True, auto=False)
+            except PermissionError as exc_live_d:
+                sys.exit(str(exc_live_d))
+            ans_d = input("LIVE dashboard connects real NFO option orders. Type YES to continue: ")
+            if ans_d.strip() != "YES":
+                sys.exit("Aborted.")
         from .api_server import run_fastapi_server
         run_fastapi_server(
             host=getattr(args, "host", "127.0.0.1"),
             port=args.port,
             open_browser=not args.no_browser,
             spawn_worker=not getattr(args, "no_worker", False),
+            live=bool(getattr(args, "live", False)),
+            broker=getattr(args, "broker", "angel"),
         )
 
     elif args.cmd == "worker":

@@ -75,13 +75,23 @@ def _verify_same_origin(request: Request, allowed_hosts: Sequence[str]) -> bool:
     return True
 
 
-def _start_live_runtime(spawn_worker: bool = True) -> TradingScheduler:
-    """Start background market feeds, 1m ScalpEngine, isolated Bot worker, and APScheduler jobs."""
+def _start_live_runtime(spawn_worker: bool = True, live: bool = False, broker: str = "angel") -> TradingScheduler:
+    """Start background market feeds, ScalpEngine (paper or live), isolated Bot worker, and APScheduler jobs."""
     nb = _nb()
+    use_live = bool(live or nb.IS_LIVE)
+    live_adapter = None
+    if use_live:
+        from .brokers import create_live_scalp_adapter
+        from .worker_service import verify_live_worker_authorization
+
+        verify_live_worker_authorization(live=True, auto=False)
+        nb.use_live_files()
+        live_adapter = create_live_scalp_adapter(broker_name=broker)
+
     feed = nb.DataFeed()
     nb.dash_load_last()
 
-    if spawn_worker:
+    if spawn_worker and not use_live:
         if not nb._bot_lock_held(live=False):
             nb._BOT_PROC = nb.spawn_bot_process()
             if nb._BOT_PROC is not None:
@@ -97,9 +107,19 @@ def _start_live_runtime(spawn_worker: bool = True) -> TradingScheduler:
                 nb._dash_set(bot_owner="running in external worker service")
         else:
             nb._dash_set(bot_owner="running in external worker service - monitored via heartbeat")
+    elif use_live:
+        nb._dash_set(bot_owner=f"LIVE scalper ({broker.upper()} NFO INTRADAY + SL-L)")
 
-    scalp = nb.ScalpEngine(feed, publish=nb._scalp_set, enforce_prod=True)
+    scalp = nb.ScalpEngine(feed, publish=nb._scalp_set, enforce_prod=True, live_adapter=live_adapter)
     nb._ACTIVE_SCALP = scalp
+    if live_adapter is not None:
+        try:
+            rec_st = scalp.reconcile_live_startup()
+            log.info("Live scalp startup reconciliation: %s", rec_st)
+        except Exception as exc_rec:
+            log.error("CRITICAL: Live scalp startup reconciliation failed (%s) — arming RISK_LOCK", exc_rec)
+            nb.RISK_LOCK_FILE.write_text(json.dumps({"reason": f"live scalp startup reconcile failed: {exc_rec}"}))
+            nb.Alerter()(f"CRITICAL: Live scalp startup broker reconciliation failed: {exc_rec}", "CRITICAL")
 
     chain = nb.OptionChainWatch(
         nb.DataFeed(),
@@ -232,6 +252,8 @@ def create_app(
     start_workers: bool = False,
     spawn_worker: bool = True,
     allowed_hosts: Optional[Sequence[str]] = None,
+    live: bool = False,
+    broker: str = "angel",
 ) -> FastAPI:
     """Create the FastAPI ASGI application with TrustedHost DNS-rebinding protection."""
     sched_holder: Dict[str, Optional[TradingScheduler]] = {"sched": None}
@@ -239,7 +261,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if start_workers:
-            sched_holder["sched"] = _start_live_runtime(spawn_worker=spawn_worker)
+            sched_holder["sched"] = _start_live_runtime(spawn_worker=spawn_worker, live=live, broker=broker)
         try:
             yield
         finally:
@@ -337,7 +359,7 @@ def create_app(
 
     @app.get("/api/bars", response_model=List[BarPointSchema])
     def get_bars(
-        tf: str = Query(default="15m", pattern="^(1m|5m|15m)$"),
+        tf: str = Query(default="5m", pattern="^(1m|5m|15m)$"),
         limit: int = Query(default=180, ge=10, le=600),
     ) -> List[Dict[str, Any]]:
         return LAKEHOUSE.query_bars(tf=tf, limit=limit)
@@ -442,15 +464,17 @@ def run_fastapi_server(
     port: int = 8050,
     open_browser: bool = True,
     spawn_worker: bool = True,
+    live: bool = False,
+    broker: str = "angel",
 ) -> None:
     """Launch the production FastAPI + Uvicorn + APScheduler + DuckDB terminal server."""
     url = f"http://{host}:{port}"
     ui_mode = "React+TS+Vite 4-Workspace SPA" if (FRONTEND_DIST_DIR / "index.html").exists() else "HTML Canvas fallback"
-    print(f"FastAPI Terminal running at {url}  ({ui_mode}) - press Ctrl+C to stop.")
+    print(f"FastAPI Terminal running at {url}  ({ui_mode}, {'LIVE' if live else 'PAPER'}) - press Ctrl+C to stop.")
     print("  stack: FastAPI + Pydantic v2 + APScheduler + DuckDB/Parquet + SSE")
     if open_browser:
         threading.Timer(0.9, lambda: webbrowser.open(url)).start()
-    app = create_app(start_workers=True, spawn_worker=spawn_worker)
+    app = create_app(start_workers=True, spawn_worker=spawn_worker, live=live, broker=broker)
     uvicorn.run(app, host=host, port=port, log_level="warning", access_log=False)
 
 
@@ -460,12 +484,16 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8050)
     ap.add_argument("--no-browser", action="store_true")
     ap.add_argument("--no-worker", action="store_true", help="Do not spawn paper bot subprocess (run separately)")
+    ap.add_argument("--live", action="store_true", help="Connect live NFO option broker adapter (requires confirm-live + Mac readiness)")
+    ap.add_argument("--broker", choices=["angel", "zerodha"], default="angel")
     args = ap.parse_args()
     run_fastapi_server(
         host=args.host,
         port=args.port,
         open_browser=not args.no_browser,
         spawn_worker=not args.no_worker,
+        live=args.live,
+        broker=args.broker,
     )
 
 

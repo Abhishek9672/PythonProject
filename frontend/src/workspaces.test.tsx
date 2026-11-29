@@ -489,4 +489,112 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
     expect(tradeHtml).toContain("Spec s1-v5 frozen since 2026-11-29");
     expect(tradeHtml).toContain("28 / 200 trades");
   });
+
+  it("renders honest 'CALL disabled – no proven edge' banner/button state and anecdotal EV threshold curve note", () => {
+    const scalpCallOff: ScalpState = {
+      status: "ready",
+      open: true,
+      trail: true,
+      manual_cooldown_s: 0,
+      config_id: "s1-v8-test",
+      history_days: 970,
+      signal: null,
+      live: {
+        tf: "5m",
+        bar: "10:15",
+        price: 25120,
+        atr_pts: 9.5,
+        signal: "WAIT",
+        best: "CALL",
+        ev_best: 0.4,
+        ev_rs_lot: 26,
+        cost_pts: 1.5,
+        cost_src: "NSE",
+        delta: 0.5,
+        conviction: 54,
+        next1: { p_up: 0.54, move_pts: 5.0 },
+        thr: 1e9,
+        regime: "UP",
+        tradable_sides: { CALL: false, PUT: true },
+        sides: {
+          CALL: { tradable: false, p_win: 0.54, ev: 0.4, exp_nifty_pts: 2.8 },
+          PUT: { tradable: true, p_win: 0.48, ev: -0.6, exp_nifty_pts: -0.4 },
+        },
+        setup: { hold: 6, target_pts: 24, stop_pts: 12 },
+        why: ["CALL disabled – no proven edge"],
+      },
+      position: null,
+      ticket_gates: {
+        gates: [],
+        can_arm: true,
+        can_arm_call: false,
+        can_arm_put: true,
+        call_reason: "CALL disabled – no proven edge",
+        put_reason: "",
+        block_reason: "",
+        session_ok: true,
+        feed_ok: true,
+        cooldown_s: 0,
+      },
+      model: {
+        ok: true,
+        tf: "5m",
+        tradable_sides: { CALL: false, PUT: true },
+        gate: { ok: false, why: "Forward trades required" },
+        report: {
+          ev_threshold_curve: [
+            { thr: 0.0, trades: 18, calls: 0, puts: 18, win_pct: 55.6, avg_pts: 4.8, profit_factor: 2.01, anecdotal: true },
+            { thr: 0.5, trades: 15, calls: 0, puts: 15, win_pct: 60.0, avg_pts: 5.04, profit_factor: 1.97, anecdotal: true },
+          ],
+        },
+      },
+    };
+    const gates = evaluateTicketGates(scalpCallOff);
+    expect(gates.canArmCall).toBe(false);
+    expect(gates.callReason).toContain("CALL disabled – no proven edge");
+
+    const tradeHtml = renderToStaticMarkup(
+      <TradeWorkspace
+        D={scalpCallOff}
+        S={{ horizons: [] }}
+        R={scalpCallOff.live}
+        C={null}
+        P={null}
+        M={scalpCallOff.model}
+        bars={[]}
+        chartTf="5m"
+        setChartTf={() => {}}
+        theme="dark"
+        livePrice={25120}
+        sseConnected={true}
+        sharedEq={100000}
+        edgeProven={false}
+        gates={gates}
+        armed={null}
+        cancelArm={() => {}}
+        nowMs={1000}
+        armManual={async () => {}}
+        confirmManual={async () => {}}
+        scalpAct={async () => {}}
+      />,
+    );
+    expect(tradeHtml).toContain("CALL disabled – no proven edge");
+
+    const quantHtml = renderToStaticMarkup(
+      <QuantWorkspace
+        D={scalpCallOff}
+        M={scalpCallOff.model}
+        H={null}
+        lake={null}
+        reconcile={null}
+        edgeProven={false}
+        resumeWatchdog={async () => {}}
+        scalpAct={async () => {}}
+      />,
+    );
+    expect(quantHtml).toContain("CALL disabled – no proven edge");
+    expect(quantHtml).toContain("Anecdotal on 18 trades");
+    expect(quantHtml).toContain("treat EV curve as anecdotal");
+    expect(quantHtml).toContain("2.01");
+  });
 });

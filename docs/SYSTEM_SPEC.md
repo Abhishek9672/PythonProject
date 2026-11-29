@@ -10,11 +10,11 @@
 | **Backend Tech Stack** | `FastAPI` + `Pydantic v2` + `APScheduler` + `DuckDB / ZSTD Parquet` (`uv` / `ruff` / `mypy`) |
 | **Frontend Tech Stack** | `React 18` + `TypeScript` + `Vite` + `Lightweight Charts` + `TanStack Query` (4 Workspaces) |
 | **Deployment Targets** | Multi-stage `Dockerfile` + `docker-compose.yml` + `systemd` (`niftybot-api` & `niftybot-worker` + `timer`) |
-| **Git Commit SHA** | `40b8ab70fe` |
-| **Scalper Model Version** | `s1-v7` · Active TF `15m` · Spec ID `136a8a9ffd75` |
-| **Production Config Fingerprint** | `s1-v7:production:40b8ab7:2b7a0921c8` |
+| **Git Commit SHA** | `393e924a8d` |
+| **Scalper Model Version** | `s1-v8` · Active TF `5m` · Spec ID `fddc608cd642` |
+| **Production Config Fingerprint** | `s1-v8:production:393e924:06adc1e7dd` |
 | **1-Minute Feature Count** | `76` strictly causal features |
-| **Discovered Automated Tests** | `315` unit & integration tests |
+| **Discovered Automated Tests** | `318` unit & integration tests |
 | **Paper Capital & Lot Size** | `₹100,000` · Lot `65` |
 | **Go-Live Statistical Gate** | `Holdout >= 100 trades` · `DSR >= 0.95` · `95% CI > 0` |
 | **Practice Stream Status** | `RESEARCH-ONLY` (`practice_research_only = True`) — never an execution candidate |
@@ -24,15 +24,15 @@
 | Metric | Value |
 | :--- | :--- |
 | **Trained Model Status** | `READY` (`1209` days: `2022-01-03 .. 2026-11-27`) |
-| **Purge & Embargo Window** | Purge `12` bars (`>= max hold`) · Embargo `1` session(s) |
-| **Selected Bracket & EV Hurdle** | Hold `8m` · Target `3.5× ATR` · Stop `2.0× ATR` · `EV >= 1.0 pts` |
-| **Selection Period (`969`d)** | `15` trades · Win `66.7%` · Avg `5.04 pts` · PF `1.97` |
-| **Untouched Holdout (`120`d)** | `0` trades · Win `—%` · Avg `— pts` · **PF `—`** |
-| **Grid Trials Corrected (`N`)** | `393` (`6` setups × `8` EV hurdles) |
-| **Deflated Sharpe Probability (DSR)** | `0.0` (per-trade SR `0.0` vs null max hurdle `0.0`) |
-| **Prob. of Backtest Overfitting (PBO)** | `90.9%` |
-| **Holdout Block-Bootstrap 95% CI** | `[0.0, 0.0]` option pts/trade (`P(>0) = 0.0`) |
-| **Production Gate Verdict** | `SHADOW ONLY` — too few trades in selection (15, need 45+) |
+| **Purge & Embargo Window** | Purge `18` bars (`>= max hold`) · Embargo `1` session(s) |
+| **Selected Bracket & EV Hurdle** | Hold `10m` · Target `3.4× ATR` · Stop `1.9× ATR` · `EV >= 0.0 pts` |
+| **Selection Period (`969`d)** | `52` trades · Win `57.7%` · Avg `1.56 pts` · PF `1.2` |
+| **Untouched Holdout (`120`d)** | `5` trades · Win `60.0%` · Avg `3.52 pts` · **PF `2.07`** |
+| **Grid Trials Corrected (`N`)** | `490` (`6` setups × `8` EV hurdles) |
+| **Deflated Sharpe Probability (DSR)** | `0.009` (per-trade SR `0.307` vs null max hurdle `1.509`) |
+| **Prob. of Backtest Overfitting (PBO)** | `63.6%` |
+| **Holdout Block-Bootstrap 95% CI** | `[-5.33, 13.88]` option pts/trade (`P(>0) = 0.807`) |
+| **Production Gate Verdict** | `SHADOW ONLY` — no proven edge: historical holdout exhausted (394 peeks) — only post-freeze forward paper trades on new days count (need >= 100 forward trades, DSR >= 0.95, 95% CI > 0) |
 
 ## 3. Production Execution Gates & Portfolio Risk Limits (`PROD_SCALP_CONFIG`)
 

@@ -973,6 +973,13 @@ def manage_scalp_tick(
     4. Profit-dependent reversal exit (1-of-3 when in good profit, 2-of-3 near breakeven) (#12).
     5. 180s dead-money scratch & profitable-runner time extension (#10)."""
     sg = int(pos["sg"])
+    pos["last_spot_px"] = float(price)
+    if chain_pub and not chain_pub.get("cached"):
+        raw_bid = chain_pub.get("ce_bid" if pos.get("side") == "CALL" else "pe_bid") or chain_pub.get(
+            "ce" if pos.get("side") == "CALL" else "pe"
+        )
+        if raw_bid and float(raw_bid) > 0:
+            pos["live_opt_bid"] = round(float(raw_bid), 2)
     pts = sg * (price - float(pos["entry"]))
     pos["mfe_pts"] = max(float(pos.get("mfe_pts", 0.0)), pts)
     pos["mae_pts"] = min(float(pos.get("mae_pts", 0.0)), pts)
@@ -1005,38 +1012,57 @@ def manage_scalp_tick(
         pos["trailed"] = True
         pos["rupee_trailed"] = True
 
-    # Item #8: Move to breakeven + costs at 1R (`stop_pts`) and follow with 1.2xATR trail
+    # Item #8 & Point 7: Move to breakeven + costs at 1R (`stop_pts`) and ratchet `pos['stop']` along
+    # the tiered 40->30->20% ATR giveback trail so broker SL-L tracks `pos['stop']` continuously
     if trail and pos.get("target_pts", 0) > 0:
         tgt_pts = float(pos["target_pts"])
         stop_r = abs(float(pos.get("stop_pts") or (float(pos["entry"]) - float(pos.get("init_stop", pos["stop"])))))
-        if atr_pts > 0 and stop_r > 0:
+        eff_atr = atr_pts if atr_pts > 0 else (max(4.0, stop_r / 1.5) if stop_r > 0 else 0.0)
+        if eff_atr > 0 and stop_r > 0:
             if pos["mfe_pts"] >= max(stop_r, be_buf):
                 lock_pts = (
-                    max(be_buf, pos["mfe_pts"] - 1.2 * atr_pts)
-                    if pos["mfe_pts"] >= max(1.5 * stop_r, be_buf + 1.2 * atr_pts)
+                    max(be_buf, pos["mfe_pts"] - 1.2 * eff_atr)
+                    if pos["mfe_pts"] >= max(1.5 * stop_r, be_buf + 1.2 * eff_atr)
                     else be_buf
                 )
                 new_stop = round(float(pos["entry"]) + sg * lock_pts, 2)
                 if sg * (new_stop - float(pos["stop"])) > 0:
                     pos["stop"] = new_stop
+                    pos["stop_from_profit_trail"] = False
                     pos["trailed"] = True
         elif pos["mfe_pts"] >= 0.65 * tgt_pts:
             lock_pts = max(be_buf, pos["mfe_pts"] - 0.45 * tgt_pts) if pos["mfe_pts"] >= 0.75 * tgt_pts else be_buf
             new_stop = round(float(pos["entry"]) + sg * lock_pts, 2)
             if sg * (new_stop - float(pos["stop"])) > 0:
                 pos["stop"] = new_stop
+                pos["stop_from_profit_trail"] = False
                 pos["trailed"] = True
 
     # Item #7: Scaled 1xATR profit trail with tiered percentage giveback (40% -> 30% -> 20%)
     atr_opt = max(0.5, use_d_eff * atr_pts) if atr_pts > 0 else 0.0
     if trail and atr_pts > 0:
-        if pos["mfe_pts"] >= max(1.0 * atr_pts, be_buf + 0.4 * atr_pts) and peak_opt >= max(0.75, 0.35 * atr_opt):
+        trail_arm_spot = max(1.0 * atr_pts, be_buf + 0.4 * atr_pts)
+        if pos["mfe_pts"] >= trail_arm_spot and peak_opt >= max(0.75, 0.35 * atr_opt):
             pos["scaled_trailed"] = True
             pos["trailed"] = True
+            gb_spot = (
+                0.20
+                if (pos.get("target_trailed") or pos.get("time_extended") or pos["mfe_pts"] >= 3.5 * atr_pts)
+                else (0.30 if pos["mfe_pts"] >= 2.0 * atr_pts else 0.40)
+            )
+            cost_spot = float(pos["cost"]) / max(use_d_eff, 0.25)
+            trail_floor_spot = round(
+                float(pos["entry"]) + sg * max(be_buf, pos["mfe_pts"] * (1.0 - gb_spot) + gb_spot * cost_spot), 2
+            )
+            if sg * (trail_floor_spot - float(pos["stop"])) > 0:
+                pos["stop"] = trail_floor_spot
+                pos["stop_from_profit_trail"] = True
 
     # Item #16 & #9: Check primary stops & full target BEFORE intermediate staged partial or reversal/dead-money
     # so an instant full-target fill closes cleanly in one order rather than splitting into two same-tick orders!
     if sg * (price - float(pos["stop"])) <= 0:
+        if pos.get("stop_from_profit_trail") and pts > 0:
+            return "profit_trail", net_rs, opt_pts
         return ("trail_stop" if pos.get("trailed") and pts > 0 else "stop"), net_rs, opt_pts
     if net_rs <= -hard_loss_cap_rs:
         return "rupee_stop", net_rs, opt_pts
@@ -1049,6 +1075,7 @@ def manage_scalp_tick(
             tgt_lock = round(float(pos["entry"]) + sg * (0.75 * float(pos["target_pts"])), 2)
             if sg * (tgt_lock - float(pos["stop"])) > 0:
                 pos["stop"] = tgt_lock
+                pos["stop_from_profit_trail"] = False
         else:
             return "target", net_rs, opt_pts
 
@@ -1318,6 +1345,14 @@ def evaluate_ticket_gates(
 
     can_call, call_err, _ = engine._manual_precheck("CALL", now, acquire_lock=False)
     can_put, put_err, _ = engine._manual_precheck("PUT", now, acquire_lock=False)
+    t_sides = (engine.M or {}).get("tradable_sides") or {"CALL": True, "PUT": True}
+    if engine.M and engine.M.get("ok"):
+        if not bool(t_sides.get("CALL", True)):
+            can_call = False
+            call_err = "CALL disabled – no proven edge"
+        if not bool(t_sides.get("PUT", True)):
+            can_put = False
+            put_err = "PUT disabled – no proven edge"
 
     gates = [
         {"id": "session", "label": "Session 09:20–15:10", "ok": session_ok, "blocks_manual": True, "reason": session_reason},
@@ -1375,12 +1410,12 @@ def s1_text(M: Dict[str, Any], R: Optional[Dict[str, Any]] = None) -> str:
         c_desc = (
             f"CALL {sc['tx']}x/{sc['ts']}x/{sc['hold']}{u_lbl} (thr {ths.get('CALL', M['thr']):+.2f}p)"
             if t_map.get("CALL", True)
-            else "CALL no tradable setup"
+            else "CALL disabled – no proven edge"
         )
         p_desc = (
             f"PUT {sp['tx']}x/{sp['ts']}x/{sp['hold']}{u_lbl} (thr {ths.get('PUT', M['thr']):+.2f}p)"
             if t_map.get("PUT", True)
-            else "PUT no tradable setup"
+            else "PUT disabled – no proven edge"
         )
         lines.append(f"per-side  {c_desc} | {p_desc}")
     lines.append(
@@ -1428,14 +1463,16 @@ def s1_text(M: Dict[str, Any], R: Optional[Dict[str, Any]] = None) -> str:
         )
     ev_c = rp.get("ev_threshold_curve") or []
     if ev_c:
+        max_ev_tr = max((int(row.get("trades") or 0) for row in ev_c), default=0)
+        anec_tag = " [anecdotal <50 tr]" if max_ev_tr < 50 else ""
         ev_parts = [
-            f"{row['thr']:+.2f}p:{row['trades']}tr({row['avg_pts']:+.2f}p)"
+            f"{row['thr']:+.2f}p:{row['trades']}tr({row['avg_pts']:+.2f}p,PF {row.get('profit_factor', 0)})"
             if row.get("trades")
             else f"{row['thr']:+.2f}p:0tr"
             for row in ev_c
             if row.get("thr") in (0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0)
         ]
-        lines.append("ev-curve  " + " | ".join(ev_parts))
+        lines.append(f"ev-curve{anec_tag} " + " | ".join(ev_parts))
     lines.append("VERDICT   " + ("EDGE PROVEN - " if M["gate"]["ok"] else "NO TRADE - ") + str(M["gate"]["why"]))
     if R:
         lines.append(
@@ -1443,3 +1480,146 @@ def s1_text(M: Dict[str, Any], R: Optional[Dict[str, Any]] = None) -> str:
             f"next 1 min up {R['next1']['p_up'] * 100:.0f}%, regime {R['regime']}, {R.get('latency_ms', 0)} ms)"
         )
     return "\n".join(lines)
+
+
+def seed_scalp_trades_db(rows: Any, cols: List[str], db_file: Optional[Path] = None) -> None:
+    """Replace SQLite `scalp_trades` rows atomically."""
+    from .execdb import ExecDB
+    from .governance import is_regular_session_timestamp
+
+    target_db = db_file or _cfg.DB_FILE
+    df = rows.copy() if isinstance(rows, pd.DataFrame) else pd.DataFrame(rows)
+    if not len(df):
+        if target_db.exists():
+            with ExecDB(target_db) as db:
+                db.replace_scalp_trades([], cols)
+        return
+    if "valid" not in df.columns and "entry_time" in df.columns:
+        df["valid"] = df["entry_time"].map(is_regular_session_timestamp).astype(int)
+    norm = df.reindex(columns=cols)
+    recs = norm.where(pd.notna(norm), None).to_dict("records")
+    target_db.parent.mkdir(parents=True, exist_ok=True)
+    with ExecDB(target_db) as db:
+        db.replace_scalp_trades(recs, cols)
+
+
+def fetch_archived_scalp_trades_db(cols: List[str], db_file: Optional[Path] = None) -> pd.DataFrame:
+    """Fetch archived off-hours invalid manual trades from SQLite `scalp_trades_archive`."""
+    from .execdb import ExecDB
+
+    target_db = db_file or _cfg.DB_FILE
+    arch_cols = [*cols, "archived_at"]
+    if not target_db.exists():
+        return pd.DataFrame(columns=arch_cols)
+    with ExecDB(target_db) as db:
+        rows = db.fetch_archived_scalp_trades(cols)
+    return pd.DataFrame(rows, columns=arch_cols) if rows else pd.DataFrame(columns=arch_cols)
+
+
+def settle_live_scalp_close(live_adapter: Any, row: Dict[str, Any], closed_pos: Dict[str, Any], lot_sz: int) -> Optional[Dict[str, Any]]:
+    """Execute SELL-first -> confirm fill -> cancel SL-L via `live_adapter.on_close`, updating `row` P&L from actual broker fill."""
+    if not (
+        live_adapter
+        and closed_pos.get("kind") in ("signal", "manual")
+        and (
+            closed_pos.get("live_opened")
+            or closed_pos.get("sl_order_id")
+            or closed_pos.get("reconciled_from_broker")
+            or closed_pos.get("sl_filled_at_broker")
+            or closed_pos.get("sl_skipped_market_filled")
+        )
+    ):
+        return None
+    import inspect as _insp
+
+    on_close_fn = live_adapter.on_close
+    if "reason" in _insp.signature(on_close_fn).parameters:
+        close_res = on_close_fn(closed_pos, reason=str(row.get("reason") or "exit"))
+    else:
+        close_res = on_close_fn(closed_pos)
+    if not isinstance(close_res, dict):
+        return None
+    if close_res.get("ok") is False:
+        return {**row, "live_exit_pending": True, "error": close_res.get("error")}
+    avg_fill = close_res.get("avg_price")
+    if avg_fill is not None and float(avg_fill) > 0:
+        lots_c = max(1, int(closed_pos.get("lots") or 1))
+        qty_c = lots_c * max(1, int(lot_sz))
+        ent_p = float(closed_pos.get("premium") or avg_fill)
+        rt_cost_pts = _cfg.trade_costs("option", ent_p * qty_c, float(avg_fill) * qty_c) / max(1, qty_c)
+        real_opt = round(float(avg_fill) - ent_p - rt_cost_pts, 2)
+        row["option_pts"] = real_opt
+        row["rs_lot"] = round(real_opt * lot_sz, 0)
+        row["rs"] = round(real_opt * qty_c, 0)
+    return None
+
+
+def manual_ticket_precheck(
+    engine: Any, side: str, now: datetime, acquire_lock: bool, size_fn: Callable[..., Dict[str, Any]], cost_fn: Callable[[], float]
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Enforce every safety gate on manual scalp ticket: fresh data, valid ATM quote & max spread,
+    cooldown spacing, account sizing, entry circuit-breaker, and cross-book portfolio limits."""
+    from .governance import PROD_SCALP_CONFIG, is_nse_trading_session, s1_feed_gate, s1_quote_gate
+    from .portfolio_risk import portfolio_risk_check
+    from .scalp_pipeline import check_scalp_event_gate
+    from .scalp_v4 import s1_manual_profit_check
+
+    if side not in ("CALL", "PUT"):
+        return False, "side must be CALL or PUT", {}
+    if engine.paper.pos is not None:
+        return False, "a scalp position is already open - flatten it first", {"reason_code": "open_position"}
+    R = engine.live_R or engine.conf_R
+    px = engine.last_px or (R and R.get("price"))
+    if not px:
+        return False, "waiting for live Nifty price", {"reason_code": "no_price"}
+
+    need_chain = bool(engine.chain is not None or engine.enforce_prod)
+    oc_pub = engine.chain.public() if engine.chain is not None else None
+    fl_pub = engine.flow.public() if engine.flow is not None else None
+    now_ep = now.timestamp()
+
+    if not is_nse_trading_session(now, _cfg.SCALP_ENTRY_START, _cfg.SCALP_ENTRY_END):
+        return False, "market closed, holiday, or outside 09:20-15:10 IST unified trading window", {"reason_code": "session_closed"}
+    ev_g = check_scalp_event_gate(now, chain_pub=oc_pub)
+    if not ev_g["ok"]:
+        return False, "blocked by event/expiry gate: " + "; ".join(ev_g["reasons"]), {"reason_code": "event_gate"}
+    feed_g = s1_feed_gate(now, engine.last_tick_ts or None, engine.last_tick_src, oc_pub, fl_pub, enforce_chain=need_chain)
+    if not feed_g["ok"]:
+        return False, "blocked by stale feed: " + "; ".join(feed_g["reasons"]), {"reason_code": "stale_feed"}
+    if engine.last_tick_ts and (now_ep - engine.last_tick_ts) > PROD_SCALP_CONFIG["max_spot_age_s"] and need_chain:
+        return False, f"spot price is stale ({now_ep - engine.last_tick_ts:.1f}s old)", {"reason_code": "stale_feed"}
+
+    cooldown_left = PROD_SCALP_CONFIG["manual_cooldown_s"] - (now_ep - engine.last_manual_ts)
+    if engine.last_manual_ts > 0 and cooldown_left > 0:
+        return False, f"manual cooldown active - wait {int(cooldown_left + 0.999999)}s", {"reason_code": "cooldown"}
+    guard_err = engine.paper.entry_guard(now)
+    if guard_err:
+        return False, guard_err, {"reason_code": "circuit_breaker"}
+    if PROD_SCALP_CONFIG.get("manual_requires_profit_side", True):
+        ps_err = s1_manual_profit_check(R, side)
+        if ps_err:
+            return False, ps_err[1], {"reason_code": ps_err[0]}
+
+    delta = engine._live_delta(side)
+    model_cost = (engine.M or {}).get("cost_pts") or cost_fn()
+    quote_g = s1_quote_gate(oc_pub, side, float(model_cost), now) if need_chain else None
+    if quote_g is not None and not quote_g["ok"]:
+        return False, "option quote rejected: " + quote_g["reason"], {"reason_code": "quote_invalid"}
+
+    base_R = dict(R) if R else {
+        "signal": f"BUY {side}", "best": side, "price": float(px), "cost_pts": model_cost,
+        "regime": "MANUAL", "ev_best": 0.0, "delta": delta, "setup": {"hold": 15, "target_pts": 35.0, "stop_pts": 18.0},
+    }
+    base_R["price"], base_R["delta"] = float(px), delta
+    if quote_g and quote_g.get("live_cost_pts"):
+        base_R["cost_pts"] = quote_g["live_cost_pts"]
+    prem = (quote_g or {}).get("ask") or (
+        (oc_pub or {}).get("ce" if side == "CALL" else "pe") if oc_pub and not oc_pub.get("cached") else None
+    )
+    sz = size_fn(base_R["setup"]["stop_pts"], base_R["cost_pts"], prem, delta=delta)
+    if not sz["lots"]:
+        return False, sz["skip"] or "position size 0 lots under risk cap", {"reason_code": "sizing"}
+    port_g = portfolio_risk_check(side, sz["risk_rs"], sz["used"], engine, day=now.date(), acquire_lock=acquire_lock)
+    if not port_g["ok"]:
+        return False, "; ".join(port_g["reasons"]), {"reason_code": "portfolio_risk"}
+    return True, "", {"base_R": base_R, "prem": prem, "sz": sz, "quote": quote_g, "oc_pub": oc_pub}

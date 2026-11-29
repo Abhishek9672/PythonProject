@@ -12,7 +12,7 @@ from datetime import date, datetime, timedelta
 import pandas as pd
 
 from .advisor import M5_OPTION_RULES
-from .config import CFG, IST, KILL_FILE, RISK_LOCK_FILE, SCALP_ENTRY_END, SCALP_ENTRY_START, today_ist
+from .config import CFG, IST, KILL_FILE, RISK_LOCK_FILE, today_ist
 from .context_filter import (
     AsyncContextFilter,
     context_ab_summary,
@@ -20,12 +20,16 @@ from .context_filter import (
     evaluate_microstructure_gates,
     evaluate_ticket_gates,
     extract_engine_context_inputs,
+    fetch_archived_scalp_trades_db,
     manage_scalp_tick,
+    manual_ticket_precheck,
     persist_closed_scalp,
     resolve_context_filter_mode,
     rotate_csv_if_oversized,
+    seed_scalp_trades_db,
+    settle_live_scalp_close,
 )
-from .execdb import Alerter, ExecDB
+from .execdb import Alerter
 from .flow import flow_last_recorded
 from .governance import (
     PROD_SCALP_CONFIG,
@@ -88,7 +92,6 @@ from .scalp_v4 import (
     enrich_open_position_status,
     load_scalp_trades_synced,
     rescore_open_position,
-    s1_manual_profit_check,
     s1_profit_side_select,
     s1_write_bar_log,
 )
@@ -315,11 +318,18 @@ class ScalpPaper:
         return self.pos
 
     def _flush_open_side_effects(self, pos: dict | None) -> None:
-        """Run broker SL-L placement and disk snapshot outside `ScalpEngine.lock`."""
+        """Run live NFO BUY + broker SL-L placement and disk snapshot outside `ScalpEngine.lock`."""
         if not pos:
             return
         if self.live_adapter and pos.get("kind") in ("signal", "manual"):
             self.live_adapter.on_open(pos)
+            if pos.get("live_entry_rejected"):
+                self.last_skip = {
+                    "time": str(pos.get("entry_time") or "")[11:16], "side": pos.get("side"), "kind": pos.get("kind"),
+                    "why": str(pos.get("live_entry_error") or "live NFO BUY order did not fill"), "risk_1lot": 0,
+                }
+                if self.pos is pos:
+                    self.pos = None
         self._sync_open_disk(0.0)
 
     def status(self, price: float | None, delta: float = 0.5, now: datetime | None = None,
@@ -386,6 +396,10 @@ class ScalpPaper:
             return []
         rows_p = list(P.pop("_pending_partial_rows", []))
         if rows_p:
+            if self.live_adapter and P.get("kind") in ("signal", "manual") and P.get("live_opened"):
+                for prow in rows_p:
+                    if hasattr(self.live_adapter, "on_partial_close"):
+                        self.live_adapter.on_partial_close(P, int(prow.get("lots") or 0))
             with self._io_lock:
                 from . import config as _c
 
@@ -394,8 +408,12 @@ class ScalpPaper:
         return rows_p
 
     def _flush_close_transition(self, row: dict, closed_pos: dict) -> dict:
-        if self.live_adapter and closed_pos.get("sl_order_id"):
-            self.live_adapter.on_close(closed_pos)
+        pending = settle_live_scalp_close(self.live_adapter, row, closed_pos, s1_account()["lot"])
+        if pending is not None:
+            if self.pos is None:
+                self.pos = closed_pos
+            self._sync_open_disk(0.0, force=True)
+            return pending
         with self._io_lock:
             from . import config as _c
 
@@ -437,6 +455,11 @@ class ScalpPaper:
         self._flush_pending_partials()
         if self.live_adapter and self.pos is not None:
             self.live_adapter.sync_live_protection(self.pos)
+            if self.pos.get("sl_skipped_market_filled") or self.pos.get("sl_filled_at_broker"):
+                why_brk = "sl_skipped_market_exit" if self.pos.get("sl_skipped_market_filled") else "broker_sl_fill"
+                brk_tr = self._pop_close_transition(float(price), now, why_brk, delta, chain_pub=chain_pub)
+                if brk_tr is not None:
+                    return self._flush_close_transition(*brk_tr)
         if open_sync is not None:
             with self._io_lock:
                 s1_write_open_pos(open_sync[0], unrealised_rs=open_sync[1])
@@ -444,8 +467,6 @@ class ScalpPaper:
 
     @staticmethod
     def trades(strict: bool = False) -> pd.DataFrame:
-        """Point 20: All paper scalps read strictly from canonical SQLite `scalp_trades`.
-        When `strict=True`, raises on unreadable/corrupted `DB_FILE` instead of returning empty."""
         from . import config as _c
 
         return load_scalp_trades_synced(
@@ -455,34 +476,15 @@ class ScalpPaper:
 
     @staticmethod
     def seed_trades(rows: list[dict] | pd.DataFrame) -> None:
-        """Replace SQLite `scalp_trades` rows atomically (used by tests & one-time migrations)."""
         from . import config as _c
 
-        df = rows.copy() if isinstance(rows, pd.DataFrame) else pd.DataFrame(rows)
-        if not len(df):
-            if _c.DB_FILE.exists():
-                with ExecDB(_c.DB_FILE) as db:
-                    db.replace_scalp_trades([], ScalpPaper.COLS)
-            return
-        if "valid" not in df.columns and "entry_time" in df.columns:
-            df["valid"] = df["entry_time"].map(is_regular_session_timestamp).astype(int)
-        norm = df.reindex(columns=ScalpPaper.COLS)
-        recs = norm.where(pd.notna(norm), None).to_dict("records")
-        _c.DB_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with ExecDB(_c.DB_FILE) as db:
-            db.replace_scalp_trades(recs, ScalpPaper.COLS)
+        seed_scalp_trades_db(rows, ScalpPaper.COLS, db_file=_c.DB_FILE)
 
     @staticmethod
     def archived_trades() -> pd.DataFrame:
-        """Fetch archived off-hours invalid manual trades from SQLite `scalp_trades_archive`."""
         from . import config as _c
 
-        arch_cols = [*ScalpPaper.COLS, "archived_at"]
-        if not _c.DB_FILE.exists():
-            return pd.DataFrame(columns=arch_cols)
-        with ExecDB(_c.DB_FILE) as db:
-            rows = db.fetch_archived_scalp_trades(ScalpPaper.COLS)
-        return pd.DataFrame(rows, columns=arch_cols) if rows else pd.DataFrame(columns=arch_cols)
+        return fetch_archived_scalp_trades_db(ScalpPaper.COLS, db_file=_c.DB_FILE)
 
     @staticmethod
     def today(day: date | None = None) -> dict:
@@ -509,7 +511,8 @@ class ScalpEngine:
     """Keeps 1-minute candles (saved history + Yahoo today + live ticks), the trained model,
     low-latency tick readings, live tape, 1m chart series, and paper/manual/practice scalps."""
 
-    def __init__(self, feed, publish=None, chain=None, enforce_prod: bool = True, clock_fn=None, alert_fn=None):
+    def __init__(self, feed, publish=None, chain=None, enforce_prod: bool = True, clock_fn=None, alert_fn=None,
+                 live_adapter=None):
         self.feed, self.publish, self.chain = feed, publish or (lambda d: None), chain
         self.enforce_prod = enforce_prod
         self.clock_fn = clock_fn or (lambda: datetime.now(IST))
@@ -525,7 +528,8 @@ class ScalpEngine:
         self.last_conf: pd.Timestamp | None = None
         self.conf_R: dict | None = None
         self.live_R: dict | None = None
-        self.paper = ScalpPaper(trail=True, realistic=True, persist_open=True)
+        self.paper = ScalpPaper(trail=True, realistic=True, persist_open=True, live_adapter=live_adapter)
+        self.live_reconcile_status: dict | None = None
         self.last_px: float | None = None
         self.last_tick_ts: float = 0.0
         self.last_tick_src: str = ""
@@ -551,6 +555,14 @@ class ScalpEngine:
         self._base_frames: dict = {"minute": None, "frames": None}
         self._today_cache: tuple = (0.0, None)
         self.lock = threading.Lock()
+
+    def reconcile_live_startup(self, now: datetime | None = None) -> dict | None:
+        """Point 5 & 22: Reconcile open NFO INTRADAY/MIS positions & SL-L orders when `live_adapter` is attached."""
+        if self.paper.live_adapter is None:
+            return None
+        res = self.paper.live_adapter.reconcile_on_startup(self.paper, now=now or self.clock_fn(), lot_size=s1_account()["lot"])
+        self.live_reconcile_status = res
+        return res
 
     def _notify_scalp_event(self, msg: str, level: str = "INFO") -> None:
         """Item #62: Non-blocking push notification (Telegram / webhook / custom alert_fn) for trade events."""
@@ -611,6 +623,22 @@ class ScalpEngine:
                         self.invalidate_today()
                     if live_pos_ref is not None and self.paper.live_adapter is not None:
                         self.paper.live_adapter.sync_live_protection(live_pos_ref)
+                        if live_pos_ref.get("sl_skipped_market_filled") or live_pos_ref.get("sl_filled_at_broker"):
+                            why_b = "sl_skipped_market_exit" if live_pos_ref.get("sl_skipped_market_filled") else "broker_sl_fill"
+                            b_tr = None
+                            with self.lock:
+                                if self.paper.pos is live_pos_ref:
+                                    b_tr = self.paper._pop_close_transition(
+                                        float(price), now_dt_tick, why_b, self._live_delta(live_pos_ref["side"]),
+                                        chain_pub=self.chain.public() if self.chain is not None else None,
+                                    )
+                            if b_tr is not None:
+                                closed_b = self.paper._flush_close_transition(*b_tr)
+                                self.invalidate_today()
+                                self._notify_scalp_event(
+                                    f"SCALP BROKER EXIT {closed_b['side']} ({why_b}): Rs {closed_b['rs']:+,.0f}",
+                                    "WARNING",
+                                )
                     cur_p = self.paper.pos
                     if cur_p and cur_p.get("kind") in ("signal", "manual") and cur_p.get("trailed"):
                         if self._trail_notified_ts != str(cur_p.get("entry_time")):
@@ -941,76 +969,7 @@ class ScalpEngine:
         return R
 
     def _manual_precheck(self, side: str, now: datetime, acquire_lock: bool = True) -> tuple[bool, str, dict]:
-        """Enforce every safety gate on manual paper ticket: fresh data, valid ATM quote & max spread,
-        cooldown spacing, account sizing, entry circuit-breaker, and cross-book portfolio limits."""
-        if side not in ("CALL", "PUT"):
-            return False, "side must be CALL or PUT", {}
-        if self.paper.pos is not None:
-            return False, "a scalp position is already open - flatten it first", {"reason_code": "open_position"}
-        R = self.live_R or self.conf_R
-        px = self.last_px or (R and R.get("price"))
-        if not px:
-            return False, "waiting for live Nifty price", {"reason_code": "no_price"}
-
-        need_chain = bool(self.chain is not None or self.enforce_prod)
-        oc_pub = self.chain.public() if self.chain is not None else None
-        fl_pub = self.flow.public() if self.flow is not None else None
-        now_ep = now.timestamp()
-
-        if not is_nse_trading_session(now, SCALP_ENTRY_START, SCALP_ENTRY_END):
-            return False, "market closed, holiday, or outside 09:20-15:10 IST unified trading window", {"reason_code": "session_closed"}
-
-        ev_g = check_scalp_event_gate(now, chain_pub=oc_pub)
-        if not ev_g["ok"]:
-            return False, "blocked by event/expiry gate: " + "; ".join(ev_g["reasons"]), {"reason_code": "event_gate"}
-
-        feed_g = s1_feed_gate(now, self.last_tick_ts or None, self.last_tick_src, oc_pub, fl_pub,
-                              enforce_chain=need_chain)
-        if not feed_g["ok"]:
-            return False, "blocked by stale feed: " + "; ".join(feed_g["reasons"]), {"reason_code": "stale_feed"}
-        if self.last_tick_ts and (now_ep - self.last_tick_ts) > PROD_SCALP_CONFIG["max_spot_age_s"] and need_chain:
-            return False, f"spot price is stale ({now_ep - self.last_tick_ts:.1f}s old)", {"reason_code": "stale_feed"}
-
-        cooldown_left = PROD_SCALP_CONFIG["manual_cooldown_s"] - (now_ep - self.last_manual_ts)
-        if self.last_manual_ts > 0 and cooldown_left > 0:
-            return False, f"manual cooldown active - wait {int(math.ceil(cooldown_left))}s", {"reason_code": "cooldown"}
-
-        guard_err = self.paper.entry_guard(now)
-        if guard_err:
-            return False, guard_err, {"reason_code": "circuit_breaker"}
-        if PROD_SCALP_CONFIG.get("manual_requires_profit_side", True):
-            ps_err = s1_manual_profit_check(R, side)
-            if ps_err:
-                return False, ps_err[1], {"reason_code": ps_err[0]}
-
-        delta = self._live_delta(side)
-        model_cost = (self.M or {}).get("cost_pts") or s1_cost_pts()
-        quote_g = s1_quote_gate(oc_pub, side, float(model_cost), now) if need_chain else None
-        if quote_g is not None and not quote_g["ok"]:
-            return False, "option quote rejected: " + quote_g["reason"], {"reason_code": "quote_invalid"}
-
-        base_R = dict(R) if R else {
-            "signal": f"BUY {side}", "best": side, "price": float(px),
-            "cost_pts": model_cost, "regime": "MANUAL", "ev_best": 0.0,
-            "delta": delta, "setup": {"hold": 15, "target_pts": 35.0, "stop_pts": 18.0},
-        }
-        base_R["price"] = float(px)
-        base_R["delta"] = delta
-        if quote_g and quote_g.get("live_cost_pts"):
-            base_R["cost_pts"] = quote_g["live_cost_pts"]
-
-        prem = (quote_g or {}).get("ask") or (
-            (oc_pub or {}).get("ce" if side == "CALL" else "pe") if oc_pub and not oc_pub.get("cached") else None)
-        sz = s1_size(base_R["setup"]["stop_pts"], base_R["cost_pts"], prem, delta=delta)
-        if not sz["lots"]:
-            return False, sz["skip"] or "position size 0 lots under risk cap", {"reason_code": "sizing"}
-
-        port_g = portfolio_risk_check(side, sz["risk_rs"], sz["used"], self, day=now.date(),
-                                      acquire_lock=acquire_lock)
-        if not port_g["ok"]:
-            return False, "; ".join(port_g["reasons"]), {"reason_code": "portfolio_risk"}
-
-        return True, "", {"base_R": base_R, "prem": prem, "sz": sz, "quote": quote_g, "oc_pub": oc_pub}
+        return manual_ticket_precheck(self, side, now, acquire_lock, s1_size, s1_cost_pts)
 
     def build_ticket_gates(self, now: datetime, feed_g: dict | None = None,
                            port_exp: dict | None = None, oc_pub: dict | None = None) -> dict:
@@ -1056,6 +1015,18 @@ class ScalpEngine:
         else:
             if live_pos_step is not None and self.paper.live_adapter is not None:
                 self.paper.live_adapter.sync_live_protection(live_pos_step)
+                if live_pos_step.get("sl_skipped_market_filled") or live_pos_step.get("sl_filled_at_broker"):
+                    why_bs = "sl_skipped_market_exit" if live_pos_step.get("sl_skipped_market_filled") else "broker_sl_fill"
+                    bs_tr = None
+                    with self.lock:
+                        if self.paper.pos is live_pos_step and self.last_px:
+                            bs_tr = self.paper._pop_close_transition(
+                                float(self.last_px), now, why_bs, (M or {}).get("delta", 0.5),
+                                chain_pub=self.chain.public() if self.chain is not None else None,
+                            )
+                    if bs_tr is not None:
+                        self.paper._flush_close_transition(*bs_tr)
+                        self.invalidate_today()
             if sync_paper is not None:
                 with self.paper._io_lock:
                     if self.paper.pos is not None:

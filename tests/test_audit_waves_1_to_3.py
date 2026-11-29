@@ -472,8 +472,8 @@ class TestAuditWavesOneToThree(Base):
             simulate_single_trade_with_rescore,
         )
 
-        # Point 11: Production EV grid floor >= +0.50 option pts after costs
-        self.assertGreaterEqual(float(b.S1_EV_GRID[0]), 0.50)
+        # Point 11 & Wave 7: Production EV grid starts at 0.0 net of all-in spread + theta + gamma costs
+        self.assertGreaterEqual(float(b.S1_EV_GRID[0]), 0.0)
 
         # Points 2, 3, 4 & 5: Symmetric VWAP extension cap, PUT 15-30m IV jump rule, and real trigger check
         base_f = {
@@ -566,7 +566,7 @@ class TestAuditWavesOneToThree(Base):
         stab_file = self.tmp / "scalp_stability_audit.json"
         stab_file.write_text(json.dumps({
             "stable": True, "runs_checked": 3, "checked_at": "2026-11-29 21:00:00",
-            "spec_id": b.s1_spec_hash(), "sel_trades": 64, "sel_calls": 44, "sel_puts": 20,
+            "spec_id": b.s1_spec_hash("15m"), "sel_trades": 64, "sel_calls": 44, "sel_puts": 20,
             "tradable_sides": {"CALL": True, "PUT": True},
         }))
         fz_v7 = b.freeze_scalp_spec(
@@ -594,16 +594,22 @@ class TestAuditWavesOneToThree(Base):
         self.assertEqual([r["thr"] for r in ev_curve], [0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0])
         self.assertFalse(M7["report"]["put_diagnostics"]["proven"])
 
-        # Mid-air green candle in UP regime (+0.9x ATR above VWAP without pb_in_up or level break) is blocked for CALL
-        f_mid = pd.Series({
-            "d_avg": 0.9, "pb_in_up": 0.0, "pb_in_dn": 0.0, "r1": 0.12, "r2": 0.15,
-            "body": 0.10, "upw": 0.10, "loww": 0.10, "or_hi": -0.5, "or_lo": 1.2,
-            "d_pdh": -0.8, "d_pdl": 2.0, "oc_iv_chg": 0.1,
+        # Symmetric CALL/PUT rules: valid UP pullback passes with 0 extra cushion; stretched chase (+2.4x ATR) is blocked
+        f_pb = pd.Series({
+            "d_avg": 0.4, "pb_in_up": 1.0, "pb_in_dn": 0.0, "r1": 0.12, "r2": 0.15,
+            "body": 0.25, "upw": 0.10, "loww": 0.10, "or_hi": 0.5, "or_lo": 1.2,
+            "d_pdh": 0.4, "d_pdl": 2.0, "oc_iv_chg": 0.1,
         })
         ex_mid = pd.Series({"close": 25100.0, "regime": "UP", "prior_dhi": 25140.0, "prior_dlo": 24950.0, "vix_jump_30m": 0.2})
-        se_up_call = b.evaluate_live_entry_structure("CALL", f_mid, ex_mid)
-        self.assertFalse(se_up_call["ok"])
-        self.assertAlmostEqual(se_up_call["iv_cushion_pts"], 0.25)
+        se_up_pb = b.evaluate_live_entry_structure("CALL", f_pb, ex_mid)
+        self.assertTrue(se_up_pb["ok"])
+        self.assertAlmostEqual(se_up_pb["iv_cushion_pts"], 0.0)
+
+        f_chase = f_pb.copy()
+        f_chase["d_avg"] = 2.4
+        f_chase["pb_in_up"] = 0.0
+        se_up_chase = b.evaluate_live_entry_structure("CALL", f_chase, ex_mid)
+        self.assertFalse(se_up_chase["ok"])
 
         # 2) Point 9 & 13: Live VIX jump + chain Put IV logged side-by-side & audited in s1_reconcile
         self.assertIn("pe_iv", b.OC_COLS)
@@ -709,3 +715,4 @@ class TestAuditWavesOneToThree(Base):
 
         drills = run_paper_failure_drills(self.tmp / "drills")
         self.assertTrue(drills["ok"], drills)
+        self.assertEqual(len(drills["drills"]), 5)

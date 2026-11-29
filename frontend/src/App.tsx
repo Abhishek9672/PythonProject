@@ -41,7 +41,7 @@ function initialBool(key: string, fallback: boolean): boolean {
 export function App() {
   const qc = useQueryClient();
   const [tab, setTab] = useState<WorkspaceTab>("trade");
-  const [chartTf, setChartTf] = useState<"1m" | "5m" | "15m">("15m");
+  const [chartTf, setChartTf] = useState<"1m" | "5m" | "15m">("5m");
   const [theme, setTheme] = useState<"dark" | "light">(initialTheme);
   const [railCollapsed, setRailCollapsed] = useState<boolean>(() => initialBool("nifty50_rail_collapsed", false));
   const [alertsOn, setAlertsOn] = useState<boolean>(() => initialBool("nifty50_alerts_on", true));
@@ -220,7 +220,7 @@ export function App() {
   const modeKind = isLiveMoney ? "live" : edgeProven ? "paper" : "shadow";
   const modeLabel = isLiveMoney ? "LIVE · REAL MONEY" : edgeProven ? "PAPER · SIMULATED ₹" : "SHADOW · ZERO CAPITAL";
 
-  const activeTf = R?.tf || M?.tf || D?.spec_freeze?.tf || "15m";
+  const activeTf = R?.tf || M?.tf || D?.spec_freeze?.tf || "5m";
   const lastTickTime = D?.last_tick_label || R?.bar || C?.bar || "15:29";
   const isLiveFresh = Boolean(D?.open && gates.feedOk && sseOn);
   const statusPillCls = stateQ.data?.error

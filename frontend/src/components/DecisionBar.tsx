@@ -65,13 +65,30 @@ export function DecisionBar({ D, R, C, P, M, edgeProven, gates }: DecisionBarPro
 
   // 2) Point 23: Never invent fallback triggers ("sellers > 65%", 0.35*ATR levels); show "No trigger available" if backend sends none.
   const triggerText = backendDec?.trigger?.trim() ? backendDec.trigger : "No trigger available";
+  const callDisabled = M?.ok === true && M?.tradable_sides?.CALL === false;
+  const putDisabled = M?.ok === true && M?.tradable_sides?.PUT === false;
+  const disabledBanner =
+    callDisabled && putDisabled
+      ? "CALL & PUT disabled – no proven edge"
+      : callDisabled
+        ? "CALL disabled – no proven edge"
+        : putDisabled
+          ? "PUT disabled – no proven edge"
+          : null;
 
   return (
     <section className={`decision-bar ${stateCls}`} data-testid="decision-bar">
       <div className="decision-left">
         <div className={`decision-pill ${stateCls}`}>{rawSig}</div>
         <div className="decision-copy">
-          <div className="decision-reason">{plainReason}</div>
+          <div className="decision-reason">
+            {plainReason}
+            {disabledBanner && (
+              <span className="chip warn" style={{ marginLeft: 8, fontSize: 11 }} data-testid="disabled-side-badge">
+                {disabledBanner}
+              </span>
+            )}
+          </div>
           <div className="decision-trigger">
             <strong>What changes it:</strong> {triggerText}
           </div>

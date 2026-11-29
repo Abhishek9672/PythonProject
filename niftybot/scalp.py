@@ -61,40 +61,20 @@ from .scalp_v4 import (
 )
 from .sizing import nifty_lot_size
 
-S1_VERSION = "s1-v7"
-S1_DEFAULT_TF = "15m"
-S1_DEFAULT_TF_MIN = 15
+S1_VERSION = "s1-v8"
+S1_DEFAULT_TF = "5m"
+S1_DEFAULT_TF_MIN = 5
+S1_STRATEGY_SOURCE_FILES = ("scalp.py", "scalp_v4.py", "scalp_pipeline.py")
 # (hold bars, target x ATR, stop x ATR) - timeframe-specific setup grids tested side by side;
 # chosen strictly on the selection period, with zero losing-setup fallback.
-S1_SETUPS_1M = (
-    (5, 2.5, 1.5),
-    (10, 4.0, 2.0),
-    (15, 5.0, 2.5),
-    (20, 6.0, 3.5),
-    (25, 7.0, 4.0),
-    (30, 8.0, 4.5),
-)
-S1_SETUPS_5M = (
-    (3, 1.8, 1.1),
-    (4, 2.2, 1.3),
-    (6, 2.6, 1.5),
-    (8, 3.0, 1.7),
-    (10, 3.4, 1.9),
-    (12, 3.8, 2.0),
-)
-S1_SETUPS_15M = (
-    (2, 1.5, 1.0),   # 30m hold, 1.5x ATR target, 1.0x ATR stop
-    (3, 1.8, 1.1),   # 45m hold, 1.8x ATR target, 1.1x ATR stop
-    (4, 2.2, 1.3),   # 60m hold, 2.2x ATR target, 1.3x ATR stop
-    (5, 2.6, 1.5),   # 75m hold, 2.6x ATR target, 1.5x ATR stop
-    (6, 3.0, 1.7),   # 90m hold, 3.0x ATR target, 1.7x ATR stop
-    (8, 3.5, 2.0),   # 120m hold, 3.5x ATR target, 2.0x ATR stop
-)
+S1_SETUPS_1M = ((5, 2.5, 1.5), (10, 4.0, 2.0), (15, 5.0, 2.5), (20, 6.0, 3.5), (25, 7.0, 4.0), (30, 8.0, 4.5))
+S1_SETUPS_5M = ((3, 1.8, 1.1), (4, 2.2, 1.3), (6, 2.6, 1.5), (8, 3.0, 1.7), (10, 3.4, 1.9), (12, 3.8, 2.0))
+S1_SETUPS_15M = ((2, 1.5, 1.0), (3, 1.8, 1.1), (4, 2.2, 1.3), (5, 2.6, 1.5), (6, 3.0, 1.7), (8, 3.5, 2.0))
 S1_SETUPS = S1_SETUPS_1M
-# Point 11: Minimum expected option profit floor raised to >= +0.50 pts after all-in spread + theta costs
-S1_EV_GRID = (0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0)
+# Point 2: Symmetric 5m EV grid net of all-in spread + theta + gamma costs (8 levels -> 96 trials)
+S1_EV_GRID = (0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.5)
 S1_RULES = {"delta": 0.5, "first_min": 5, "last_min": 355,  # entries 9:20 .. 15:10
-            "side_margin": 0.25, "min_ev_thr": 0.5,         # chosen side EV must >= +0.50p & beat opposite by >= 0.25p
+            "side_margin": 0.25, "min_ev_thr": 0.0,         # chosen side EV net of costs & beat opposite by >= 0.25p
             "holdout_days": 120, "min_days": 120, "min_sel_trades": 45, "min_hold_trades": 100,
             "min_dsr_prob": 0.95, "require_ci_positive": True, "seal_holdout_in_fit": True,
             "l2": 8000.0, "folds": 12, "stride": 1, "tail_days": 15}
@@ -1207,9 +1187,24 @@ def s1_load_saved() -> dict | None:
         return None
 
 
+def s1_strategy_source_hash() -> str:
+    """Point 1: Hash the strategy source files (`scalp.py`, `scalp_v4.py`, `scalp_pipeline.py`) so ANY rule,
+    filter, or code edit changes `spec_id` and is immediately detected by the spec freeze guard."""
+    pkg_dir = Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    for fname in S1_STRATEGY_SOURCE_FILES:
+        fpath = pkg_dir / fname
+        h.update(fname.encode("utf-8") + b"\n")
+        if fpath.exists():
+            norm = fpath.read_text(encoding="utf-8").replace("\r\n", "\n")
+            h.update(norm.encode("utf-8"))
+        h.update(b"\0")
+    return h.hexdigest()[:16]
+
+
 def s1_spec_hash(tf: str = S1_DEFAULT_TF) -> str:
-    """Deterministic hash of model version, active timeframe, features, setups, EV grid & training rules.
-    Used to enforce spec freeze and distinguish scheduled refreshes from research re-tuning peeks."""
+    """Deterministic hash of model version, active timeframe, features, setups, EV grid, training rules,
+    AND strategy source code (`scalp.py`, `scalp_v4.py`, `scalp_pipeline.py`)."""
     tf_m = int(str(tf).rstrip("m") or S1_DEFAULT_TF_MIN)
     spec = {
         "version": S1_VERSION,
@@ -1218,6 +1213,7 @@ def s1_spec_hash(tf: str = S1_DEFAULT_TF) -> str:
         "setups": [list(x) for x in s1_setups_for_tf(tf_m)],
         "ev_grid": list(S1_EV_GRID),
         "rules": {k: S1_RULES[k] for k in sorted(S1_RULES)},
+        "source_hash": s1_strategy_source_hash(),
     }
     return hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:12]
 

@@ -19,7 +19,14 @@ BOT_STARTUP_GRACE_S = 120.0
 BOT_HEARTBEAT_ALERT_S = 60.0
 BOT_MAX_RESTARTS = 3
 BOT_RESTART_WINDOW_S = 300.0
-_BOT_WATCH_STATE: Dict[str, Any] = {"pid": None, "spawned_ts": 0.0, "restarts": [], "halted": False, "alerted_60s_ts": 0.0}
+_BOT_WATCH_STATE: Dict[str, Any] = {
+    "pid": None,
+    "spawned_ts": 0.0,
+    "restarts": [],
+    "halted": False,
+    "alerted_60s_ts": 0.0,
+    "scalp_alerted_60s_ts": 0.0,
+}
 
 
 def _dash() -> Any:
@@ -64,7 +71,9 @@ def _bot_lock_held(live: bool = False) -> bool:
 
 def reset_bot_watchdog_state() -> None:
     """Reset supervisor restart history and grace tracking (used on fresh startup and in unit tests)."""
-    _BOT_WATCH_STATE.update(pid=None, spawned_ts=0.0, restarts=[], halted=False, alerted_60s_ts=0.0)
+    _BOT_WATCH_STATE.update(
+        pid=None, spawned_ts=0.0, restarts=[], halted=False, alerted_60s_ts=0.0, scalp_alerted_60s_ts=0.0
+    )
 
 
 def spawn_bot_process() -> Optional[subprocess.Popen[bytes]]:
@@ -178,6 +187,26 @@ def handle_bot_watchdog_tick(
                 return {"action": action, "proc": new_proc}
 
     if gov_any.is_nse_trading_session(now_ist, _cfg.CFG.market_open, _cfg.CFG.market_close):
+        active_scalp = getattr(d_mod, "_ACTIVE_SCALP", None)
+        scalp_hb_t = float(
+            (getattr(active_scalp, "heartbeat_t", 0.0) if active_scalp is not None else 0.0)
+            or (getattr(d_mod, "_WORKERS", {}) or {}).get("scalp", 0.0)
+            or 0.0
+        )
+        if scalp_hb_t > 0.0:
+            scalp_lag = now_ep - scalp_hb_t
+            if scalp_lag > BOT_HEARTBEAT_ALERT_S:
+                if (now_ep - float(_BOT_WATCH_STATE.get("scalp_alerted_60s_ts") or 0.0)) >= 60.0:
+                    _BOT_WATCH_STATE["scalp_alerted_60s_ts"] = now_ep
+                    send_alert(
+                        f"SCALP HEARTBEAT STALE ({scalp_lag:.0f}s > 60s): scalper stopped updating on Mac — check process / power",
+                        "CRITICAL",
+                    )
+                if action == "ok":
+                    action = "alerted_scalp_stale_60s"
+            else:
+                _BOT_WATCH_STATE["scalp_alerted_60s_ts"] = 0.0
+
         running_child = new_proc is not None and new_proc.poll() is None
         proc_age = max(0.0, now_ep - float(_BOT_WATCH_STATE.get("spawned_ts") or now_ep)) if running_child else None
 

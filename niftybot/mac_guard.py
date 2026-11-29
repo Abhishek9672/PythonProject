@@ -151,8 +151,137 @@ def _probe_broker_logged_in(env: Mapping[str, str], broker: Any = None) -> Tuple
         return False, f"Angel One login failed ({exc})"
 
 
+def _probe_wifi_backup(env: Mapping[str, str]) -> Tuple[bool, str]:
+    """Point 9: Verify a backup Wi-Fi / phone hotspot network or secondary interface is ready on macOS."""
+    ssid_env = (env.get("NIFTYBOT_BACKUP_WIFI_SSID") or "").strip()
+    if ssid_env:
+        return True, f"backup hotspot configured ({ssid_env})"
+    if (env.get("NIFTYBOT_WIFI_BACKUP_VERIFIED") or "").strip() in ("1", "true", "yes", "YES"):
+        return True, "backup phone hotspot verified via NIFTYBOT_WIFI_BACKUP_VERIFIED"
+    if sys.platform != "darwin":
+        return True, "non-macOS host"
+
+    # 1) Check if >= 2 physical/tethered network interfaces are active simultaneously (e.g. Wi-Fi + iPhone USB/Ethernet)
+    try:
+        ifc = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=3, check=False)
+        active_ifaces = len(re.findall(r"^\s*status:\s*active\s*$", ifc.stdout or "", flags=re.MULTILINE))
+        if active_ifaces >= 2:
+            return True, f"{active_ifaces} active network interfaces connected (redundant link ready)"
+    except Exception:
+        pass
+
+    # 2) Check macOS preferred wireless networks list for >= 2 saved SSIDs (primary Wi-Fi + backup hotspot)
+    wifi_dev = "en0"
+    try:
+        hw = subprocess.run(
+            ["networksetup", "-listallhardwareports"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        m_dev = re.search(r"Hardware Port:\s*(?:Wi-Fi|AirPort)\s*\nDevice:\s*(\S+)", hw.stdout or "")
+        if m_dev:
+            wifi_dev = m_dev.group(1).strip()
+        pref = subprocess.run(
+            ["networksetup", "-listpreferredwirelessnetworks", wifi_dev],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        nets = [
+            ln.strip()
+            for ln in (pref.stdout or "").splitlines()[1:]
+            if ln.strip() and "preferred networks on" not in ln.lower()
+        ]
+        if len(nets) >= 2:
+            return True, f"{len(nets)} saved Wi-Fi networks on {wifi_dev} (primary + backup hotspot)"
+    except Exception:
+        pass
+
+    return (
+        False,
+        "no backup Wi-Fi / phone hotspot detected — pair your phone hotspot in macOS Wi-Fi settings or set NIFTYBOT_BACKUP_WIFI_SSID",
+    )
+
+
+def _probe_heartbeat_alert_ready(
+    data_dir: Path,
+    env: Mapping[str, str],
+    now: Optional[datetime] = None,
+) -> Tuple[bool, str]:
+    """Point 9: Verify outbound phone/webhook alert channel for 60s heartbeat stalls and check active heartbeat freshness."""
+    from .governance import is_nse_trading_session
+
+    now_dt = now or datetime.now(_cfg.IST)
+    has_tg = bool((env.get("TELEGRAM_BOT_TOKEN") or "").strip() and (env.get("TELEGRAM_CHAT_ID") or "").strip())
+    has_wh = bool((env.get("NIFTYBOT_WEBHOOK_URL") or "").strip())
+    if not (has_tg or has_wh):
+        return (
+            False,
+            "heartbeat alert channel not configured — set TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID (or NIFTYBOT_WEBHOOK_URL) for 60s stall alerts",
+        )
+    channel_lbl = "Telegram" if has_tg else "Webhook"
+    hb_path = data_dir / "bot_heartbeat.json"
+    if hb_path.exists():
+        try:
+            hb = json.loads(hb_path.read_text())
+            hb_ts = float(hb.get("ts") or 0.0)
+            hb_status = str(hb.get("status") or "")
+            if hb_ts > 0 and hb_status == "running" and is_nse_trading_session(now_dt, _cfg.CFG.market_open, _cfg.CFG.market_close):
+                age_s = max(0.0, now_dt.timestamp() - hb_ts)
+                if age_s > 60.0:
+                    return False, f"bot_heartbeat.json is STALE ({age_s:.0f}s > 60s) during market hours"
+                return True, f"{channel_lbl} 60s heartbeat alert armed (heartbeat fresh {age_s:.0f}s ago)"
+        except Exception as exc:
+            return False, f"bot_heartbeat.json unreadable ({exc})"
+    return True, f"{channel_lbl} 60s heartbeat alert armed"
+
+
+def _probe_auto_updates_off(now: Optional[datetime] = None) -> Tuple[bool, str]:
+    """Point 9: Block macOS automatic software updates / auto-restarts on NSE trading days."""
+    from .governance import nse_holiday_dates
+
+    now_dt = now or datetime.now(_cfg.IST)
+    is_trading_day = now_dt.weekday() < 5 and now_dt.date() not in nse_holiday_dates()
+    if sys.platform != "darwin":
+        return True, "non-macOS host"
+
+    sched_on = False
+    auto_install_on = False
+    try:
+        sw = subprocess.run(["softwareupdate", "--schedule"], capture_output=True, text=True, timeout=3, check=False)
+        if "turned on" in ((sw.stdout or "") + " " + (sw.stderr or "")).lower():
+            sched_on = True
+    except Exception:
+        pass
+    for pref_key in ("AutomaticallyInstallMacOSUpdates", "ConfigDataInstall", "CriticalUpdateInstall"):
+        try:
+            pr = subprocess.run(
+                ["defaults", "read", "/Library/Preferences/com.apple.SoftwareUpdate", pref_key],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if (pr.stdout or "").strip() in ("1", "true", "YES"):
+                auto_install_on = True
+        except Exception:
+            continue
+
+    if sched_on or auto_install_on:
+        if is_trading_day:
+            return (
+                False,
+                "macOS automatic updates are ON on a trading day — disable Automatic Updates in System Settings or run 'sudo softwareupdate --schedule off'",
+            )
+        return True, "weekend/holiday (turn off macOS auto-updates before next trading day)"
+    return True, "macOS automatic software updates OFF"
+
+
 def _probe_mac_advisories() -> List[str]:
-    """Points 15 & 16: Non-blocking macOS advisories for lid/clamshell state and macOS auto-updates."""
+    """Point 15: Non-blocking macOS advisory for closed lid/clamshell state."""
     warnings: List[str] = []
     if sys.platform != "darwin":
         return warnings
@@ -168,12 +297,6 @@ def _probe_mac_advisories() -> List[str]:
             warnings.append("MacBook lid is closed (clamshell) — keep external monitor + keyboard + AC power connected.")
     except Exception:
         pass
-    try:
-        sw = subprocess.run(["softwareupdate", "--schedule"], capture_output=True, text=True, timeout=3, check=False)
-        if "turned on" in (sw.stdout or "").lower():
-            warnings.append("macOS automatic software updates are ON — turn off auto-install/restarts on trading days.")
-    except Exception:
-        pass
     return warnings
 
 
@@ -181,6 +304,7 @@ def check_mac_live_readiness(
     data_dir: Optional[Path] = None,
     env: Optional[Mapping[str, str]] = None,
     broker: Any = None,
+    now: Optional[datetime] = None,
     min_free_bytes: int = MIN_FREE_DISK_BYTES,
     charger_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
     caffeinate_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
@@ -188,18 +312,25 @@ def check_mac_live_readiness(
     clock_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
     broker_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
     disk_free_fn: Optional[Callable[[Path], int]] = None,
+    wifi_backup_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
+    heartbeat_alert_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
+    auto_updates_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
 ) -> Dict[str, Any]:
-    """Point 26 & 27: Pre-market Mac readiness check replacing the Linux VPS guard.
-    Blocks live real-money trading unless ALL 6 checks pass:
+    """Point 9, 26 & 27: Pre-market Mac readiness check replacing the Linux VPS guard.
+    Blocks live real-money trading unless ALL 9 checks pass:
       1) charger_connected
       2) caffeinate_running
       3) internet_up
-      4) clock_synced
-      5) broker_logged_in
-      6) disk_space_ok (>= 10 GB free)"""
+      4) wifi_backup_ready
+      5) clock_synced
+      6) broker_logged_in
+      7) heartbeat_alert_ready
+      8) auto_updates_off (blocked on trading days)
+      9) disk_space_ok (>= 10 GB free)"""
     env_map: Mapping[str, str] = env if env is not None else os.environ
     target_dir = data_dir if data_dir is not None else Path(_cfg.BASE_DIR)
     target_dir.mkdir(parents=True, exist_ok=True)
+    now_dt = now or datetime.now(_cfg.IST)
 
     # Point 27: Never run inside Docker on macOS (flock & SQLite WAL locks break on macOS VM bind mounts)
     in_docker_mac = Path("/.dockerenv").exists() and (
@@ -221,7 +352,14 @@ def check_mac_live_readiness(
     else:
         net_ok, net_msg, clk_ok, clk_msg = _probe_internet_and_clock()
 
+    wifi_ok, wifi_msg = wifi_backup_fn() if wifi_backup_fn is not None else _probe_wifi_backup(env_map)
     brk_ok, brk_msg = broker_fn() if broker_fn is not None else _probe_broker_logged_in(env_map, broker=broker)
+    hb_ok, hb_msg = (
+        heartbeat_alert_fn()
+        if heartbeat_alert_fn is not None
+        else _probe_heartbeat_alert_ready(target_dir, env_map, now=now_dt)
+    )
+    upd_ok, upd_msg = auto_updates_fn() if auto_updates_fn is not None else _probe_auto_updates_off(now=now_dt)
 
     free_b = int(disk_free_fn(target_dir)) if disk_free_fn is not None else int(shutil.disk_usage(target_dir).free)
     free_gb = round(free_b / (1024.0 ** 3), 2)
@@ -237,8 +375,11 @@ def check_mac_live_readiness(
         "charger_connected": {"ok": bool(c_ok), "detail": c_msg},
         "caffeinate_running": {"ok": bool(caf_ok), "detail": caf_msg},
         "internet_up": {"ok": bool(net_ok), "detail": net_msg},
+        "wifi_backup_ready": {"ok": bool(wifi_ok), "detail": wifi_msg},
         "clock_synced": {"ok": bool(clk_ok), "detail": clk_msg},
         "broker_logged_in": {"ok": bool(brk_ok), "detail": brk_msg},
+        "heartbeat_alert_ready": {"ok": bool(hb_ok), "detail": hb_msg},
+        "auto_updates_off": {"ok": bool(upd_ok), "detail": upd_msg},
         "disk_space_ok": {"ok": bool(dsk_ok), "detail": dsk_msg, "free_gb": free_gb},
     }
     if in_docker_mac:
@@ -252,7 +393,7 @@ def check_mac_live_readiness(
     return {
         "ok": len(failed) == 0,
         "platform": sys.platform,
-        "checked_at": datetime.now(_cfg.IST).strftime("%Y-%m-%d %H:%M:%S"),
+        "checked_at": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
         "checks": checks,
         "failed": failed,
         "warnings": advisories,
@@ -372,23 +513,15 @@ class TelegramCommandPoller:
             pos = dict(scalp.paper.pos)
             px = float(scalp.last_px or pos.get("entry") or 25000.0)
             now_dt = datetime.now(_cfg.IST)
-            if scalp.paper.live_adapter is not None:
-                scalp.paper.live_adapter.on_close(pos)
-                brk = getattr(scalp.paper.live_adapter, "broker", None)
-                if brk is not None and hasattr(brk, "flatten_nfo_intraday_position") and pos.get("sl_tradingsymbol"):
-                    try:
-                        brk.flatten_nfo_intraday_position(
-                            str(pos["sl_tradingsymbol"]),
-                            str(pos.get("sl_token") or ""),
-                            int(pos.get("sl_qty") or (int(pos.get("lots") or 1) * 65)),
-                        )
-                        details.append(f"broker NFO {pos['sl_tradingsymbol']} flattened")
-                    except Exception as exc_f:
-                        details.append(f"broker flatten error: {exc_f}")
             oc_pub = scalp.chain.public() if getattr(scalp, "chain", None) is not None else None
-            scalp.paper.close_now(px, now_dt, reason="telegram_kill_switch", delta=float(pos.get("delta") or 0.5), chain_pub=oc_pub)
+            closed_row = scalp.paper.close_now(
+                px, now_dt, reason="telegram_kill_switch", delta=float(pos.get("delta") or 0.5), chain_pub=oc_pub
+            )
             scalp.invalidate_today()
-            details.append(f"closed {pos.get('side')} scalp @ {px:.2f}")
+            if closed_row and closed_row.get("live_exit_pending"):
+                details.append(f"live exit pending for {pos.get('side')} ({closed_row.get('error', 'retry queued')})")
+            else:
+                details.append(f"closed {pos.get('side')} scalp @ {px:.2f} (SELL confirmed -> SL cancelled)")
         else:
             details.append("no open scalp position")
         return "; ".join(details)
@@ -565,6 +698,55 @@ def run_paper_failure_drills(tmp_dir: Optional[Path] = None) -> Dict[str, Any]:
         results["4_phone_telegram_kill_switch"] = {
             "ok": cmds == ["kill"] and flattened_flag["called"] and kf_drill.exists() and len(replies) == 1,
             "detail": replies[0] if replies else "no reply",
+        }
+
+        # Drill 5: Live exit-first ordering (SELL -> confirm -> cancel SL) + skipped SL-L collar market sweep
+        seq_log: List[str] = []
+
+        class _ExitDrillBroker:
+            live = True
+
+            def __init__(self) -> None:
+                self.sl_state = "trigger pending"
+
+            def place_option_entry(self, **kw: Any) -> Dict[str, Any]:
+                seq_log.append("buy_entry")
+                return {"order_id": "BUY-D5", "qty": kw["qty"]}
+
+            def place_option_sl_limit(self, **kw: Any) -> Dict[str, Any]:
+                seq_log.append("place_sl")
+                return {"order_id": "SL-D5", "trigger_price": 90.0, "limit_price": 87.3, "qty": kw["qty"]}
+
+            def place_option_exit(self, **kw: Any) -> Dict[str, Any]:
+                seq_log.append("sell_exit")
+                return {"order_id": "SELL-D5", "qty": kw["qty"]}
+
+            def cancel_option_sl_limit(self, _oid: str) -> bool:
+                seq_log.append("cancel_sl")
+                return True
+
+            def nfo_order_status(self, oid: str) -> Dict[str, Any]:
+                if oid in ("BUY-D5", "SELL-D5"):
+                    seq_log.append(f"confirm_{oid.lower()}")
+                    return {"order_id": oid, "status": "complete", "filled_qty": 65, "avg_price": 112.0}
+                return {"order_id": oid, "status": self.sl_state, "filled_qty": 0, "avg_price": 0.0}
+
+        ex_brk = _ExitDrillBroker()
+        ex_adp = LiveScalpProtectionAdapter(
+            broker=ex_brk,
+            contract_resolver=lambda _p: {"tradingsymbol": "NIFTY26NOV25000PE", "token": "54321", "lot_size": 65},
+            auth_check_fn=lambda: None,
+            db_factory=_DummyDB,
+            sleep_fn=lambda _s: None,
+        )
+        pos_d5: Dict[str, Any] = {"kind": "signal", "side": "PUT", "sg": -1, "entry": 25000.0, "stop": 25020.0, "lots": 1, "premium": 100.0, "delta": 0.5}
+        ex_adp.on_open(pos_d5)
+        close_d5 = ex_adp.on_close(pos_d5, reason="profit_trail")
+        results["5_exit_first_sell_then_cancel_sl"] = {
+            "ok": bool(close_d5.get("ok")) and seq_log == [
+                "buy_entry", "confirm_buy-d5", "place_sl", "sell_exit", "confirm_sell-d5", "cancel_sl"
+            ],
+            "detail": " -> ".join(seq_log),
         }
     finally:
         if own_tmp:

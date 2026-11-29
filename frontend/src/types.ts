@@ -90,11 +90,12 @@ export interface ScalpReading {
   delta: number;
   conviction: number;
   latency_ms?: number;
+  tradable_sides?: { CALL?: boolean; PUT?: boolean };
   why?: string[];
   next1: { p_up: number; move_pts: number };
   sides: {
-    CALL: { p_win: number; ev: number; exp_nifty_pts: number; blocked_wrong_way?: boolean };
-    PUT: { p_win: number; ev: number; exp_nifty_pts: number; blocked_wrong_way?: boolean };
+    CALL: { p_win: number; ev: number; exp_nifty_pts: number; blocked_wrong_way?: boolean; tradable?: boolean };
+    PUT: { p_win: number; ev: number; exp_nifty_pts: number; blocked_wrong_way?: boolean; tradable?: boolean };
   };
   setup: {
     hold: number;
@@ -451,6 +452,8 @@ export interface ScalpState {
     thr?: number;
     config_id?: string;
     setup?: { tx: number; ts: number; hold: number; hold_min?: number };
+    tradable_sides?: { CALL?: boolean; PUT?: boolean };
+    no_tradable_setup?: boolean;
     gate?: { ok: boolean; why: string };
     validation?: { purge_bars?: number; embargo_days?: number; folds?: number; holdout_exhausted?: boolean };
     report?: Record<string, any>;

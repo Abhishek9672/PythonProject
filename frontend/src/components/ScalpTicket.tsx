@@ -59,11 +59,13 @@ export function ScalpTicket({
     ? Math.min(100, Math.max(4, Math.round(((P.rs + stopCapRs) / gaugeSpan) * 100)))
     : 0;
 
-  const activeTf = R?.tf || M?.tf || D?.spec_freeze?.tf || "15m";
+  const activeTf = R?.tf || M?.tf || D?.spec_freeze?.tf || "5m";
   const specId = D?.spec_freeze?.spec_id || M?.spec_id || D?.config_id || "unverified";
   const isSpecFrozen = Boolean(D?.spec_freeze?.frozen);
   const dayCtx = D?.day_context;
   const dayCtxInfoOnly = dayCtx ? dayCtx.validated !== true : true;
+  const callDisabled = M?.ok === true && (M?.tradable_sides?.CALL === false || R?.sides?.CALL?.tradable === false);
+  const putDisabled = M?.ok === true && (M?.tradable_sides?.PUT === false || R?.sides?.PUT?.tradable === false);
 
   const sigLabel = !M?.ok
     ? "Calibrating…"
@@ -238,27 +240,55 @@ export function ScalpTicket({
           </div>
         )}
 
+        {(callDisabled || putDisabled) && (
+          <div className="why-note" data-testid="ticket-side-disabled-banner" style={{ borderColor: "var(--warn)" }}>
+            <strong className="warn">
+              {callDisabled && putDisabled
+                ? "CALL & PUT disabled – no proven edge"
+                : callDisabled
+                  ? "CALL disabled – no proven edge"
+                  : "PUT disabled – no proven edge"}
+            </strong>
+          </div>
+        )}
+
         <div className="order-row">
           <button
             className="order-btn call"
-            disabled={!gates.canArmCall}
-            title={gates.callReason || "Arm CALL order"}
+            disabled={!gates.canArmCall || callDisabled}
+            title={callDisabled ? "CALL disabled – no proven edge" : gates.callReason || "Arm CALL order"}
             onClick={() => void armManual("CALL")}
           >
-            <span>{!gates.sessionOk ? "Market Closed" : gates.cd > 0 ? `Wait ${gates.cd}s` : "▲ Arm Call"}</span>
+            <span>
+              {callDisabled
+                ? "CALL disabled – no proven edge"
+                : !gates.sessionOk
+                  ? "Market Closed"
+                  : gates.cd > 0
+                    ? `Wait ${gates.cd}s`
+                    : "▲ Arm Call"}
+            </span>
             <span className="tabular" style={{ fontSize: 11, opacity: 0.9 }}>
-              {R ? `EV ${fmtSgn(R.sides.CALL.ev, 2)}p · [C]` : "[C]"}
+              {callDisabled ? "Disabled" : R ? `EV ${fmtSgn(R.sides.CALL.ev, 2)}p · [C]` : "[C]"}
             </span>
           </button>
           <button
             className="order-btn put"
-            disabled={!gates.canArmPut}
-            title={gates.putReason || "Arm PUT order"}
+            disabled={!gates.canArmPut || putDisabled}
+            title={putDisabled ? "PUT disabled – no proven edge" : gates.putReason || "Arm PUT order"}
             onClick={() => void armManual("PUT")}
           >
-            <span>{!gates.sessionOk ? "Market Closed" : gates.cd > 0 ? `Wait ${gates.cd}s` : "▼ Arm Put"}</span>
+            <span>
+              {putDisabled
+                ? "PUT disabled – no proven edge"
+                : !gates.sessionOk
+                  ? "Market Closed"
+                  : gates.cd > 0
+                    ? `Wait ${gates.cd}s`
+                    : "▼ Arm Put"}
+            </span>
             <span className="tabular" style={{ fontSize: 11, opacity: 0.9 }}>
-              {R ? `EV ${fmtSgn(R.sides.PUT.ev, 2)}p · [P]` : "[P]"}
+              {putDisabled ? "Disabled" : R ? `EV ${fmtSgn(R.sides.PUT.ev, 2)}p · [P]` : "[P]"}
             </span>
           </button>
         </div>

@@ -134,6 +134,17 @@ export function QuantWorkspace({
             </div>
           )}
 
+          {M?.ok && (M?.tradable_sides?.CALL === false || M?.tradable_sides?.PUT === false) && (
+            <div className="why-note" style={{ marginBottom: 10, borderColor: "var(--warn)" }} data-testid="quant-side-disabled">
+              <strong className="warn">
+                {M?.tradable_sides?.CALL === false && M?.tradable_sides?.PUT === false
+                  ? "CALL & PUT disabled – no proven edge"
+                  : M?.tradable_sides?.CALL === false
+                    ? "CALL disabled – no proven edge"
+                    : "PUT disabled – no proven edge"}
+              </strong>
+            </div>
+          )}
           <div className="why-note" style={{ marginBottom: 12 }}>{M?.gate?.why || "Model not trained"}</div>
           {M?.report?.bias_audit && (
             <table className="wrap-table">
@@ -179,42 +190,53 @@ export function QuantWorkspace({
             </table>
           )}
 
-          {Array.isArray(M?.report?.ev_threshold_curve) && M.report.ev_threshold_curve.length > 0 && (
-            <div style={{ marginTop: 14 }}>
-              <div className="sec-title" style={{ marginBottom: 6 }}>
-                EV Threshold Sensitivity (0–2 pts · Unproven until forward trades)
-              </div>
-              <table className="wrap-table">
-                <thead>
-                  <tr>
-                    <th>EV ≥</th>
-                    <th className="r">Trades (C/P)</th>
-                    <th className="r">Win %</th>
-                    <th className="r">Avg pts</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {M.report.ev_threshold_curve
-                    .filter((r: any) => [0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0].includes(Number(r.thr)))
-                    .map((r: any) => (
-                      <tr key={String(r.thr)}>
-                        <td className="mono">{fmtSgn(r.thr, 2)}p</td>
-                        <td className="r">
-                          {r.trades} ({r.calls}C/{r.puts}P)
-                        </td>
-                        <td className="r">{r.win_pct != null ? `${r.win_pct}%` : "—"}</td>
-                        <td className={`r ${pnlCls(r.avg_pts || 0)}`}>{r.avg_pts != null ? `${fmtSgn(r.avg_pts, 2)}p` : "—"}</td>
-                      </tr>
-                    ))}
-                </tbody>
-              </table>
-              {M?.report?.put_diagnostics?.note && (
-                <div className="mut" style={{ fontSize: 11, marginTop: 4 }}>
-                  ⚠ {M.report.put_diagnostics.note}
+          {Array.isArray(M?.report?.ev_threshold_curve) && M.report.ev_threshold_curve.length > 0 && (() => {
+            const maxCurveTr = Math.max(0, ...M.report.ev_threshold_curve.map((r: any) => Number(r.trades || 0)));
+            const isAnecdotal = maxCurveTr < 50;
+            return (
+              <div style={{ marginTop: 14 }}>
+                <div className="sec-title" style={{ marginBottom: 6 }}>
+                  EV Threshold Sensitivity (0–2 pts · {isAnecdotal ? `Anecdotal on ${maxCurveTr} trades` : "Unproven until forward trades"})
                 </div>
-              )}
-            </div>
-          )}
+                <table className="wrap-table">
+                  <thead>
+                    <tr>
+                      <th>EV ≥</th>
+                      <th className="r">Trades (C/P)</th>
+                      <th className="r">Win %</th>
+                      <th className="r">PF</th>
+                      <th className="r">Avg pts</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {M.report.ev_threshold_curve
+                      .filter((r: any) => [0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0].includes(Number(r.thr)))
+                      .map((r: any) => (
+                        <tr key={String(r.thr)}>
+                          <td className="mono">{fmtSgn(r.thr, 2)}p</td>
+                          <td className="r">
+                            {r.trades} ({r.calls}C/{r.puts}P)
+                          </td>
+                          <td className="r">{r.win_pct != null ? `${r.win_pct}%` : "—"}</td>
+                          <td className="r">{r.profit_factor != null ? r.profit_factor : "—"}</td>
+                          <td className={`r ${pnlCls(r.avg_pts || 0)}`}>{r.avg_pts != null ? `${fmtSgn(r.avg_pts, 2)}p` : "—"}</td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+                {isAnecdotal && (
+                  <div className="mut" style={{ fontSize: 11, marginTop: 4 }}>
+                    ⚠ Small sample ({maxCurveTr} trades) — treat EV curve as anecdotal until forward trades accumulate.
+                  </div>
+                )}
+                {M?.report?.put_diagnostics?.note && (
+                  <div className="mut" style={{ fontSize: 11, marginTop: 4 }}>
+                    ⚠ {M.report.put_diagnostics.note}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {D?.context_audit && D.context_audit.trades > 0 && (
             <div style={{ marginTop: 14 }}>

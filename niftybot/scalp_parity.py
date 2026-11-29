@@ -412,9 +412,9 @@ def s1_reading(
     if not in_time:
         why.append("entries only 9:20 - 3:10 PM")
     if no_tradable:
-        why.append("no tradable setup qualified on selection - WAIT")
+        why.append("CALL & PUT disabled – no proven edge")
     elif not bool(tradable_map.get(best, True)) and not force_thr_override:
-        why.append(f"no tradable {best} setup qualified on selection - WAIT")
+        why.append(f"{best} disabled – no proven edge")
     elif both_blocked:
         st_reasons = [str(sides[s].get("structure_reason")) for s in ("CALL", "PUT") if sides[s].get("structure_reason")]
         why.append(st_reasons[0] if st_reasons else "both CALL & PUT blocked (regime/extension/trigger check) - WAIT")
@@ -566,6 +566,8 @@ def execute_scalp_desk_action(
                         ctx["base_R"]["price"], ctx["base_R"]["delta"], now, ctx["oc_pub"], persist_disk=False,
                     )
                 eng.paper._flush_open_side_effects(pos)
+                if pos.get("live_entry_rejected"):
+                    return 409, {"error": str(pos.get("live_entry_error") or "live NFO BUY order rejected")}
                 eng._notify_scalp_event(f"MANUAL SCALP {side} x{pos['lots']}L @ {pos['entry']}", "INFO")
                 return 200, {"ok": True, "position": st_now}
         except RiskLockTimeoutError as exc:
@@ -616,6 +618,9 @@ def execute_scalp_desk_action(
             pos_ref = eng.paper.pos
             eng.invalidate_today()
         if partial_row is not None:
+            if eng.paper.live_adapter is not None and (pos_ref or {}).get("live_opened"):
+                if hasattr(eng.paper.live_adapter, "on_partial_close"):
+                    eng.paper.live_adapter.on_partial_close(pos_ref or {}, int(partial_row.get("lots") or 0))
             with eng.paper._io_lock:
                 persist_closed_scalp(partial_row, pos_ref or {}, eng.paper.COLS, db_file=_c.DB_FILE)
         if pos_ref is not None:
@@ -715,14 +720,16 @@ def compute_ev_threshold_curve(
         tv = float(thr_v)
         tr_c = run_port_fn(mask_sel, tv, tv, allow_call, allow_put, side_margin)
         st = stats_fn(tr_c, sel_days)
+        n_tr_c = int(st.get("trades", 0))
         curve.append({
             "thr": round(tv, 2),
-            "trades": int(st.get("trades", 0)),
+            "trades": n_tr_c,
             "calls": int(st.get("calls", 0)),
             "puts": int(st.get("puts", 0)),
             "win_pct": st.get("win_pct"),
             "avg_pts": st.get("avg_pts"),
             "profit_factor": st.get("profit_factor"),
+            "anecdotal": n_tr_c < 50,
         })
     return curve
 

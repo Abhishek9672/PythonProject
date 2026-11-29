@@ -93,11 +93,11 @@ export function TradeWorkspace({
                 </div>
               </div>
               <div className="seg">
-                <button className={chartTf === "15m" ? "on" : ""} onClick={() => setChartTf("15m")}>
-                  15m Decision
-                </button>
                 <button className={chartTf === "5m" ? "on" : ""} onClick={() => setChartTf("5m")}>
-                  5m Session
+                  5m Decision
+                </button>
+                <button className={chartTf === "15m" ? "on" : ""} onClick={() => setChartTf("15m")}>
+                  15m Context
                 </button>
                 <button className={chartTf === "1m" ? "on" : ""} onClick={() => setChartTf("1m")}>
                   1m Micro

@@ -67,6 +67,32 @@ EOF
 launchctl unload "$PLIST" 2>/dev/null || true
 launchctl load "$PLIST"
 
+HC_LABEL="com.nifty50bot.healthcheck"
+HC_PLIST="$HOME/Library/LaunchAgents/$HC_LABEL.plist"
+cat > "$HC_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$HC_LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$PY</string>
+    <string>-m</string>
+    <string>niftybot.worker_service</string>
+    <string>--healthcheck</string>
+    <string>--notify</string>
+  </array>
+  <key>WorkingDirectory</key><string>$DIR</string>
+  <key>StartInterval</key><integer>60</integer>
+  <key>StandardOutPath</key><string>$DIR/data/autostart.log</string>
+  <key>StandardErrorPath</key><string>$DIR/data/autostart.log</string>
+</dict>
+</plist>
+EOF
+launchctl unload "$HC_PLIST" 2>/dev/null || true
+launchctl load "$HC_PLIST"
+
 echo ""
 echo "Done. The bot will start automatically at 8:55 AM every Monday-Friday under caffeinate -dimsu (paper trading, auto-restart on crash)."
 echo "  Python : $PY"
