@@ -302,10 +302,29 @@ def switch_execution_mode(
             }
 
         try:
+            def _ui_live_auth_check() -> None:
+                if getattr(_cfg.CFG.safety, "without_broker_stop", "block") != "block":
+                    raise PermissionError("CFG.safety.without_broker_stop must be 'block' for live orders.")
+                try:
+                    from .mac_guard import check_mac_live_readiness
+                    mac_rep = check_mac_live_readiness(data_dir=_cfg.BASE_DIR, env=os.environ)
+                    if not mac_rep.get("ok"):
+                        log.warning("[ANGEL LIVE] Non-blocking Mac readiness notice: %s", mac_rep.get("failed"))
+                except Exception:
+                    pass
+
+            if not _cfg.is_test_runner():
+                try:
+                    conf_f = _cfg.BASE_DIR / f"LIVE_CONFIRMED_{_cfg.today_ist().isoformat()}"
+                    conf_f.write_text(f"UI_CONFIRMED {_cfg.today_ist().isoformat()}\n")
+                except OSError:
+                    pass
+
             factory = adapter_factory or (
                 lambda: create_live_scalp_adapter(
                     broker_name="angel",
                     pilot_max_lots=lots_clamped,
+                    auth_check_fn=_ui_live_auth_check,
                     allow_raise=True,
                 )
             )

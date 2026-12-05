@@ -144,12 +144,14 @@ def verify_live_worker_authorization(
             f"Live worker refused: {detail} (sticky .env flags never authorize unattended live trading)."
         )
     expected_ip = (env_map.get("ANGEL_STATIC_IP") or "").strip()
-    if not expected_ip:
+    allowed_ips = [x.strip() for x in expected_ip.split(",") if x.strip()]
+    if not allowed_ips:
         raise PermissionError(
             "Live worker refused: ANGEL_STATIC_IP must be set to your registered Angel One static IP."
         )
     try:
-        ipaddress.ip_address(expected_ip)
+        for ip_item in allowed_ips:
+            ipaddress.ip_address(ip_item)
     except ValueError as exc:
         raise PermissionError(f"Live worker refused: invalid ANGEL_STATIC_IP {expected_ip!r}") from exc
 
@@ -158,7 +160,7 @@ def verify_live_worker_authorization(
         actual_ip = ip_getter().strip()
     except Exception as exc:
         raise PermissionError(f"Live worker refused: could not verify static outbound IP ({exc})") from exc
-    if actual_ip != expected_ip:
+    if actual_ip not in allowed_ips:
         raise PermissionError(
             f"Live worker refused: outbound IP {actual_ip!r} does not match ANGEL_STATIC_IP {expected_ip!r}"
         )

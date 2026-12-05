@@ -306,10 +306,11 @@ class AngelOneBroker(LiveOrders):
             log.warning("Could not check public IP (%s)", e)
             return
         want = os.getenv("ANGEL_STATIC_IP")
-        if not want:
+        allowed_ips = [x.strip() for x in (want or "").split(",") if x.strip()]
+        if not allowed_ips:
             log.warning("[LIVE] Public IP is %s. Angel One rejects API orders unless this is the "
                         "static IP registered in your SmartAPI app. Set ANGEL_STATIC_IP to enforce.", ip)
-        elif ip != want.strip():
+        elif ip not in allowed_ips:
             msg = f"Public IP {ip} is not your registered static IP {want}. Angel One would reject orders - not starting."
             if allow_raise:
                 raise RuntimeError(msg)
