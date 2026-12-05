@@ -29,7 +29,9 @@ from . import config as _cfg
 from .lakehouse import LAKEHOUSE
 from .scheduler import TradingScheduler
 from .schemas import (
+    AngelCredentialsRequest,
     BarPointSchema,
+    ExecutionModeSwitchRequest,
     HealthResponse,
     LakehouseSummaryResponse,
     PositionActionRequest,
@@ -112,6 +114,30 @@ def _start_live_runtime(spawn_worker: bool = True, live: bool = False, broker: s
 
     scalp = nb.ScalpEngine(feed, publish=nb._scalp_set, enforce_prod=True, live_adapter=live_adapter)
     nb._ACTIVE_SCALP = scalp
+    if not use_live:
+        pm_file = _cfg.BASE_DIR / "practice_mode.json"
+        paper_lots = 5
+        if pm_file.exists():
+            try:
+                pm_js = json.loads(pm_file.read_text())
+                if pm_js.get("mode") in ("discovery", "sniper", "model", "trend"):
+                    nb.S1_PRACTICE["mode"] = str(pm_js["mode"])
+                if "on" in pm_js:
+                    nb.S1_PRACTICE["on"] = bool(pm_js["on"])
+                if int(pm_js.get("paper_lots") or 0) > 0:
+                    paper_lots = int(pm_js["paper_lots"])
+            except Exception:
+                nb.S1_PRACTICE["mode"] = "discovery"
+        else:
+            nb.S1_PRACTICE["on"] = True
+            nb.S1_PRACTICE["mode"] = "discovery"
+            try:
+                pm_file.write_text(json.dumps({"on": True, "mode": "discovery", "paper_lots": paper_lots}))
+            except Exception:
+                pass
+        if not _cfg.is_test_runner():
+            nb.S1_PRACTICE["paper_lots"] = paper_lots
+            nb.CFG.risk.capital = max(float(nb.CFG.risk.capital), 100_000.0 * paper_lots)
     if live_adapter is not None:
         try:
             rec_st = scalp.reconcile_live_startup()
@@ -121,10 +147,19 @@ def _start_live_runtime(spawn_worker: bool = True, live: bool = False, broker: s
             nb.RISK_LOCK_FILE.write_text(json.dumps({"reason": f"live scalp startup reconcile failed: {exc_rec}"}))
             nb.Alerter()(f"CRITICAL: Live scalp startup broker reconciliation failed: {exc_rec}", "CRITICAL")
 
+    st_worker: Dict[str, Any] = {"live": nb.LivePrice(feed), "bot_t": 0.0, "fast_sec": 1, "_async_due": True}
+    lp = st_worker["live"]
+
+    def _wake_scalp(*_a: Any) -> None:
+        nb._SCALP_WAKE.set()
+        if (scalp.M or {}).get("ok"):
+            nb._scalp_set(scalp.state())
+
     chain = nb.OptionChainWatch(
         nb.DataFeed(),
         spot=lambda: (nb.tick_fresh() or (None,))[0],
-        on_update=lambda _s: nb._scalp_set(scalp.state()) if (scalp.M or {}).get("ok") else None,
+        on_update=_wake_scalp,
+        angel=lp.angel,
     ).start()
     scalp.chain = chain
     nb._ACTIVE_CHAIN = chain
@@ -133,20 +168,27 @@ def _start_live_runtime(spawn_worker: bool = True, live: bool = False, broker: s
 
     flow = nb.FlowWatch(
         nb.DataFeed(),
-        on_update=lambda: nb._scalp_set(scalp.state()) if (scalp.M or {}).get("ok") else None,
+        on_update=_wake_scalp,
         chain=chain,
-    ).start()
+    )
+    flow.angel = lp.angel
+    flow.start()
     scalp.flow = flow
     nb._ACTIVE_FLOW = flow
 
-    st_worker: Dict[str, Any] = {"live": nb.LivePrice(feed), "bot_t": 0.0, "fast_sec": 3}
-    lp = st_worker["live"]
+    def _fresh_chain_spot() -> Optional[float]:
+        last_oc = chain.last
+        if last_oc and not last_oc.get("cached") and (time.time() - float(last_oc.get("t") or 0.0)) <= 8.0:
+            sp = last_oc.get("spot")
+            return float(sp) if sp else None
+        return None
 
     def _on_tick(p: float, src: str, t: Optional[float]) -> None:
         ts_use = t or time.time()
         nb.LIVE_PRICES[nb.YF["nifty"]] = (p, ts_use)
         scalp.on_tick(p, src, ts_use)
         nb._tick_set(p, src, ts_use)
+        nb._SCALP_WAKE.set()
 
     def _on_extra(e: Dict[str, Any], t: Optional[float]) -> None:
         ts_use = t or time.time()
@@ -154,8 +196,11 @@ def _start_live_runtime(spawn_worker: bool = True, live: bool = False, broker: s
             if e.get(k):
                 nb.LIVE_PRICES[sym] = (e[k], ts_use)
         scalp.on_tick(None, "", ts_use, e)
+        nb._SCALP_WAKE.set()
 
-    nb._ACTIVE_LIVEFEED = nb.LiveFeed(nb.DataFeed(), _on_tick, angel=lp.angel, on_extra=_on_extra).start()
+    nb._ACTIVE_LIVEFEED = nb.LiveFeed(
+        nb.DataFeed(), _on_tick, angel=lp.angel, on_extra=_on_extra, chain_spot_fn=_fresh_chain_spot
+    ).start()
 
     def _history_and_train() -> None:
         h5 = nb.hist5_load(nb.YF["nifty"])
@@ -189,21 +234,24 @@ def _start_live_runtime(spawn_worker: bool = True, live: bool = False, broker: s
     threading.Thread(target=_history_and_train, daemon=True, name="scalp-init").start()
 
     def _scalp_loop() -> None:
-        last_seq = -1
+        last_sig: Any = None
         last_idle = 0.0
         last_close = nb.today_ist() if datetime.now(_cfg.IST).time() >= nb.dtime(15, 36) else None
         while not nb.STOP_REQUESTED.is_set():
-            nb._SCALP_WAKE.wait(timeout=1.0)
+            nb._SCALP_WAKE.wait(timeout=0.25)
             nb._SCALP_WAKE.clear()
             if nb.STOP_REQUESTED.is_set():
                 break
             nb._WORKERS["scalp"] = time.time()
             with nb._DASH_LOCK:
                 seq = nb._TICK["seq"]
+            oc_t = round(float((chain.last or {}).get("t") or 0.0), 2)
+            fl_t = round(float((getattr(flow, "last", None) or {}).get("t") or 0.0), 2)
+            cur_sig = (seq, oc_t, fl_t)
             now_t = time.time()
-            if seq == last_seq and now_t - last_idle < 5.0:
+            if cur_sig == last_sig and now_t - last_idle < 1.0:
                 continue
-            last_seq, last_idle = seq, now_t
+            last_sig, last_idle = cur_sig, now_t
             now_ist = datetime.now(_cfg.IST)
             try:
                 nb._scalp_set(scalp.step(now_ist))
@@ -220,12 +268,6 @@ def _start_live_runtime(spawn_worker: bool = True, live: bool = False, broker: s
 
     def _step_job() -> None:
         nb.dashboard_step(feed, st_worker)
-        if time.time() - float(st_worker.get("bot_t") or 0.0) >= 10.0:
-            st_worker["bot_t"] = time.time()
-            try:
-                nb._dash_set(bot=nb.bot_summary(feed))
-            except Exception as exc:
-                log.warning("Bot summary refresh failed: %s", exc)
 
     def _watchdog_job() -> None:
         res = nb.handle_bot_watchdog_tick(
@@ -235,6 +277,10 @@ def _start_live_runtime(spawn_worker: bool = True, live: bool = False, broker: s
             alert_fn=alerter,
         )
         nb._BOT_PROC = res["proc"]
+        try:
+            nb._dash_set(bot=nb.bot_summary(feed))
+        except Exception as exc:
+            log.warning("Bot summary refresh failed: %s", exc)
 
     sched = TradingScheduler()
     # When spawn_worker=False (external worker service running), let the worker own periodic Parquet sync
@@ -311,7 +357,8 @@ def create_app(
     def get_state(request: Request, v: Optional[int] = Query(default=None)) -> Response:
         nb = _nb()
         wants_gz = "gzip" in (request.headers.get("accept-encoding") or "")
-        body, is_gz = nb.dash_state_json(since=v, accept_gzip=wants_gz)
+        res_st = nb.dash_state_json(since=v, accept_gzip=wants_gz)
+        body, is_gz = res_st if isinstance(res_st, tuple) else (res_st, False)
         headers = {"Content-Encoding": "gzip", "Vary": "Accept-Encoding"} if is_gz else {}
         return Response(content=body, media_type="application/json", headers=headers)
 
@@ -319,7 +366,8 @@ def create_app(
     def get_scalp(request: Request) -> Response:
         nb = _nb()
         wants_gz = "gzip" in (request.headers.get("accept-encoding") or "")
-        body, is_gz = nb.scalp_json(accept_gzip=wants_gz)
+        res_sc = nb.scalp_json(accept_gzip=wants_gz)
+        body, is_gz = res_sc if isinstance(res_sc, tuple) else (res_sc, False)
         headers = {"Content-Encoding": "gzip", "Vary": "Accept-Encoding"} if is_gz else {}
         return Response(content=body, media_type="application/json", headers=headers)
 
@@ -410,6 +458,65 @@ def create_app(
         nb = _nb()
         return nb.resume_bot_watchdog()
 
+    @app.get("/api/angel/status")
+    def get_angel_status() -> JSONResponse:
+        from .angel_mode import get_angel_execution_status
+
+        nb = _nb()
+        return JSONResponse(content=get_angel_execution_status(getattr(nb, "_ACTIVE_SCALP", None)))
+
+    @app.post("/api/angel/test")
+    def post_angel_test(
+        request: Request,
+        req: AngelCredentialsRequest,
+        x_token: Optional[str] = Header(default=None, alias="X-Token"),
+    ) -> JSONResponse:
+        if not _verify_same_origin(request, hosts) or not _verify_csrf_token(x_token):
+            return JSONResponse(status_code=403, content={"error": "forbidden"})
+        from .angel_mode import get_angel_execution_status, save_angel_credentials, verify_angel_smartapi_session
+
+        nb = _nb()
+        save_angel_credentials(
+            api_key=req.api_key,
+            client_code=req.client_code,
+            pin=req.pin,
+            totp_secret=req.totp_secret,
+            static_ip=req.static_ip,
+        )
+        ok, res = verify_angel_smartapi_session(wire_feeds=True)
+        sc = getattr(nb, "_ACTIVE_SCALP", None)
+        if sc is not None and (sc.M or {}).get("ok"):
+            nb._scalp_set(sc.state())
+        return JSONResponse(
+            status_code=200 if ok else 400,
+            content={**res, "execution": get_angel_execution_status(sc)},
+        )
+
+    @app.post("/api/angel/mode")
+    def post_angel_mode(
+        request: Request,
+        req: ExecutionModeSwitchRequest,
+        x_token: Optional[str] = Header(default=None, alias="X-Token"),
+    ) -> JSONResponse:
+        if not _verify_same_origin(request, hosts) or not _verify_csrf_token(x_token):
+            return JSONResponse(status_code=403, content={"error": "forbidden"})
+        from .angel_mode import switch_execution_mode
+
+        nb = _nb()
+        sc = getattr(nb, "_ACTIVE_SCALP", None)
+        code, out = switch_execution_mode(
+            target_mode=req.mode,
+            scalp_engine=sc,
+            practice_cfg=nb.S1_PRACTICE,
+            live_lots=req.live_lots,
+            mirror_practice=req.mirror_practice,
+            confirm_live=req.confirm_live,
+        )
+        if sc is not None:
+            sc.invalidate_today()
+            nb._scalp_set(sc.state())
+        return JSONResponse(status_code=code, content=json.loads(json.dumps(out, default=str)))
+
     @app.get("/api/stream")
     async def stream_sse(request: Request) -> StreamingResponse:
         nb = _nb()
@@ -435,7 +542,7 @@ def create_app(
                         ping_payload = json.dumps(nb.dash_metrics(), separators=(",", ":"))
                         yield f"event: ping\ndata: {ping_payload}\n\n"
                         last_ping = time.time()
-                    await asyncio.sleep(0.12)
+                    await asyncio.sleep(0.04)
             finally:
                 with nb._DASH_LOCK:
                     nb._METRICS["sse_clients"] = max(0, nb._METRICS["sse_clients"] - 1)

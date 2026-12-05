@@ -109,7 +109,14 @@ def load_dotenv_file(
     return loaded
 
 
-if "unittest" not in sys.modules and "pytest" not in sys.modules:
+def is_test_runner() -> bool:
+    """True only when invoked under unittest or pytest (not merely because numpy imported unittest.mock)."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    return any(("unittest" in str(a) or "pytest" in str(a)) for a in sys.argv)
+
+
+if not is_test_runner():
     load_dotenv_file()
 
 
@@ -303,6 +310,7 @@ class OptionsConfig:
     """Nifty index options - PAPER TRADING ONLY in this version."""
     enabled: bool = True
     lot_size: int = 65                   # Nifty lot size from Jan 2026
+    paper_lots: int = 5                  # standard paper-trading size: 5 lots (325 qty)
     strike_step: int = 50
     target_pct: float = 30.0             # on option premium (see README for why not 10 %)
     stop_loss_pct: float = 15.0          # on option premium

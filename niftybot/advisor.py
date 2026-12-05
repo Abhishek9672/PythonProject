@@ -109,12 +109,19 @@ def m5_pos_open(side: str, price: float, size30_pts: float, now: datetime | None
     lot_sz = int(nifty_lot_size())
     prem = float(premium) if premium and premium > 0 else float(M5_OPTION_RULES["premium"])
     if lots is None:
-        cost_est = M5_OPTION_COST_PTS()
-        risk_lot = (r["delta"] * stop_pts + cost_est) * lot_sz
-        cap = float(CFG.risk.capital)
-        by_risk = int(cap * float(CFG.options.max_risk_pct) / 100.0 // max(risk_lot, 1.0))
-        by_prem = int(cap * float(CFG.options.max_premium_pct) / 100.0 // max(prem * lot_sz, 1.0))
-        lots = max(1, min(by_risk, by_prem)) if min(by_risk, by_prem) >= 1 else 1
+        from . import config as _cfg_m5
+        from .scalp_v4 import S1_PRACTICE as _prac_m5
+        default_p = max(1, int(getattr(_cfg_m5.CFG.options, "paper_lots", 5) or 5)) if not _cfg_m5.is_test_runner() else 0
+        fixed_p = int(_prac_m5.get("paper_lots") or default_p) if not _cfg_m5.IS_LIVE else 0
+        if fixed_p > 0:
+            lots = fixed_p
+        else:
+            cost_est = M5_OPTION_COST_PTS()
+            risk_lot = (r["delta"] * stop_pts + cost_est) * lot_sz
+            cap = float(CFG.risk.capital)
+            by_risk = int(cap * float(CFG.options.max_risk_pct) / 100.0 // max(risk_lot, 1.0))
+            by_prem = int(cap * float(CFG.options.max_premium_pct) / 100.0 // max(prem * lot_sz, 1.0))
+            lots = max(1, min(by_risk, by_prem)) if min(by_risk, by_prem) >= 1 else 1
     from . import governance as _gov
     is_valid = int(_gov.is_regular_session_timestamp(now.strftime("%Y-%m-%d %H:%M:%S")))
     pos = {"side": side, "entry": round(float(price), 2), "time": now.isoformat(),

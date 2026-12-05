@@ -44,6 +44,27 @@ class TelemetryRequest(BaseModel):
     browser_render: Optional[Union[List[float], float]] = None
 
 
+class AngelCredentialsRequest(BaseModel):
+    """Save and/or test Angel One SmartAPI credentials (API key, Client Code, PIN, TOTP Secret, optional Static IP)."""
+    model_config = ConfigDict(extra="ignore")
+
+    api_key: Optional[str] = None
+    client_code: Optional[str] = None
+    pin: Optional[str] = None
+    totp_secret: Optional[str] = None
+    static_ip: Optional[str] = None
+
+
+class ExecutionModeSwitchRequest(BaseModel):
+    """Switch live runtime execution mode between `shadow`, `paper`, and `angel_live`."""
+    model_config = ConfigDict(extra="ignore")
+
+    mode: Literal["shadow", "paper", "angel_live"]
+    live_lots: int = Field(default=1, ge=1, le=10)
+    mirror_practice: bool = True
+    confirm_live: bool = False
+
+
 class WatchdogResumeResponse(BaseModel):
     ok: bool = True
     halted: bool = False

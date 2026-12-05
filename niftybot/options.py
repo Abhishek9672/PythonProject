@@ -193,6 +193,12 @@ def plan_option(feed: DataFeed, view: dict, capital: float,
     lot_cost = fill * lot_size
     risk_budget = capital * oc.max_risk_pct / 100 * vix_multiplier(view.get("vix")) * dd_mult
     lots = min(math.floor(risk_budget / risk_lot), math.floor(capital * oc.max_premium_pct / 100 * dd_mult / lot_cost))
+    from . import config as _cfg_opt
+    from .scalp_v4 import S1_PRACTICE as _prac_opt
+    default_p_opt = max(1, int(getattr(_cfg_opt.CFG.options, "paper_lots", 5) or 5)) if not _cfg_opt.is_test_runner() else 0
+    fixed_p_opt = int(_prac_opt.get("paper_lots") or default_p_opt) if not _cfg_opt.IS_LIVE else 0
+    if fixed_p_opt > 0:
+        lots = fixed_p_opt
     spread_reject_reason = ""
     if lots < 1 and getattr(oc, "debit_spread_enabled", False):
         short_strike = strike + sign * getattr(oc, "spread_width_pts", 200)

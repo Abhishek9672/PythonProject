@@ -26,6 +26,7 @@ from .scalp_v4 import (
     FastHistGBDT,
     apply_open_position_action,
     archive_invalid_manual_rows,
+    evaluate_discovery_strategies,
     evaluate_live_entry_structure,
     s1_option_ev,
     wrong_way_reason,
@@ -202,6 +203,12 @@ def fit_symmetric_and_side_fold(
     Returns `(base_fit, call_fit, put_fit, regime_fits)` in exact `(mu, sd, ym, W)` form for 1-for-1 live parity."""
     from .scalp import S1_REGIMES, _ridge_multi_fit
 
+    n_tr = max(len(X_tr), 1)
+    if n_tr >= 3000 and l2 <= 6000.0:
+        scale_f = max(1.0, (55000.0 / float(n_tr)) ** (0.5 if l2 > 2500.0 else 0.75))
+        l2 = l2 * scale_f
+        l2_reg = l2_reg * scale_f
+
     mu_b, sd_b, ym_b, W_b = _ridge_multi_fit(X_tr, Y_tr, l2)
     c_idx = list(c_cols)
     p_idx = list(p_cols)
@@ -330,6 +337,8 @@ def fit_live_scalp_heads(
     l2: float,
     l2_reg: float,
     feat_names: Optional[Sequence[str]] = None,
+    tf_min: int = 1,
+    n_days: int = 0,
 ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
     """Fit live global, side-conditioned + mirrored, per-regime Ridge, and residual Histogram GBDT heads."""
     from .scalp import _daycode, _shift
@@ -398,10 +407,20 @@ def fit_live_scalp_heads(
     res_l = (ymid_rv[c_rv, 0] - Pmid_tr[c_rv, 0]) if c_rv.sum() >= 200 else (ymid_rv[:, 0] - Pmid_tr[:, 0])
     rv_gb_s = rv[p_rv] if p_rv.sum() >= 200 else rv
     res_s = (ymid_rv[p_rv, 1] - Pmid_tr[p_rv, 1]) if p_rv.sum() >= 200 else (ymid_rv[:, 1] - Pmid_tr[:, 1])
+    if tf_min == 5 and n_days >= 500:
+        gb_long = FastHistGBDT(n_trees=8, lr=0.04, min_leaf=max(150, len(rv_gb_l) // 180), l2_leaf=120.0).fit(X[rv_gb_l], res_l).to_dict()
+        gb_short = FastHistGBDT(n_trees=8, lr=0.04, min_leaf=max(150, len(rv_gb_s) // 180), l2_leaf=120.0).fit(X[rv_gb_s], res_s).to_dict()
+    else:
+        gb_leaf_l = max(60, len(rv_gb_l) // 250)
+        gb_leaf_s = max(60, len(rv_gb_s) // 250)
+        gb_l2_l = 35.0 * max(1.0, (25000.0 / max(len(rv_gb_l), 1)) ** 0.5)
+        gb_l2_s = 35.0 * max(1.0, (25000.0 / max(len(rv_gb_s), 1)) ** 0.5)
+        gb_long = FastHistGBDT(n_trees=12, lr=0.10, min_leaf=gb_leaf_l, l2_leaf=gb_l2_l).fit(X[rv_gb_l], res_l).to_dict()
+        gb_short = FastHistGBDT(n_trees=12, lr=0.10, min_leaf=gb_leaf_s, l2_leaf=gb_l2_s).fit(X[rv_gb_s], res_s).to_dict()
     gbdt_live = {
-        "long": FastHistGBDT(n_trees=12, lr=0.10, min_leaf=60, l2_leaf=35.0).fit(X[rv_gb_l], res_l).to_dict(),
-        "short": FastHistGBDT(n_trees=12, lr=0.10, min_leaf=60, l2_leaf=35.0).fit(X[rv_gb_s], res_s).to_dict(),
-        "dir": FastHistGBDT(n_trees=10, lr=0.08, min_leaf=90, l2_leaf=50.0).fit(X[rv], Ylive[:, 4] - Plive_tr[:, 4]).to_dict(),
+        "long": gb_long,
+        "short": gb_short,
+        "dir": FastHistGBDT(n_trees=10, lr=0.08, min_leaf=max(90, len(rv) // 300), l2_leaf=50.0).fit(X[rv], Ylive[:, 4] - Plive_tr[:, 4]).to_dict(),
     }
     live: Dict[str, Any] = {"_side_fits": ((mu_fc, sd_fc, ym_lc, W_lc), (mu_fp, sd_fp, ym_lp, W_lp))}
     mv = np.abs(_shift(d["Close"].to_numpy(float), _daycode(d.index), -1) - d["Close"].to_numpy(float)) / atr_pts
@@ -556,6 +575,7 @@ def s1_reading(
             "p_win": round(p, 3),
             "ev": round(ev, 2),
             "exp_nifty_pts": round(exp_nifty_pts, 1),
+            "raw_pts": round(float(raw_pts), 3) if "kx" in mm else round(float(exp_nifty_pts), 3),
             "blocked_wrong_way": bool(ww),
             "blocked_structure": blk_struct,
             "structure_reason": se["reason"] if blk_struct else "",
@@ -647,6 +667,7 @@ def s1_reading(
     if not M["gate"]["ok"]:
         why.append(M["gate"]["why"])
 
+    strat_cands = evaluate_discovery_strategies(f_last_row, last_ex, sides, tf_min=tf_min, delta=delta)
     latency_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
     LATENCY.record("inference", latency_ms)
     return {
@@ -667,6 +688,7 @@ def s1_reading(
         "pe_iv": (related or {}).get("pe_iv"),
         "put_iv_jump_30m": round(iv_jump_30m_bar, 2) if related is not None else None,
         "trigger": sides[best].get("trigger"),
+        "strategy_candidates": strat_cands,
         "ema20": round(e20_px, 1),
         "ema50": round(e50_px, 1),
         "orh": None if np.isnan(last_ex["orh"]) else round(float(last_ex["orh"]), 1),
@@ -820,39 +842,45 @@ def execute_scalp_desk_action(
         pos_ref = None
         resp: Dict[str, Any] = {}
         with eng.lock:
-            if eng.paper.pos is None:
+            target_bk = eng.paper if eng.paper.pos is not None else eng.practice
+            if target_bk.pos is None:
                 return 409, {"error": "no open scalp position"}
-            px = float(eng.last_px or eng.paper.pos["entry"])
+            px = float(eng.last_px or target_bk.pos["entry"])
             oc_pub = eng.chain.public() if eng.chain is not None else None
-            d_val = eng._live_delta(eng.paper.pos["side"])
-            if eng.paper.realistic:
-                sim = s1_sim_option_pnl(eng.paper.pos, px, now, "book_50pct" if act == "book_half" else None, oc_pub)
+            d_val = eng._live_delta(target_bk.pos["side"])
+            if target_bk.realistic:
+                sim = s1_sim_option_pnl(target_bk.pos, px, now, "book_50pct" if act == "book_half" else None, oc_pub)
                 opt_p, slip_p = float(sim["option_pts"]), float(sim["slippage_pts"])
             else:
-                opt_p = d_val * eng.paper.pos["sg"] * (px - eng.paper.pos["entry"]) - eng.paper.pos["cost"]
+                opt_p = d_val * target_bk.pos["sg"] * (px - target_bk.pos["entry"]) - target_bk.pos["cost"]
                 slip_p = 0.0
             partial_row, resp = apply_open_position_action(
-                act, eng.paper.pos, px, now, account_fn()["lot"], opt_p, slip_p
+                act, target_bk.pos, px, now, account_fn()["lot"], opt_p, slip_p
             )
-            pos_ref = eng.paper.pos
+            pos_ref = target_bk.pos
             eng.invalidate_today()
         if partial_row is not None:
-            if eng.paper.live_adapter is not None and (pos_ref or {}).get("live_opened"):
-                if hasattr(eng.paper.live_adapter, "on_partial_close"):
-                    eng.paper.live_adapter.on_partial_close(pos_ref or {}, int(partial_row.get("lots") or 0))
-            with eng.paper._io_lock:
-                persist_closed_scalp(partial_row, pos_ref or {}, eng.paper.COLS, db_file=_c.DB_FILE)
+            if target_bk.live_adapter is not None and (pos_ref or {}).get("live_opened"):
+                if hasattr(target_bk.live_adapter, "on_partial_close"):
+                    target_bk.live_adapter.on_partial_close(pos_ref or {}, int(partial_row.get("lots") or 0))
+            with target_bk._io_lock:
+                persist_closed_scalp(partial_row, pos_ref or {}, target_bk.COLS, db_file=_c.DB_FILE)
         if pos_ref is not None:
-            if eng.paper.live_adapter is not None:
-                eng.paper.live_adapter.sync_live_protection(pos_ref)
-            eng.paper._sync_open_disk(0.0, force=True)
+            if target_bk.live_adapter is not None:
+                target_bk.live_adapter.sync_live_protection(pos_ref)
+            target_bk._sync_open_disk(0.0, force=True)
         return 200, resp
 
     if act == "close":
-        target_book = str(req.get("book") or "paper")
+        req_book = req.get("book")
         close_tr = None
         with eng.lock:
-            book = eng.practice if target_book == "practice" else eng.paper
+            if req_book == "practice":
+                book = eng.practice
+            elif req_book == "paper":
+                book = eng.paper
+            else:
+                book = eng.paper if eng.paper.pos is not None else eng.practice
             if book.pos is None:
                 return 409, {"error": "no open scalp position"}
             px = eng.last_px or book.pos["entry"]
@@ -913,11 +941,21 @@ def execute_scalp_desk_action(
             mode = str(req.get("mode") or "")
             if mode == "off":
                 practice_cfg["on"] = False
-            elif mode in ("trend", "model", "sniper"):
+            elif mode in ("discovery", "trend", "model", "sniper"):
                 practice_cfg["on"] = True
                 practice_cfg["mode"] = mode
             else:
                 return 400, {"error": "unknown practice mode"}
+            try:
+                from . import config as _cfg_mod
+                from .scalp_v4 import S1_PRACTICE as _live_practice_cfg
+                if practice_cfg is _live_practice_cfg and not _cfg_mod.is_test_runner():
+                    pm_payload: Dict[str, Any] = {"on": practice_cfg["on"], "mode": practice_cfg["mode"]}
+                    if int(practice_cfg.get("paper_lots") or 0) > 0:
+                        pm_payload["paper_lots"] = int(practice_cfg["paper_lots"])
+                    (_cfg_mod.BASE_DIR / "practice_mode.json").write_text(json.dumps(pm_payload))
+            except Exception:
+                pass
             return 200, {"ok": True, "on": practice_cfg["on"], "mode": practice_cfg["mode"], "research_only": True}
     return 400, {"error": "unknown scalp action"}
 

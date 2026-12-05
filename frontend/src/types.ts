@@ -54,6 +54,11 @@ export interface PortfolioExposure {
   realised_today_rs?: number;
   unrealised_rs?: number;
   net_today_rs: number;
+  paper_lab_all_time_rs?: number;
+  paper_lab_today_rs?: number;
+  paper_lab_unrealised_rs?: number;
+  paper_lab_open_risk_rs?: number;
+  paper_lab_option_prem_rs?: number;
   open_risk_rs: number;
   used_rs?: number;
   option_prem_rs: number;
@@ -230,9 +235,15 @@ export interface ContextVerdict {
 export interface OptionChainLadderRow {
   strike: number;
   ce_oi?: number;
+  ce_doi?: number;
+  ce_oi_1m?: number;
+  ce_oi_5m?: number;
   ce_ltp?: number;
   pe_ltp?: number;
   pe_oi?: number;
+  pe_doi?: number;
+  pe_oi_1m?: number;
+  pe_oi_5m?: number;
 }
 
 export interface ScalpClosedTradeRow {
@@ -243,11 +254,25 @@ export interface ScalpClosedTradeRow {
   exit_time: string;
   entry?: number | null;
   exit?: number | null;
+  strike?: number | null;
+  premium?: number | null;
+  sell_premium?: number | null;
   reason: string;
+  trigger?: string;
   lots: number;
   option_pts: number;
   rs: number;
   balance?: number;
+}
+
+export interface StrategyLeaderboardRow {
+  strategy: string;
+  trades: number;
+  wins: number;
+  win_pct: number;
+  avg_opt_pts: number;
+  profit_factor: number;
+  net_rs: number;
 }
 
 export interface DailySummaryCardData {
@@ -405,6 +430,19 @@ export interface SpecFreezeStatus {
   };
 }
 
+export interface AngelExecutionStatus {
+  mode: "shadow" | "paper" | "angel_live";
+  live_lots: number;
+  mirror_practice: boolean;
+  configured: boolean;
+  missing?: string[];
+  angel_verified: boolean;
+  client_code_masked?: string;
+  static_ip?: string;
+  available_cash_rs?: number | null;
+  last_error?: string;
+}
+
 export interface ScalpState {
   status: string;
   open: boolean;
@@ -418,6 +456,7 @@ export interface ScalpState {
   signal: ScalpReading | null;
   live: ScalpReading | null;
   position: ScalpPosition | null;
+  execution_mode?: AngelExecutionStatus;
   decision?: BackendDecisionSummary;
   pipeline?: SixStagePipeline;
   day_context?: DayContextData;
@@ -466,9 +505,15 @@ export interface ScalpState {
   practice?: {
     on: boolean;
     research_only: boolean;
+    paper_lots?: number;
     mode: string;
     tested?: string;
-    check?: { ok: boolean; checks?: Array<{ name: string; ok: boolean; info?: boolean; detail: string }> };
+    check?: {
+      ok: boolean;
+      side?: string;
+      strategy?: string | null;
+      checks?: Array<{ name: string; ok: boolean; info?: boolean; detail: string }>;
+    };
     position?: ScalpPosition | null;
   };
 }

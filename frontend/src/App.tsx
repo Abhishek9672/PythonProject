@@ -10,6 +10,7 @@ import {
   postJson,
   useLiveTerminalStream,
 } from "./api";
+import { AngelModeSwitch } from "./components/AngelModeSwitch";
 import { InfoTip, useTradeAlerts } from "./components/InfoTip";
 import { RiskStrip } from "./components/RiskStrip";
 import {
@@ -96,8 +97,36 @@ export function App() {
   const M = D?.model;
   const R = D?.live || D?.signal || null;
   const C = D?.signal || null;
-  const P = D?.position || null;
-  const port = D?.portfolio || H?.portfolio;
+  const isLiveMoney = H?.mode === "LIVE" || D?.execution_mode?.mode === "angel_live";
+  const P = D?.position || (!isLiveMoney ? D?.practice?.position : null) || null;
+  const rawPort = D?.portfolio || H?.portfolio;
+  const port = useMemo(() => {
+    if (!rawPort || isLiveMoney || !D?.practice?.on) return rawPort;
+    const labAll = rawPort.paper_lab_all_time_rs || 0;
+    const labToday = rawPort.paper_lab_today_rs || 0;
+    const labUnreal = rawPort.paper_lab_unrealised_rs || 0;
+    const labRisk = rawPort.paper_lab_open_risk_rs || 0;
+    const labPrem = rawPort.paper_lab_option_prem_rs || 0;
+    if (!labAll && !labToday && !labUnreal && !labRisk && !labPrem) return rawPort;
+    const baseCap = rawPort.capital || 500000;
+    const execAll = rawPort.all_time_realised_rs || 0;
+    const execToday = rawPort.realised_today_rs || 0;
+    const execUnreal = rawPort.unrealised_rs || 0;
+    const totAll = execAll + labAll;
+    const totToday = execToday + labToday;
+    const totUnreal = execUnreal + labUnreal;
+    return {
+      ...rawPort,
+      portfolio_equity_rs: baseCap + totAll + totUnreal,
+      change_vs_capital_rs: totAll + totUnreal,
+      change_vs_day_open_rs: totToday + totUnreal,
+      realised_today_rs: totToday,
+      unrealised_rs: totUnreal,
+      net_today_rs: totToday + Math.min(0, totUnreal),
+      open_risk_rs: (rawPort.open_risk_rs || 0) + labRisk,
+      option_prem_rs: (rawPort.option_prem_rs || 0) + labPrem,
+    };
+  }, [rawPort, isLiveMoney, D?.practice?.on]);
 
   useTradeAlerts(P, alertsOn, showToast);
 
@@ -216,9 +245,6 @@ export function App() {
   const cap = port?.capital ?? 100000;
   const sharedEq = port?.portfolio_equity_rs ?? cap + (port?.net_today_rs || 0);
   const edgeProven = Boolean((M?.ok && M?.gate?.ok) || D?.spec_freeze?.forward_gate?.ok);
-  const isLiveMoney = H?.mode === "LIVE";
-  const modeKind = isLiveMoney ? "live" : edgeProven ? "paper" : "shadow";
-  const modeLabel = isLiveMoney ? "LIVE · REAL MONEY" : edgeProven ? "PAPER · SIMULATED ₹" : "SHADOW · ZERO CAPITAL";
 
   const activeTf = R?.tf || M?.tf || D?.spec_freeze?.tf || "5m";
   const lastTickTime = D?.last_tick_label || R?.bar || C?.bar || "15:29";
@@ -250,9 +276,11 @@ export function App() {
     <div>
       <header className="app-header">
         <div className="brand-row">
-          <div className="brand-badge">N50</div>
-          <div>
-            <div style={{ fontSize: 11.5, fontWeight: 650, color: "var(--muted)" }}>NIFTY 50 · Pro Terminal</div>
+          <div className="brand-badge">
+            <span>N50</span>
+          </div>
+          <div className="brand-spot-block">
+            <div className="brand-eyebrow">NIFTY 50 · SCALP DESK</div>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <span className="spot-px mono">{spotPrice ? spotPrice.toFixed(1) : "—"}</span>
               {liveTick.chg !== 0 && isLiveFresh && (
@@ -266,16 +294,44 @@ export function App() {
 
           {/* Point 28: Equity lives solely in RiskStrip so there is only ONE equity figure on screen */}
           <div className="hdr-kv tabular">
-            <div><span className="k">Regime</span><span className={`v ${R?.regime === "UP" ? "up" : R?.regime === "DOWN" ? "down" : ""}`}>{R?.regime || "—"}</span></div>
-            <div><span className="k">VWAP Δ</span><span className={`v ${R?.vwap ? pnlCls(R.price - R.vwap) : ""}`}>{R?.vwap ? `${fmtSgn(R.price - R.vwap, 1)}p` : "—"}</span></div>
-            <div><span className="k">{activeTf} ATR / Cost</span><span className="v">{R ? `${R.atr_pts}p / ${R.live_cost_pts ?? R.cost_pts}p` : "—"}</span></div>
+            <div className="hdr-metric-pill">
+              <span className="k">Regime</span>
+              <span className={`v ${R?.regime === "UP" ? "up" : R?.regime === "DOWN" ? "down" : ""}`}>{R?.regime || "—"}</span>
+            </div>
+            <div className="hdr-metric-pill">
+              <span className="k">VWAP Δ</span>
+              <span className={`v ${R?.vwap ? pnlCls(R.price - R.vwap) : ""}`}>{R?.vwap ? `${fmtSgn(R.price - R.vwap, 1)}p` : "—"}</span>
+            </div>
+            <div className="hdr-metric-pill">
+              <span className="k">{activeTf} ATR / Cost</span>
+              <span className="v">{R ? `${R.atr_pts}p / ${R.live_cost_pts ?? R.cost_pts}p` : "—"}</span>
+            </div>
+            {D?.chain?.pcr != null && (
+              <div className="hdr-metric-pill">
+                <span className="k">PCR · OI Bias</span>
+                <span className={`v ${D.chain.oi_lean === "CALL" ? "up" : D.chain.oi_lean === "PUT" ? "down" : ""}`}>
+                  {D.chain.pcr} · {D.chain.oi_lean || "BAL"}
+                </span>
+              </div>
+            )}
           </div>
         </div>
 
         <div className="hdr-controls">
-          <span className={`mode-badge ${modeKind}`} data-testid="execution-mode-badge">{modeLabel}</span>
+          <AngelModeSwitch
+            execStatus={D?.execution_mode}
+            isLiveBackend={isLiveMoney}
+            paperLots={D?.practice?.paper_lots || 5}
+            token={token}
+            onUpdated={(note) => {
+              if (note) showToast(note);
+              void qc.invalidateQueries({ queryKey: ["scalp"] });
+              void qc.invalidateQueries({ queryKey: ["health"] });
+              void qc.invalidateQueries({ queryKey: ["state"] });
+            }}
+          />
           <span className={`status-pill ${statusPillCls}`} data-testid="header-feed-status">
-            <span>●</span><span>{statusPillText}</span>
+            <span className="status-beacon" /><span>{statusPillText}</span>
           </span>
           <button className={`btn alert-toggle ${alertsOn ? "on" : ""}`} onClick={toggleAlerts} title="Sound + browser notification alerts on entry, exit, trail arm, and 2-of-3 reversal">
             {alertsOn ? "🔔 Alerts" : "🔕 Muted"}
@@ -348,7 +404,14 @@ export function App() {
           {degradedReasons.length > 0 && D?.open && (
             <div className="degraded-banner">
               <span>⚠ Safety Gate Active: {Array.from(new Set(degradedReasons)).slice(0, 3).join(" · ")}</span>
-              <span>New entries paused · Open stops remain active</span>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+                <span>New entries paused · Open stops remain active</span>
+                {degradedReasons.some((r) => r.toLowerCase().includes("watchdog")) && (
+                  <button type="button" className="btn btn-sm" onClick={() => void resumeWatchdog()}>
+                    Resume Bot
+                  </button>
+                )}
+              </span>
             </div>
           )}
 

@@ -31,7 +31,7 @@ from .scalp_pipeline import angel_nfo_futures_quote, compute_sector_breadth
 from .volume import vol_verdict, vt_walk
 
 FLOW_DIR = BASE_DIR / "flow"
-FLOW_EVERY = 5.0                        # seconds between NSE looks (stocks and futures each)
+FLOW_EVERY = 3.0                        # seconds between NSE looks (stocks and futures each)
 FLOW_WINDOWS = {"1m": 60, "5m": 300, "30m": 1800}
 FLOW_TEST_DAYS = 15                     # recorded days needed before the flow can be tested
 FLOW_COLS = ["time", "spot", "fut", "basis", "obi", "top_imb", "micro_dev", "fut_buy_1m", "fut_buy_5m",
@@ -119,9 +119,36 @@ def _shape(js, depth: int = 0) -> str:
 
 
 def parse_futures(js: dict, today: date | None = None) -> dict | None:
-    """NSE /api/quote-derivative?symbol=NIFTY -> nearest Nifty future: price, order book, volume, OI."""
+    """NSE /api/liveEquity-derivatives?index=nse50_fut or legacy /api/quote-derivative -> nearest Nifty future."""
     today = today or today_ist()
     best = None
+    for d in (js or {}).get("data") or []:
+        if not isinstance(d, dict) or "fut" not in str(d.get("instrumentType", "")).lower():
+            continue
+        if str(d.get("underlying", "NIFTY")).upper() != "NIFTY":
+            continue
+        try:
+            exp = datetime.strptime(str(d.get("expiryDate", "")), "%d-%b-%Y").date()
+        except ValueError:
+            continue
+        if exp < today or (best and exp >= best[0]):
+            continue
+        best = (exp, {
+            "expiry": d.get("expiryDate"),
+            "identifier": d.get("identifier"),
+            "ltp": _f(d.get("lastPrice")),
+            "tbq": _f(d.get("totalBuyQuantity")) or 0.0,
+            "tsq": _f(d.get("totalSellQuantity")) or 0.0,
+            "bid": _f(d.get("bidPrice") or d.get("buyPrice1")),
+            "bidq": _f(d.get("bidQty") or d.get("buyQuantity1")) or 0.0,
+            "ask": _f(d.get("askPrice") or d.get("sellPrice1")),
+            "askq": _f(d.get("askQty") or d.get("sellQuantity1")) or 0.0,
+            "vol": _f(d.get("volume")) or _f(d.get("noOfTrades")),
+            "oi": _f(d.get("openInterest")),
+            "spot": _f(d.get("underlyingValue") or js.get("underlyingValue")),
+        })
+    if best:
+        return best[1]
     for s in (js or {}).get("stocks") or []:
         md = s.get("metadata") or {}
         if "future" not in str(md.get("instrumentType", "")).lower():
@@ -495,16 +522,25 @@ class FlowWatch:
             self._logged[name] = time.time()
 
     def futures_json(self) -> dict:
-        """One contract when its identifier is known (small reply), else the full list once."""
-        if self.fut_id:
-            from urllib.parse import quote
-            js = self.feed.nse_json(f"/api/quote-derivative?symbol=NIFTY&identifier={quote(self.fut_id)}")
-            if parse_futures(js):
+        """One contract when its identifier is known (small reply), falling back to liveEquity-derivatives when quote-derivative 404s."""
+        if getattr(self, "fut_nse_v2", False):
+            return self.feed.nse_json("/api/liveEquity-derivatives?index=nse50_fut")
+        try:
+            if self.fut_id:
+                from urllib.parse import quote
+                js = self.feed.nse_json(f"/api/quote-derivative?symbol=NIFTY&identifier={quote(self.fut_id)}")
+                if parse_futures(js):
+                    return js
+            js = self.feed.nse_json("/api/quote-derivative?symbol=NIFTY")
+            F = parse_futures(js)
+            if F:
+                self.fut_id = F.get("identifier")
                 return js
-        js = self.feed.nse_json("/api/quote-derivative?symbol=NIFTY")
-        F = parse_futures(js)
-        self.fut_id = (F or {}).get("identifier")
-        return js
+        except Exception as e:
+            if "404" not in str(e):
+                raise
+            self.fut_nse_v2 = True
+        return self.feed.nse_json("/api/liveEquity-derivatives?index=nse50_fut")
 
     def stocks_nse(self, now: float) -> bool:
         paths = [self.nse_path] if self.nse_path else list(FLOW_STOCK_PATHS)

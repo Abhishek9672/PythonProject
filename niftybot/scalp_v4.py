@@ -349,12 +349,12 @@ def entry_quality_masks(
     )
     pb_trig_call = np.where(
         is_range,
-        (d_avg <= -0.6) & ((r1 > 0.0) | (loww >= 0.25)),
+        ((pb_up > 0.0) & ((r1 >= 0.0) | (loww >= 0.25))) | ((d_avg <= -0.6) & ((r1 > 0.0) | (loww >= 0.25))),
         (((d_avg <= 1.5) & ((r1 > 0.0) | (loww >= 0.25) | (r2 > 0.20))) | ((pb_up > 0.0) & ((r1 >= 0.0) | (loww >= 0.25)))),
     )
     pb_trig_put = np.where(
         is_range,
-        (d_avg >= 0.6) & ((r1 < 0.0) | (upw >= 0.25)),
+        ((pb_dn > 0.0) & ((r1 <= 0.0) | (upw >= 0.25))) | ((d_avg >= 0.6) & ((r1 < 0.0) | (upw >= 0.25))),
         (((d_avg >= -1.5) & ((r1 < 0.0) | (upw >= 0.25) | (r2 < -0.20))) | ((pb_dn > 0.0) & ((r1 <= 0.0) | (upw >= 0.25)))),
     )
     trig_call_ok = no_red_dump_call & (brk_call | pb_trig_call)
@@ -400,6 +400,7 @@ def evaluate_live_entry_structure(
     or_lo = float(f_row.get("or_lo", 0.0))
     d_pdh = float(f_row.get("d_pdh", 0.0))
     d_pdl = float(f_row.get("d_pdl", 0.0))
+    d_e20 = float(f_row.get("d_e20", 0.0))
     oc_iv = float(iv_jump_30m if iv_jump_30m is not None else f_row.get("oc_iv_chg", 0.0))
 
     px = float(ex_row.get("close", 0.0))
@@ -432,6 +433,8 @@ def evaluate_live_entry_structure(
             trig_name = "fresh_pdh_break"
         elif not is_range and np.isfinite(prior_dhi) and px > prior_dhi and d_avg <= 2.0:
             trig_name = "fresh_day_high_break"
+        elif is_range and pb_up > 0.0 and (r1 >= 0.0 or loww >= 0.25):
+            trig_name = "vwap_reclaim"
         elif is_range and d_avg <= -0.6 and (r1 > 0.0 or loww >= 0.25):
             trig_name = "range_vwap_bounce"
         elif not is_range and (
@@ -476,6 +479,8 @@ def evaluate_live_entry_structure(
         trig_name = "fresh_pdl_break"
     elif not is_range and np.isfinite(prior_dlo) and px < prior_dlo and d_avg >= -2.0:
         trig_name = "fresh_day_low_break"
+    elif is_range and pb_dn > 0.0 and (r1 <= 0.0 or upw >= 0.25):
+        trig_name = "vwap_breakdown"
     elif is_range and d_avg >= 0.6 and (r1 < 0.0 or upw >= 0.25):
         trig_name = "range_vwap_rejection"
     elif not is_range and ((pb_dn > 0.0 and (r1 <= 0.0 or upw >= 0.25)) or (d_avg >= -1.5 and (r1 < 0.0 or upw >= 0.25 or r2 < -0.20))):
@@ -524,6 +529,7 @@ def simulate_live_bracket_outcomes(
     tmin = (idx.hour * 60 + idx.minute).to_numpy() - (9 * 60 + 15)
     is_15m = bool(n >= 3 and float((idx[1] - idx[0]).total_seconds()) >= 720.0)
     is_5m_plus = bool(n >= 3 and float((idx[1] - idx[0]).total_seconds()) >= 240.0)
+    is_5m_only = is_5m_plus and not is_15m
     eod_cut = 360.0 if is_15m else 370.0
     dead_bar = 2 if is_5m_plus else 3
 
@@ -531,6 +537,7 @@ def simulate_live_bracket_outcomes(
     S = ts * atr_pts
     P1 = np.maximum(AUTO_PARTIAL_ATR_MULT * atr_pts, AUTO_PARTIAL_MIN_R * S)
     be_buf = cost_pts / max(delta, 0.25) + 0.5
+    be_arm = np.maximum(0.85 * S, be_buf) if is_5m_only else np.maximum(S, be_buf)
     trail_arm = np.maximum(1.0 * atr_pts, be_buf + 0.4 * atr_pts)
     ext_hold = hold + max(3, hold // 2)
 
@@ -596,7 +603,7 @@ def simulate_live_bracket_outcomes(
             trailed |= newly_tgt
             cur_stop = np.where(newly_tgt, np.maximum(cur_stop, 0.75 * T), cur_stop)
 
-        arm_be = valid & (mfe >= np.maximum(S, be_buf))
+        arm_be = valid & (mfe >= be_arm)
         if arm_be.any():
             trailed |= arm_be
             cur_stop = np.where(arm_be, np.maximum(cur_stop, be_buf), cur_stop)
@@ -680,10 +687,12 @@ def simulate_single_trade_with_rescore(
     atr_i = float(atr[i])
     exp_i = float(is_exp[i]) if len(is_exp) > i else 0.0
     iv_i = float(iv_chg[i]) if len(iv_chg) > i else 0.0
+    is_5m_only = int(tf_min) == 5
     T = tx * atr_i
     S = ts * atr_i
     P1 = max(AUTO_PARTIAL_ATR_MULT * atr_i, AUTO_PARTIAL_MIN_R * S)
     be_buf = cost / max(delta, 0.25) + 0.5
+    be_arm = max(0.85 * S, be_buf) if is_5m_only else max(S, be_buf)
     trail_arm = max(1.0 * atr_i, be_buf + 0.4 * atr_i)
     ext_hold = hold + max(3, hold // 2)
     eod_cut = 360.0 if tf_min >= 15 else 370.0
@@ -736,7 +745,7 @@ def simulate_single_trade_with_rescore(
             trailed = True
             cur_stop = max(cur_stop, 0.75 * T)
 
-        if mfe >= max(S, be_buf):
+        if mfe >= be_arm:
             trailed = True
             cur_stop = max(cur_stop, be_buf)
 
@@ -994,8 +1003,12 @@ def s1_option_ev(
         theta_rate = np.where(exp_f > 0.5, 10.5, 3.6)
     theta_drag = theta_rate * (0.55 * hold_frac)
 
-    # Live option-chain Vega (pts per 1 vol-pt shift) when available, else ~0.18 short-dated ATM estimate
-    vega_use = np.asarray(vega, dtype=float) if vega is not None else 0.18
+    # Live option-chain Vega scaled to short-hold realized sensitivity (avoiding 73x annualized BS vega * 1m noise),
+    # else ~0.18 short-dated ATM estimate matching historical training
+    if vega is not None:
+        vega_use = np.clip(np.abs(np.asarray(vega, dtype=float)) * np.minimum(0.05, 0.12 * hold_frac), 0.05, 0.35)
+    else:
+        vega_use = 0.18
     vega_adj = vega_use * iv_a
 
     val = delta * d_move + gamma_gain - theta_drag + vega_adj - float(cost_pts)
@@ -1158,6 +1171,9 @@ def build_live_related_factor_row(
         bs = w1.get("buy_share") if w1.get("buy_share") is not None else w5.get("buy_share")
         if bs is not None:
             row["mf_stk_buy"] = float(np.clip((float(bs) - 0.5) * 2.0, -1.0, 1.0))
+        rvol_live = flow_pub.get("rvol") if flow_pub.get("rvol") is not None else w5.get("rvol")
+        if rvol_live is not None:
+            row["mf_rvol"] = float(np.clip(float(rvol_live), -3.0, 4.0))
         if flow_pub.get("vwap_breadth") is not None:
             row["mf_vwap_br"] = float(np.clip(float(flow_pub["vwap_breadth"]), -0.5, 0.5))
         oi_chg = w5.get("oi_chg")
@@ -1587,6 +1603,7 @@ def build_scalp_close_row(
         "spread_pts": P.get("spread_pts"), "valid": valid_flag,
         "vwap_dist_atr": P.get("vwap_dist_atr"), "entry_iv": P.get("entry_iv"), "iv_chg": iv_delta,
         "peak_opt_pts": pk_opt, "peak_rs": pk_rs, "capture_pct": cap_pct,
+        "trigger": str(P.get("trigger") or ""),
     }
 
 
@@ -1667,6 +1684,7 @@ def apply_open_position_action(
                 "peak_opt_pts": round(pk_opt, 2),
                 "peak_rs": pk_rs_book,
                 "capture_pct": cap_pct_book,
+                "trigger": str(pos.get("trigger") or ""),
             }
             pos["lots"] = rem_lots
             pos["used"] = round(prem * lot * rem_lots, 0)
@@ -1750,7 +1768,28 @@ def build_daily_and_recent_summary(t: pd.DataFrame, day: Any) -> Dict[str, Any]:
             "iv_chg": round(float(r["iv_chg"]), 2) if pd.notna(r.get("iv_chg")) else None,
             "peak_rs": pk_val,
             "capture_pct": cp_val,
+            "trigger": str(r.get("trigger") or "") if pd.notna(r.get("trigger")) else "",
         })
+
+    strat_board: List[Dict[str, Any]] = []
+    if "trigger" in work.columns:
+        trig_s = work["trigger"].fillna("").astype(str).str.strip()
+        work_st = work[trig_s != ""].copy()
+        work_st["_trig"] = trig_s[trig_s != ""]
+        for st_name, grp in work_st.groupby("_trig"):
+            g_pos = float(grp.loc[grp["rs_num"] > 0, "rs_num"].sum())
+            g_neg = float(abs(grp.loc[grp["rs_num"] <= 0, "rs_num"].sum()))
+            pf_st = round(g_pos / g_neg, 2) if g_neg > 0 else (99.0 if g_pos > 0 else 0.0)
+            strat_board.append({
+                "strategy": str(st_name),
+                "trades": int(len(grp)),
+                "wins": int((grp["rs_num"] > 0).sum()),
+                "win_pct": round(float((grp["rs_num"] > 0).mean() * 100.0), 1),
+                "avg_opt_pts": round(float(grp["opt_num"].mean()), 2),
+                "profit_factor": pf_st,
+                "net_rs": round(float(grp["rs_num"].sum()), 0),
+            })
+        strat_board.sort(key=lambda x: (-float(x["net_rs"]), -int(x["trades"])))
 
     day_s = str(day)
     sub = work[work["day_str"] == day_s]
@@ -1802,7 +1841,7 @@ def build_daily_and_recent_summary(t: pd.DataFrame, day: Any) -> Dict[str, Any]:
         "peak_measured_trades": measured_count,
         "top_exits": top_exits,
     }
-    return {"recent_all": recent_rows, "summary_card": summary_card}
+    return {"recent_all": recent_rows, "summary_card": summary_card, "strategy_leaderboard": strat_board}
 
 
 def archive_invalid_manual_rows(
@@ -1872,16 +1911,206 @@ def s1_score_batch(M: Dict[str, Any], X: np.ndarray, reg_at: np.ndarray) -> Dict
 
 
 # ---------------------------------------------------------------- practice scalps (STRICTLY RESEARCH-ONLY)
+DISCOVERY_STRATEGY_SPECS: Dict[str, Tuple[int, float, float, float]] = {
+    # strategy_name -> (hold_bars_5m, target_x_atr, stop_x_atr, empirical_priority_bonus)
+    "momentum_impulse": (5, 2.25, 1.15, 0.32),
+    "day_hl_breakout": (5, 2.30, 1.20, 0.34),
+    "orb_breakout": (4, 1.95, 1.10, 0.30),
+    "pdh_pdl_break": (5, 2.15, 1.15, 0.28),
+    "ema12_pullback": (4, 1.85, 1.05, 0.28),
+    "vwap_bounce": (3, 1.55, 0.95, 0.26),
+    "range_mean_rev": (3, 1.45, 0.90, 0.26),
+    "vwap_reclaim_brk": (4, 1.85, 1.05, 0.14),
+}
+
+
+def evaluate_discovery_strategies(
+    f_row: pd.Series,
+    ex_row: pd.Series,
+    sides: Dict[str, Any],
+    tf_min: int = 5,
+    delta: float = 0.5,
+) -> List[Dict[str, Any]]:
+    """Evaluate all 8 institutional Nifty intraday playbooks symmetrically for CALL and PUT on the current bar
+    with anti-climax exhaustion guards, overhead-VWAP room checks, flat-VWAP chop filters, and late-session discipline."""
+    d_avg = float(f_row.get("d_avg", 0.0))
+    d_e20 = float(f_row.get("d_e20", 0.0))
+    e_gap = float(f_row.get("e_gap", 0.0))
+    r1 = float(f_row.get("r1", 0.0))
+    r2 = float(f_row.get("r2", 0.0))
+    r3 = float(f_row.get("r3", 0.0))
+    r5 = float(f_row.get("r5", 0.0))
+    streak = float(f_row.get("streak", 0.0))
+    body = float(f_row.get("body", 0.0))
+    loww = float(f_row.get("loww", 0.0))
+    upw = float(f_row.get("upw", 0.0))
+    or_hi = float(f_row.get("or_hi", 0.0))
+    or_lo = float(f_row.get("or_lo", 0.0))
+    d_pdh = float(f_row.get("d_pdh", 0.0))
+    d_pdl = float(f_row.get("d_pdl", 0.0))
+    pb_up = float(f_row.get("pb_in_up", 0.0))
+    pb_dn = float(f_row.get("pb_in_dn", 0.0))
+    b_r1 = float(f_row.get("b_r1", 0.0))
+
+    px = float(ex_row.get("close", 0.0))
+    vwap = float(ex_row.get("avg", px))
+    atr_pts = max(float(ex_row.get("atr", 10.0)), 4.0)
+    reg = str(ex_row.get("regime", "RANGE"))
+    tmin = float(ex_row.get("tmin", 60.0))
+    prior_dhi = float(ex_row.get("prior_dhi", np.nan))
+    prior_dlo = float(ex_row.get("prior_dlo", np.nan))
+    vix_j = float(ex_row.get("vix_jump_30m", 0.0))
+
+    no_red = not (r1 < -0.20 and body < -0.15)
+    no_grn = not (r1 > 0.20 and body > 0.15)
+    bull_ok = reg != "DOWN" and tmin >= 15.0
+    bear_ok = reg != "UP" and vix_j < 4.5 and tmin >= 15.0
+    late_chop_zone = (tmin >= 300.0) or (reg == "RANGE" and tmin >= 265.0)
+
+    # Anti-climax 3-bar/6-bar exhaustion guard + EMA trend alignment + VWAP wall check
+    call_not_climax = (r3 <= 2.20) and (r5 <= 2.80) and (streak < 0.75)
+    put_not_climax = (r3 >= -2.20) and (r5 >= -2.80) and (streak > -0.75)
+    call_trend_ok = (e_gap >= -0.35) or (d_e20 >= 0.15 and r1 >= 0.65)
+    put_trend_ok = (e_gap <= 0.35) or (d_e20 <= -0.15 and r1 <= -0.65)
+    call_vwap_room = not (-1.25 <= d_avg < -0.10 and e_gap < -0.50 and r3 > 1.75)
+    put_vwap_room = not (0.10 < d_avg <= 1.25 and e_gap > 0.50 and r3 < -1.75)
+    call_max_ext = 1.05 if reg == "RANGE" else (1.85 if e_gap >= 0.25 else 1.55)
+    put_min_ext = -1.05 if reg == "RANGE" else (-1.85 if e_gap <= -0.25 else -1.55)
+
+    matches: List[Tuple[str, str]] = []
+    if (
+        bull_ok
+        and call_not_climax
+        and call_trend_ok
+        and call_vwap_room
+        and d_avg <= call_max_ext
+        and r1 >= 0.34
+        and r2 >= 0.48
+        and body >= 0.42
+        and b_r1 >= -0.15
+    ):
+        matches.append(("CALL", "momentum_impulse"))
+    if (
+        bear_ok
+        and put_not_climax
+        and put_trend_ok
+        and put_vwap_room
+        and d_avg >= put_min_ext
+        and r1 <= -0.34
+        and r2 <= -0.48
+        and body <= -0.42
+        and b_r1 <= 0.15
+    ):
+        matches.append(("PUT", "momentum_impulse"))
+
+    if bull_ok and no_red and call_not_climax and np.isfinite(prior_dhi) and px > prior_dhi and d_avg <= 1.95 and body >= 0.28:
+        matches.append(("CALL", "day_hl_breakout"))
+    if bear_ok and no_grn and put_not_climax and np.isfinite(prior_dlo) and px < prior_dlo and d_avg >= -1.95 and body <= -0.28:
+        matches.append(("PUT", "day_hl_breakout"))
+
+    if bull_ok and no_red and call_not_climax and 0.0 < d_pdh <= 1.3 and d_avg <= 2.1 and r1 >= 0.12 and body >= 0.22:
+        matches.append(("CALL", "pdh_pdl_break"))
+    if bear_ok and no_grn and put_not_climax and -1.3 <= d_pdl < 0.0 and d_avg >= -2.1 and r1 <= -0.12 and body <= -0.22:
+        matches.append(("PUT", "pdh_pdl_break"))
+
+    if not late_chop_zone:
+        if bull_ok and no_red and 0.0 < or_hi <= 1.6 and d_avg <= 1.9 and r1 >= 0.14 and body >= 0.24:
+            matches.append(("CALL", "orb_breakout"))
+        if bear_ok and no_grn and -1.6 <= or_lo < 0.0 and d_avg >= -1.9 and r1 <= -0.14 and body <= -0.24:
+            matches.append(("PUT", "orb_breakout"))
+
+        # Strict VWAP Reclaim: require real EMA separation (>=0.12) + impulse body (>=0.45) to reject flat-VWAP chop
+        if (
+            bull_ok
+            and no_red
+            and pb_up > 0.0
+            and -0.15 <= d_avg <= 0.85
+            and e_gap >= 0.12
+            and r1 >= 0.32
+            and body >= 0.45
+        ):
+            matches.append(("CALL", "vwap_reclaim_brk"))
+        if (
+            bear_ok
+            and no_grn
+            and pb_dn > 0.0
+            and -0.85 <= d_avg <= 0.15
+            and e_gap <= -0.12
+            and r1 <= -0.32
+            and body <= -0.45
+        ):
+            matches.append(("PUT", "vwap_reclaim_brk"))
+
+        if bull_ok and no_red and e_gap >= 0.10 and -0.30 <= d_e20 <= 0.72 and d_avg <= 1.85 and (r1 >= 0.14 or (r1 > 0.04 and loww >= 0.24)):
+            matches.append(("CALL", "ema12_pullback"))
+        if bear_ok and no_grn and e_gap <= -0.10 and -0.72 <= d_e20 <= 0.30 and d_avg >= -1.85 and (r1 <= -0.14 or (r1 < -0.04 and upw >= 0.24)):
+            matches.append(("PUT", "ema12_pullback"))
+
+        if reg == "RANGE" and tmin < 290.0 and -2.6 <= d_avg <= -1.05 and (loww >= 0.30 or body >= 0.25) and r1 >= 0.12:
+            matches.append(("CALL", "range_mean_rev"))
+        if reg == "RANGE" and tmin < 290.0 and 1.05 <= d_avg <= 2.6 and (upw >= 0.30 or body <= -0.25) and r1 <= -0.12:
+            matches.append(("PUT", "range_mean_rev"))
+
+        if bull_ok and no_red and e_gap >= 0.05 and px >= vwap and d_avg <= 0.75 and r1 >= 0.15 and (body >= 0.25 or loww >= 0.25):
+            matches.append(("CALL", "vwap_bounce"))
+        if bear_ok and no_grn and e_gap <= -0.05 and px <= vwap and d_avg >= -0.75 and r1 <= -0.15 and (body <= -0.25 or upw >= 0.25):
+            matches.append(("PUT", "vwap_bounce"))
+
+    cands: List[Dict[str, Any]] = []
+    use_tf = max(1, int(tf_min))
+    for side_s, st_name in matches:
+        sd_s = sides.get(side_s) or {}
+        hb, tx_v, ts_v, prio = DISCOVERY_STRATEGY_SPECS[st_name]
+        reg_fit = 0.0
+        if reg == "RANGE":
+            if st_name in ("range_mean_rev", "vwap_bounce", "ema12_pullback"):
+                reg_fit = 0.35
+            elif st_name in ("momentum_impulse", "vwap_reclaim_brk"):
+                reg_fit = -0.18
+        elif st_name in ("day_hl_breakout", "orb_breakout", "pdh_pdl_break", "momentum_impulse"):
+            reg_fit = 0.20
+        hold_b = hb if use_tf >= 5 else hb * 5
+        hold_m = min(350, hold_b * use_tf)
+        t_pts = round(tx_v * atr_pts, 1)
+        s_pts = round(ts_v * atr_pts, 1)
+        raw_sc = float(sd_s.get("raw_pts", sd_s.get("exp_nifty_pts", 0.0)))
+        pw = float(sd_s.get("p_win", 0.35))
+        rank_sc = round(raw_sc + 4.0 * (pw - 0.35) + prio + reg_fit, 3)
+        cands.append({
+            "side": side_s,
+            "strategy": st_name,
+            "score": rank_sc,
+            "raw_pts": round(raw_sc, 2),
+            "setup": {
+                "hold": hold_b,
+                "hold_min": hold_m,
+                "target_pts": t_pts,
+                "stop_pts": s_pts,
+                "target_opt": round(delta * t_pts, 1),
+                "stop_opt": round(delta * s_pts, 1),
+                "rr": round(tx_v / max(ts_v, 0.1), 2),
+            },
+        })
+    cands.sort(key=lambda c_i: -float(c_i["score"]))
+    return cands
+
+
 S1_PRACTICE: Dict[str, Any] = {
     "on": True,
     "research_only": True,   # Never an execution candidate; never influences capital or sizing
-    "mode": "sniper",        # Item #15: switched default from losing 'trend' (-1.65p/tr) to positive-EV 'sniper'
+    "mode": "sniper",        # Module default 'sniper'; live PAPER runtime enables 'discovery' (10+/day 8-strategy lab)
     "min_ev": -1.5,
     "min_lean": 0.05,
     "room_x_cost": 2.0,
     "gap_min": 5,
+    "discovery_gap_min": 2,
+    "discovery_min_score": 0.75,
+    "discovery_daily_loss_pct": 15.0,
+    "discovery_max_consecutive_losses": 15,
     "stop_cooldown_min": 8,
+    "discovery_stop_cooldown_min": 5,
     "tested": {
+        "discovery": "10-14 paper trades/day testing all 8 setups (Momentum, Day H/L, ORB, PDH/PDL, VWAP Reclaim, EMA12 PB, Bounce, Range Rev)",
         "trend": "8-9 trades a day, 41% won, -1.65 option pts per trade (high-frequency trend stream)",
         "model": "model side after expected-profit check + 30-min/flow confirmation",
         "sniper": "positive-EV calibrated setups aligned with 30-min view or institutional money flow",
@@ -1894,7 +2123,7 @@ S1_PAPER_RISK: Dict[str, float] = {
     "stop_cooldown_s": 180.0,
 }
 
-STOP_EXIT_REASONS = frozenset({"stop", "rupee_stop", "sl_skipped_market_exit", "broker_sl_fill"})
+STOP_EXIT_REASONS = frozenset({"stop", "rupee_stop", "failed_impulse_scratch", "sl_skipped_market_exit", "broker_sl_fill"})
 
 
 def s1_practice_check(
@@ -1909,6 +2138,7 @@ def s1_practice_check(
     last_exit_reason: Optional[str] = None,
     last_exit_side: Optional[str] = None,
     last_exit_bar: Optional[str] = None,
+    oi_lean: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Should a PRACTICE scalp open now? Spacing counts from last exit (not entry), with post-stop cooldown & fresh-bar check."""
     P = S1_PRACTICE
@@ -1916,9 +2146,36 @@ def s1_practice_check(
     sd = R["sides"]
     mode = str(P.get("mode", "trend"))
     trend = mode == "trend"
+    discovery = mode == "discovery"
+    disc_cand: Optional[Dict[str, Any]] = None
+    if discovery:
+        cands = list(R.get("strategy_candidates") or [])
+        min_sc = float(P.get("discovery_min_score", 0.75))
+        for cd in cands:
+            c_side = str(cd.get("side") or "")
+            if c_side not in sd:
+                continue
+            st_nm = str(cd.get("strategy") or "")
+            flow_bonus = 0.35 if (
+                (view30 == c_side)
+                or (flow_label and flow_label != "MIXED" and (("CALL" if flow_label.startswith("BUYERS") else "PUT") == c_side))
+            ) else 0.0
+            oi_adj = 0.0
+            if oi_lean in ("CALL", "PUT"):
+                if oi_lean == c_side:
+                    oi_adj = 0.30
+                elif st_nm not in ("momentum_impulse", "day_hl_breakout"):
+                    oi_adj = -0.45
+            if float(cd.get("score", 0.0)) + flow_bonus + oi_adj >= min_sc:
+                disc_cand = {**cd, "adj_score": round(float(cd.get("score", 0.0)) + flow_bonus, 2)}
+                break
+        if disc_cand is None and cands:
+            disc_cand = {**cands[0], "adj_score": round(float(cands[0].get("score", 0.0)), 2), "below_score": True}
     model_side = "CALL" if sd["CALL"]["p_win"] >= sd["PUT"]["p_win"] else "PUT"
     best_ev_side = str(R.get("best", model_side))
-    if trend:
+    if discovery and disc_cand is not None:
+        side = str(disc_cand["side"])
+    elif trend:
         side = {"UP": "CALL", "DOWN": "PUT"}.get(str(R.get("regime")), model_side)
     elif mode == "sniper":
         side = best_ev_side
@@ -1943,10 +2200,12 @@ def s1_practice_check(
     same_side_stop = bool(
         str(last_exit_reason or "") in STOP_EXIT_REASONS and (not last_exit_side or str(last_exit_side) == side)
     )
+    base_gap_m = float(P.get("discovery_gap_min", 2.0)) if discovery else float(P["gap_min"])
+    stop_cd_m = float(P.get("discovery_stop_cooldown_min", 5.0)) if discovery else float(P.get("stop_cooldown_min", P["gap_min"]))
     req_gap_m = (
-        max(float(P["gap_min"]), float(P.get("stop_cooldown_min", P["gap_min"])))
+        max(base_gap_m, stop_cd_m)
         if same_side_stop
-        else float(P["gap_min"])
+        else base_gap_m
     )
     fresh_bar_ok = not (same_side_stop and last_exit_bar and str(R.get("bar") or "") == str(last_exit_bar))
     spacing_ok = (gap is None or gap >= req_gap_m) and fresh_bar_ok
@@ -1958,6 +2217,38 @@ def s1_practice_check(
         spacing_detail = f"{gap:.1f}m since {side} stop-out (need {req_gap_m:.0f}m cooldown)"
     else:
         spacing_detail = f"{gap:.0f} min since last"
+    if discovery:
+        ev_d = float(sd[side].get("ev_live", sd[side]["ev"]))
+        has_valid_strat = bool(disc_cand is not None and not disc_cand.get("below_score"))
+        st_lbl = str(disc_cand["strategy"]) if disc_cand is not None else "none"
+        sc_lbl = float(disc_cand.get("adj_score", 0.0)) if disc_cand is not None else 0.0
+        min_sc = float(P.get("discovery_min_score", 0.75))
+        d_checks: List[Dict[str, Any]] = [
+            {"name": "time", "ok": first_min <= tmin <= last_min, "detail": "9:20 AM - 3:10 PM"},
+            {
+                "name": "strategy setup",
+                "ok": has_valid_strat,
+                "detail": f"{st_lbl} -> {side} (score {sc_lbl:+.2f} vs {min_sc:+.2f})"
+                if disc_cand is not None
+                else "no 8-playbook setup triggered on this bar",
+            },
+            {
+                "name": "quote sanity",
+                "ok": ev_d > -5.0,
+                "detail": f"live EV {ev_d:+.2f} pts, win {sd[side]['p_win'] * 100:.0f}%",
+            },
+            {"name": "spacing", "ok": spacing_ok, "detail": spacing_detail},
+        ]
+        return {
+            "ok": all(c["ok"] for c in d_checks),
+            "side": side,
+            "strategy": st_lbl if has_valid_strat else None,
+            "strategy_setup": disc_cand.get("setup") if (disc_cand and has_valid_strat) else None,
+            "time": R["bar"],
+            "mode": mode,
+            "checks": d_checks,
+        }
+
     checks: List[Dict[str, Any]] = [
         {"name": "time", "ok": first_min <= tmin <= last_min, "detail": "9:20 AM - 3:10 PM"},
         {
@@ -1968,6 +2259,19 @@ def s1_practice_check(
     ]
     if R.get("both_blocked") or sd[side].get("blocked_wrong_way"):
         checks.append({"name": "wrong-way guard", "ok": False, "detail": f"{side} blocked against trend/VWAP structure"})
+    if sd[side].get("blocked_structure"):
+        checks.append({
+            "name": "entry structure",
+            "ok": False,
+            "detail": str(sd[side].get("structure_reason") or f"{side} blocked by entry structure"),
+        })
+    ev_side = float(sd[side].get("ev_live", sd[side]["ev"]))
+    if trend and ev_side <= -5.0:
+        checks.append({
+            "name": "quote sanity",
+            "ok": False,
+            "detail": f"{side} EV {ev_side:+.1f} pts indicates extreme cost/IV distortion",
+        })
     if trend:
         checks += [
             {
@@ -1983,15 +2287,15 @@ def s1_practice_check(
                 "name": "expected profit",
                 "ok": True,
                 "info": True,
-                "detail": f"{sd[side]['ev']:+.1f} pts, win {sd[side]['p_win'] * 100:.0f}% (shown, not a filter)",
+                "detail": f"{ev_side:+.1f} pts, win {sd[side]['p_win'] * 100:.0f}% (shown, not a filter)",
             },
         ]
     elif mode == "sniper":
         checks += [
             {
                 "name": "positive EV",
-                "ok": float(sd[side]["ev"]) >= 0.0,
-                "detail": f"{sd[side]['ev']:+.2f} pts after costs (needs +0.00)",
+                "ok": ev_side >= 0.0,
+                "detail": f"{ev_side:+.2f} pts after costs (needs +0.00)",
             },
             {"name": "confirmation", "ok": conf_ok, "detail": conf_txt},
             {"name": "spacing", "ok": spacing_ok, "detail": spacing_detail},
@@ -2000,8 +2304,8 @@ def s1_practice_check(
         checks += [
             {
                 "name": "expected profit",
-                "ok": float(sd[side]["ev"]) >= float(P["min_ev"]),
-                "detail": f"{sd[side]['ev']:+.1f} pts (needs {P['min_ev']:+.1f})",
+                "ok": ev_side >= float(P["min_ev"]),
+                "detail": f"{ev_side:+.1f} pts (needs {P['min_ev']:+.1f})",
             },
             {
                 "name": "clear lean",
@@ -2180,6 +2484,10 @@ def build_scalp_today_report(t: pd.DataFrame, account: Dict[str, Any], day: date
             entry_time=k["entry_time"].astype(str).str[11:16],
             exit_time=k["exit_time"].astype(str).str[11:16],
         )
+        last_cols = ["side", "entry_time", "exit_time", "reason", "lots", "option_pts", "rs", "balance"]
+        if "trigger" in rows.columns:
+            rows = rows.assign(trigger=rows["trigger"].fillna("").astype(str))
+            last_cols.append("trigger")
         out[kind] = {
             "trades": int(len(k)),
             "wins": int((k["rs"] > 0).sum()),
@@ -2205,7 +2513,7 @@ def build_scalp_today_report(t: pd.DataFrame, account: Dict[str, Any], day: date
                     0,
                 ),
             },
-            "last": rows.iloc[::-1][["side", "entry_time", "exit_time", "reason", "lots", "option_pts", "rs", "balance"]]
+            "last": rows.iloc[::-1][last_cols]
             .head(15)
             .to_dict("records"),
         }

@@ -524,7 +524,12 @@ class _BotOpsMixin:
         def _self_watchdog():
             warned = False
             while not STOP_REQUESTED.wait(15.0):
-                lag = time.time() - getattr(self, "_last_beat_t", time.time())
+                now_w = time.time()
+                scan_t = float(getattr(self, "_scan_active_ts", 0.0))
+                if scan_t > 0.0 and (now_w - scan_t) < 180.0:
+                    self._last_beat_t = now_w
+                    self._write_heartbeat("scanning")
+                lag = now_w - getattr(self, "_last_beat_t", now_w)
                 # Point 23: Alert on phone via Telegram if heartbeat hasn't updated for 60s during market hours
                 if self.market_open_now() and lag > 60.0 and not warned:
                     warned = True
@@ -563,7 +568,13 @@ class _BotOpsMixin:
                         if self.trading_day():
                             self.feed._cache.clear()
                             self.scan_started = now        # window checks use THIS time
-                            self.try_entries()
+                            self._scan_active_ts = time.time()
+                            try:
+                                self.try_entries()
+                            finally:
+                                self._scan_active_ts = 0.0
+                                self._last_beat_t = time.time()
+                                self._write_heartbeat("running")
                 if now.time() >= dtime(15, 31) and self.eod_day != now.date() and now.weekday() < 5 \
                         and (self._holidays is None or now.date() not in self._holidays):
                     self.end_of_day()

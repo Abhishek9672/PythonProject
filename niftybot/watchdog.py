@@ -148,6 +148,8 @@ def handle_bot_watchdog_tick(
     def _try_respawn(reason_tag: str) -> Tuple[Any, bool]:
         recent = [t for t in _BOT_WATCH_STATE["restarts"] if 0.0 <= (now_ep - t) <= BOT_RESTART_WINDOW_S]
         _BOT_WATCH_STATE["restarts"] = recent
+        if _BOT_WATCH_STATE["halted"] and not _cfg.IS_LIVE and not _cfg.is_test_runner() and len(recent) == 0:
+            _BOT_WATCH_STATE["halted"] = False
         if _BOT_WATCH_STATE["halted"] or len(recent) >= BOT_MAX_RESTARTS:
             if not _BOT_WATCH_STATE["halted"]:
                 _BOT_WATCH_STATE["halted"] = True
@@ -262,8 +264,23 @@ def handle_bot_watchdog_tick(
                     if halted_now:
                         action = "halted_restart_limit"
                     elif new_proc is not None:
-                        d_mod._dash_set(bot_owner=f"isolated subprocess (pid {new_proc.pid}, respawned after hang)")
+                        d_mod._dash_set(bot_owner=f"isolated subprocess (pid {new_proc.pid}, respawned after hang)", stale=False)
                         action = "respawned_hung"
+                elif (
+                    new_proc is None
+                    and mode == "PAPER"
+                    and not _cfg.IS_LIVE
+                    and not _cfg.is_test_runner()
+                    and not STOP_REQUESTED.is_set()
+                    and not _bot_lock_held(live=False)
+                ):
+                    recent_chk = [t for t in _BOT_WATCH_STATE["restarts"] if 0.0 <= (now_ep - t) <= BOT_RESTART_WINDOW_S]
+                    if len(recent_chk) == 0:
+                        resp, halted_now = _try_respawn("auto_recover_stopped_paper_bot")
+                        new_proc = resp
+                        if not halted_now and new_proc is not None:
+                            d_mod._dash_set(bot_owner=f"isolated subprocess (pid {new_proc.pid}, auto-recovered)", stale=False)
+                            action = "auto_recovered_paper"
     return {"action": action, "proc": new_proc}
 
 

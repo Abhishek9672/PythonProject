@@ -420,8 +420,13 @@ class TestScalpAccount(Base):
         self.assertLessEqual(z["risk_rs"], 1500)
         z = b.s1_size(12.0, 2.0, 60.0)                     # cheap premium: 1.5% risk budget becomes the limit
         self.assertEqual(z["lots"], min(1500 // ((0.5 * 12 + 2) * 65), 25000 // (60 * 65)))
-        z = b.s1_size(50.0, 2.25, 210.0)                   # 1 lot would lose more than 1.5%
+        z = b.s1_size(50.0, 2.25, 210.0)                   # 1 lot would lose more than 1.5% on 1m
         self.assertEqual((z["lots"], z["skip"]), (0, "stop too wide for the risk limit"))
+        z5 = b.s1_size(57.4, 1.30, 200.0, tf_min=5)        # 5m scalp (2.0x ATR ~57.4p) fits 2.5% / Rs 2,500 5m cap
+        self.assertEqual((z5["lots"], z5["by_risk"], z5["by_premium"]), (1, 1, 1))
+        self.assertLessEqual(z5["risk_rs"], 2500)
+        z5_wide = b.s1_size(100.0, 2.0, 200.0, tf_min=5)   # extreme 100p stop still rejected on 5m
+        self.assertEqual((z5_wide["lots"], z5_wide["skip"]), (0, "stop too wide for the risk limit"))
 
     def test_skip_too_big_and_rupee_pnl(self):
         P = b.ScalpPaper()

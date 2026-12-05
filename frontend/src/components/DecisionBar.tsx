@@ -79,7 +79,10 @@ export function DecisionBar({ D, R, C, P, M, edgeProven, gates }: DecisionBarPro
   return (
     <section className={`decision-bar ${stateCls}`} data-testid="decision-bar">
       <div className="decision-left">
-        <div className={`decision-pill ${stateCls}`}>{rawSig}</div>
+        <div className={`decision-pill ${stateCls}`}>
+          <span className="decision-pill-sub">ACTION</span>
+          <span>{rawSig}</span>
+        </div>
         <div className="decision-copy">
           <div className="decision-reason">
             {plainReason}
@@ -90,7 +93,7 @@ export function DecisionBar({ D, R, C, P, M, edgeProven, gates }: DecisionBarPro
             )}
           </div>
           <div className="decision-trigger">
-            <strong>What changes it:</strong> {triggerText}
+            <span className="trigger-kicker">What changes it:</span> {triggerText}
           </div>
         </div>
       </div>
@@ -99,6 +102,14 @@ export function DecisionBar({ D, R, C, P, M, edgeProven, gates }: DecisionBarPro
         <div className="decision-conf tabular" title="Calibrated win probability of the active setup on out-of-sample history">
           <span className="decision-conf-lbl">Setup Win Chance ({bestSide})</span>
           <span className="decision-conf-val">{activeR.conviction}%</span>
+          <div className="decision-conf-bar">
+            <div
+              style={{
+                width: `${Math.min(100, Math.max(8, activeR.conviction || 0))}%`,
+                background: bestSide === "CALL" ? "var(--up)" : "var(--down)",
+              }}
+            />
+          </div>
         </div>
       )}
     </section>

@@ -520,3 +520,125 @@ class TestWave7LiveSafetyAndSpecHash(Base):
         bm_res = b.s1_benchmark_timeframes(one_min(45, seed=9, mom=0.35), timeframes=(5,), cost=2.0, rules=SMALL)
         self.assertEqual(bm_res["rows"][0]["tf"], "5m")
         self.assertTrue(b.S1_TF_BENCHMARK_FILE.exists())
+
+    def test_angel_three_way_execution_mode_and_practice_live_mirror(self) -> None:
+        from niftybot.angel_mode import get_angel_execution_status, switch_execution_mode
+
+        class _MockAngelLiveBroker:
+            live = True
+
+            def __init__(self) -> None:
+                self.events: List[str] = []
+                self.sl_status = "trigger pending"
+
+            def nfo_intraday_positions(self) -> List[Dict[str, Any]]:
+                return []
+
+            def open_nfo_sl_orders(self) -> List[Dict[str, Any]]:
+                return []
+
+            def place_option_entry(self, **kw: Any) -> Dict[str, Any]:
+                otype = "LIMIT" if kw.get("limit_price") else "MARKET"
+                self.events.append(f"BUY:{otype}:{kw['qty']}:{kw.get('product', 'INTRADAY')}")
+                self._last_qty = int(kw["qty"])
+                return {"order_id": "BUY-1", "qty": kw["qty"], "product": kw.get("product", "INTRADAY")}
+
+            def place_option_sl_limit(self, **kw: Any) -> Dict[str, Any]:
+                spec = b.build_option_sl_limit_order(
+                    kw["entry_premium"], kw["qty"], max_loss_rs=kw.get("max_loss_rs", 2000.0),
+                    stop_premium=kw.get("stop_premium"), current_option_ltp=kw.get("current_option_ltp"),
+                )
+                self.events.append(f"PLACE_SL:{kw['qty']}:{spec['trigger_price']:.2f}")
+                return {**spec, "order_id": "SL-1"}
+
+            def modify_option_sl_limit(self, **kw: Any) -> Dict[str, Any]:
+                return {"order_id": kw["order_id"], "trigger_price": 115.0, "limit_price": 111.55}
+
+            def cancel_option_sl_limit(self, order_id: str) -> Dict[str, Any]:
+                self.events.append(f"CANCEL_SL:{order_id}")
+                self.sl_status = "cancelled"
+                return {"order_id": order_id, "cancelled": True}
+
+            def place_option_exit(self, **kw: Any) -> Dict[str, Any]:
+                otype = "LIMIT" if kw.get("limit_price") else "MARKET"
+                self.events.append(f"SELL:{otype}:{kw['qty']}:{kw.get('product', 'INTRADAY')}")
+                return {"order_id": "SELL-1", "qty": kw["qty"], "product": kw.get("product", "INTRADAY")}
+
+            def nfo_order_status(self, order_id: str) -> Dict[str, Any]:
+                qty = getattr(self, "_last_qty", 130)
+                if order_id == "BUY-1":
+                    return {"order_id": order_id, "status": "complete", "filled_qty": qty, "avg_price": 120.0}
+                if order_id == "SELL-1":
+                    return {"order_id": order_id, "status": "complete", "filled_qty": qty, "avg_price": 134.0}
+                return {"order_id": order_id, "status": self.sl_status, "filled_qty": 0, "avg_price": 0.0}
+
+        fb = _MockAngelLiveBroker()
+        eng_sw = b.ScalpEngine(types.SimpleNamespace(intraday=lambda *a, **k: None), enforce_prod=False)
+        t0 = dt.datetime(2026, 11, 26, 10, 15, 0, tzinfo=IST)
+        R_prac = {
+            "bar": "10:15", "price": 25000.0, "atr_pts": 15.0, "best": "CALL", "regime": "UP",
+            "cost_pts": 1.2, "delta": 0.5, "signal": "BUY CALL", "ev_best": 1.8, "tf_min": 5,
+            "setup": {"hold": 15, "target_pts": 30.0, "stop_pts": 15.0, "target_opt": 14.0},
+            "sides": {"CALL": {"ev": 1.8, "p_win": 0.62}, "PUT": {"ev": -1.5, "p_win": 0.35}},
+        }
+
+        # 1) Switch to Shadow: practice OFF, shadow_only True -> zero orders
+        code_sh, res_sh = switch_execution_mode("shadow", eng_sw, b.S1_PRACTICE)
+        self.assertEqual(code_sh, 200)
+        self.assertEqual(res_sh["execution"]["mode"], "shadow")
+        self.assertFalse(b.S1_PRACTICE["on"])
+        self.assertFalse(eng_sw.try_practice(R_prac, t0)["ok"])
+        self.assertIsNone(eng_sw.paper.open(R_prac, t0, premium=120.0, kind="signal", side="CALL"))
+
+        # 2) Switch to Paper: practice ON, simulated only
+        code_pp, res_pp = switch_execution_mode("paper", eng_sw, b.S1_PRACTICE)
+        self.assertEqual(code_pp, 200)
+        self.assertEqual(res_pp["execution"]["mode"], "paper")
+        self.assertTrue(b.S1_PRACTICE["on"])
+        self.assertIsNone(eng_sw.paper.live_adapter)
+        self.assertIsNone(eng_sw.practice.live_adapter)
+
+        # 3) Switch to Angel Live without confirm_live -> 428 guard; with confirm_live=True -> 200 live armed
+        code_428, _ = switch_execution_mode("angel_live", eng_sw, b.S1_PRACTICE, confirm_live=False)
+        self.assertEqual(code_428, 428)
+
+        def _mk_adapter() -> Any:
+            return b.LiveScalpProtectionAdapter(
+                broker=fb,
+                contract_resolver=lambda _p: {"tradingsymbol": "NIFTY03DEC2625000CE", "token": "77001", "lot_size": 65},
+                auth_check_fn=lambda: None,
+                pilot_max_lots=2,
+            )
+
+        code_lv, res_lv = switch_execution_mode(
+            "angel_live", eng_sw, b.S1_PRACTICE, live_lots=2,
+            mirror_practice=True, confirm_live=True, adapter_factory=_mk_adapter,
+        )
+        self.assertEqual(code_lv, 200)
+        self.assertEqual(res_lv["execution"]["mode"], "angel_live")
+        self.assertEqual(res_lv["execution"]["live_lots"], 2)
+        self.assertIsNotNone(eng_sw.paper.live_adapter)
+        self.assertIsNotNone(eng_sw.practice.live_adapter)
+        self.assertEqual(get_angel_execution_status(eng_sw)["mode"], "angel_live")
+
+        # Practice discovery trade mirrors real Angel One BUY + STOPLOSS_LIMIT capped at 2 lots (130 qty)
+        fb.events.clear()
+        b.S1_PRACTICE["paper_lots"] = 5
+        opened_pr = eng_sw.practice.open(R_prac, t0, premium=120.0, kind="practice", side="CALL")
+        self.assertIsNotNone(opened_pr)
+        self.assertEqual(opened_pr["lots"], 2)
+        self.assertTrue(opened_pr.get("live_opened"))
+        self.assertTrue(any(e.startswith("BUY:") and ":130:INTRADAY" in e for e in fb.events))
+        self.assertTrue(any(e.startswith("PLACE_SL:130:") for e in fb.events))
+
+        # Guard: block switching back to Paper while an Angel One live position is still open
+        code_blk, _ = switch_execution_mode("paper", eng_sw, b.S1_PRACTICE)
+        self.assertEqual(code_blk, 409)
+
+        # Flatten live practice trade -> SELL + cancel SL -> switch back to Paper cleanly
+        closed_pr = eng_sw.practice.close_now(25025.0, t0 + dt.timedelta(minutes=2))
+        self.assertIsNotNone(closed_pr)
+        self.assertTrue(any(e.startswith("SELL:") for e in fb.events))
+        code_back, res_back = switch_execution_mode("paper", eng_sw, b.S1_PRACTICE)
+        self.assertEqual(code_back, 200)
+        self.assertEqual(res_back["execution"]["mode"], "paper")

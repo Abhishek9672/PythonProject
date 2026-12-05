@@ -1,5 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { AngelModeSwitch } from "./components/AngelModeSwitch";
 import { ContextFilterCard } from "./components/ContextFilterCard";
 import { RiskStrip } from "./components/RiskStrip";
 import { ScalpTicket } from "./components/ScalpTicket";
@@ -596,5 +597,45 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
     expect(quantHtml).toContain("Anecdotal on 18 trades");
     expect(quantHtml).toContain("treat EV curve as anecdotal");
     expect(quantHtml).toContain("2.01");
+  });
+
+  it("renders AngelModeSwitch 3-way Shadow, Paper, and Angel One Real header control", () => {
+    const paperHtml = renderToStaticMarkup(
+      <AngelModeSwitch
+        execStatus={{
+          mode: "paper",
+          live_lots: 1,
+          mirror_practice: true,
+          configured: false,
+          angel_verified: false,
+        }}
+        isLiveBackend={false}
+        paperLots={5}
+        token="csrf-test"
+        onUpdated={() => {}}
+      />,
+    );
+    expect(paperHtml).toContain("Shadow");
+    expect(paperHtml).toContain("Paper (5L)");
+    expect(paperHtml).toContain("Angel One Real");
+
+    const liveHtml = renderToStaticMarkup(
+      <AngelModeSwitch
+        execStatus={{
+          mode: "angel_live",
+          live_lots: 2,
+          mirror_practice: true,
+          configured: true,
+          angel_verified: true,
+          client_code_masked: "AA***12",
+          available_cash_rs: 185000,
+        }}
+        isLiveBackend={true}
+        paperLots={5}
+        token="csrf-test"
+        onUpdated={() => {}}
+      />,
+    );
+    expect(liveHtml).toContain("Angel One LIVE (2L)");
   });
 });

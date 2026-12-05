@@ -130,19 +130,22 @@ class DataFeed:
         return out
 
     _eq_nse_cache: dict = {}
+    _eq_nse_fail_until: dict = {}
+    _eq_yf_cache: dict = {}
     _yahoo_delay_warned: set = set()
 
     def realtime_equity_price(self, name: str) -> float:
         """Equity quote preferring injected quote_fn, fresh LIVE_PRICES, or direct live NSE /api/quote-equity,
-        before falling back to Yahoo Finance."""
+        before falling back to Yahoo Finance (with negative-cache backoff on NSE 403/timeouts)."""
         if self.quote_fn is not None:
             return float(self.quote_fn(name))
         lp = LIVE_PRICES.get(f"{name}.NS") or LIVE_PRICES.get(name)
         if lp and time.time() - lp[1] <= LIVE_MAX_AGE:
             return float(lp[0])
-        if self.nse_equities:
+        now_t = time.time()
+        if self.nse_equities and now_t >= float(self._eq_nse_fail_until.get(name, 0.0)):
             hit = self._eq_nse_cache.get(name)
-            if hit and time.time() - hit[1] <= 3.0:
+            if hit and now_t - hit[1] <= 5.0:
                 return float(hit[0])
             try:
                 from urllib.parse import quote
@@ -150,15 +153,24 @@ class DataFeed:
                 px = float(((js or {}).get("priceInfo") or {}).get("lastPrice") or 0)
                 if px > 0:
                     self._eq_nse_cache[name] = (px, time.time())
+                    self._eq_nse_fail_until.pop(name, None)
                     return px
+                self._eq_nse_fail_until[name] = time.time() + 300.0
             except Exception as e:
-                log.warning("Live NSE quote for %s unavailable (%s) - falling back to potentially delayed Yahoo quote",
+                self._eq_nse_fail_until[name] = time.time() + 300.0
+                log.warning("Live NSE quote for %s unavailable (%s) - backing off 5m & using Yahoo quote",
                             name, e)
             if name not in self._yahoo_delay_warned:
                 self._yahoo_delay_warned.add(name)
                 log.warning("Paper quote for %s using Yahoo Finance fallback (can be up to 15 min delayed)", name)
+        yf_hit = self._eq_yf_cache.get(name)
+        if yf_hit and time.time() - yf_hit[1] <= 15.0:
+            return float(yf_hit[0])
         fi = self.yf.Ticker(f"{name}.NS").fast_info
-        return float(fi["last_price"])
+        px_yf = float(fi["last_price"])
+        if px_yf > 0:
+            self._eq_yf_cache[name] = (px_yf, time.time())
+        return px_yf
 
     def last_price(self, name: str) -> float:
         return self.realtime_equity_price(name)
@@ -168,18 +180,30 @@ class DataFeed:
         return float((df["Close"].iloc[-1] / df["Close"].iloc[-2] - 1) * 100)
 
     _intra: dict = {}
+    _intra_fail_until: dict = {}
 
     def intraday(self, symbol: str, interval: str = "15m", period: str = "5d") -> pd.DataFrame:
-        """Intraday candles in IST (cached 60 s)."""
+        """Intraday candles in IST (cached 60 s; negative-cached 5m for unavailable non-NSE global tickers)."""
         key = (symbol, interval)
+        now_t = time.time()
         hit = self._intra.get(key)
-        if hit and time.time() - hit[0] < 60:
+        if hit and now_t - hit[0] < 60:
             return hit[1]
+        is_core_india = symbol.startswith("^NSE") or symbol.startswith("^INDIA") or symbol.endswith(".NS")
+        fail_until = float(self._intra_fail_until.get(key, 0.0))
+        if not is_core_india and now_t < fail_until:
+            raise RuntimeError(f"No intraday data for {symbol} (cached backoff)")
         try:
-            df = self._retry(self.yf.Ticker(symbol).history, period=period, interval=interval, auto_adjust=True)
+            if is_core_india:
+                df = self._retry(self.yf.Ticker(symbol).history, period=period, interval=interval, auto_adjust=True)
+            else:
+                df = self.yf.Ticker(symbol).history(period=period, interval=interval, auto_adjust=True)
             if df.empty:
                 raise RuntimeError(f"No intraday data for {symbol}")
+            self._intra_fail_until.pop(key, None)
         except Exception as e:
+            if not is_core_india:
+                self._intra_fail_until[key] = time.time() + 300.0
             self.mark(f"Yahoo {interval} {symbol}", False, err=e)
             raise
         idx = df.index if df.index.tz is not None else df.index.tz_localize("UTC")
@@ -200,29 +224,54 @@ class DataFeed:
                 return float(lp[0])
             raise
 
-    # ---- NSE website (free, but NSE sometimes blocks scripts) --------------
+    # ---- NSE website (uses curl_cffi Chrome TLS to pass Akamai Bot Manager on macOS LibreSSL) --
     UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-          "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+          "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
     _nse = None
     _nse_t = 0.0
+    _nse_lock = __import__("threading").Lock()
+
+    @classmethod
+    def _new_nse_session(cls):
+        try:
+            from curl_cffi import requests as creq
+        except ImportError:
+            creq = None
+        if creq is not None:
+            s = creq.Session(impersonate="chrome")
+            s.get("https://www.nseindia.com/option-chain", timeout=10)
+            return s
+        import requests
+
+        s = requests.Session()
+        s.headers.update({
+            "User-Agent": cls.UA,
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": "https://www.nseindia.com/option-chain",
+        })
+        s.get("https://www.nseindia.com/option-chain", timeout=10)
+        return s
 
     def nse_json(self, path: str):
-        import requests
         err = None
-        for _ in range(2):
-            if self._nse is None or time.time() - self._nse_t > 300:
-                s = requests.Session()
-                s.headers.update({"User-Agent": self.UA, "Accept": "application/json, text/plain, */*",
-                                  "Accept-Language": "en-US,en;q=0.9",
-                                  "Referer": "https://www.nseindia.com/option-chain"})
-                s.get("https://www.nseindia.com", timeout=10)
-                self._nse, self._nse_t = s, time.time()
+        for attempt in range(2):
+            with DataFeed._nse_lock:
+                if DataFeed._nse is None or time.time() - DataFeed._nse_t > 240:
+                    DataFeed._nse = self._new_nse_session()
+                    DataFeed._nse_t = time.time()
+                sess = DataFeed._nse
             try:
-                r = self._nse.get("https://www.nseindia.com" + path, timeout=10)
+                r = sess.get("https://www.nseindia.com" + path, timeout=10)
                 r.raise_for_status()
                 return r.json()
             except Exception as e:
-                err, self._nse = e, None
+                err = e
+                with DataFeed._nse_lock:
+                    if DataFeed._nse is sess:
+                        DataFeed._nse = None
+                if attempt == 0:
+                    time.sleep(0.4)
         raise err
 
     def nse_holidays(self) -> set[date] | None:
@@ -340,22 +389,25 @@ class DataFeed:
         if self._oc is not None and time.time() - self._oc_t < 60:
             return self._oc
         recs = None
+        v3_err = None
         try:
-            j = self.nse_json("/api/option-chain-indices?symbol=NIFTY")
-            recs = j.get("records", {}).get("data") or None
+            info = self.nse_json("/api/option-chain-contract-info?symbol=NIFTY")
+            recs = []
+            for e in (info or {}).get("expiryDates", [])[:3]:
+                j = self.nse_json(f"/api/option-chain-v3?type=Indices&symbol=NIFTY&expiry={e}")
+                recs += (j or {}).get("records", {}).get("data") or []
         except Exception as e:
-            log.warning("Legacy NSE option-chain endpoint failed (%s) - trying v3", e)
-        if not recs:  # newer NSE endpoint needs an expiry
+            v3_err = e
+        if not recs and (v3_err is None or "403" not in str(v3_err)):
             try:
-                info = self.nse_json("/api/option-chain-contract-info?symbol=NIFTY")
-                recs = []
-                for e in info.get("expiryDates", [])[:3]:
-                    j = self.nse_json(f"/api/option-chain-v3?type=Indices&symbol=NIFTY&expiry={e}")
-                    recs += j.get("records", {}).get("data") or []
+                j = self.nse_json("/api/option-chain-indices?symbol=NIFTY")
+                recs = (j or {}).get("records", {}).get("data") or None
             except Exception as e:
-                log.warning("NSE option chain unavailable (%s) - using estimates", e)
-                self.mark("NSE option chain", False, err=e)
-                return None
+                v3_err = v3_err or e
+        if not recs:
+            log.warning("NSE option chain unavailable (%s) - using estimates", v3_err or "empty")
+            self.mark("NSE option chain", False, err=v3_err or "empty")
+            return None
         rows = []
         for d in recs:
             exp_s = d.get("expiryDate") or d.get("expiryDates")

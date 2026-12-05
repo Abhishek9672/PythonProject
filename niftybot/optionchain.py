@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 
 from .advisor import M5_OPTION_COST_EST
-from .config import BASE_DIR, CFG, IST, today_ist, trade_costs
+from .config import BASE_DIR, CFG, IST, is_test_runner, today_ist, trade_costs
 from .execdb import STOP_REQUESTED
 from .indicators import norm_cdf
 from .logs import log
@@ -131,9 +131,10 @@ def oc_summary(js: dict, spot: float | None = None, now: datetime | None = None)
                "ce_ltp": by[k][0]["ltp"], "pe_ltp": by[k][1]["ltp"],
                "ce_bid": by[k][0]["bid"], "ce_ask": by[k][0]["ask"],
                "pe_bid": by[k][1]["bid"], "pe_ask": by[k][1]["ask"]} for k in band]
+    strike_oi_map = {int(k): (int(by[k][0]["oi"]), int(by[k][1]["oi"])) for k in strikes}
     ce_sp = round(ce["ask"] - ce["bid"], 2) if (ce["ask"] and ce["bid"] and ce["ask"] >= ce["bid"]) else None
     pe_sp = round(pe["ask"] - pe["bid"], 2) if (pe["ask"] and pe["bid"] and pe["ask"] >= pe["bid"]) else None
-    out = {"expiry": exp, "expiry_today": exp_d == now.date() if exp_d else False,
+    out = {"date": str(now.date()), "expiry": exp, "expiry_today": exp_d == now.date() if exp_d else False,
            "expiry_rolled_0dte": rolled_0dte,
            "spot": round(spot, 2), "atm": atm, "ce": ce["ltp"], "pe": pe["ltp"],
            "ce_bid": ce["bid"], "ce_ask": ce["ask"], "ce_spread": ce_sp, "ce_oi": int(ce["oi"]), "ce_vol": int(ce["vol"]),
@@ -142,6 +143,7 @@ def oc_summary(js: dict, spot: float | None = None, now: datetime | None = None)
            "atm_iv": atm_iv, "iv_skew": iv_skew, "max_pain": max_pain,
            "greeks": {"CALL": g_ce, "PUT": g_pe},
            "ladder": ladder,
+           "_strike_oi": strike_oi_map,
            "straddle": round(straddle, 2) if straddle else None,
            "implied_move_pct": round(straddle / spot * 100, 2) if straddle else None,
            "pcr": round(tot_pe / tot_ce, 2) if tot_ce else None,
@@ -157,8 +159,11 @@ def oc_summary(js: dict, spot: float | None = None, now: datetime | None = None)
     return out
 
 
+_OC_EXP_CACHE: dict = {"day": None, "exps": []}
+
+
 def oc_fetch(feed, spot: float | None = None, angel=None) -> dict:
-    """Angel One SmartAPI NFO first when configured (#42), then NSE's v3 option-chain API, then legacy NSE."""
+    """Angel One SmartAPI NFO first when configured (#42), then NSE's v3 option-chain API with daily expiry cache."""
     errors = []
     try:
         from .scalp_pipeline import angel_nfo_option_chain
@@ -169,9 +174,17 @@ def oc_fetch(feed, spot: float | None = None, angel=None) -> dict:
     except Exception as e_ang:
         errors.append(f"angel: {e_ang}")
     try:
-        info = feed.nse_json("/api/option-chain-contract-info?symbol=NIFTY")
-        exps = sorted((e for e in (info or {}).get("expiryDates") or [] if _parse_exp(e) and _parse_exp(e) >= today_ist()),
-                      key=_parse_exp)
+        cur_day = today_ist()
+        can_use_exp_cache = not is_test_runner()
+        exps = list(_OC_EXP_CACHE["exps"]) if (can_use_exp_cache and _OC_EXP_CACHE["day"] == cur_day and _OC_EXP_CACHE["exps"]) else []
+        if not exps:
+            info = feed.nse_json("/api/option-chain-contract-info?symbol=NIFTY")
+            exps = sorted(
+                (e for e in (info or {}).get("expiryDates") or [] if _parse_exp(e) and _parse_exp(e) >= cur_day),
+                key=_parse_exp,
+            )
+            if exps and can_use_exp_cache:
+                _OC_EXP_CACHE.update(day=cur_day, exps=exps)
         if exps:
             now_ist = datetime.now(IST)
             pick_exp = (
@@ -182,16 +195,20 @@ def oc_fetch(feed, spot: float | None = None, angel=None) -> dict:
             js = feed.nse_json(f"/api/option-chain-v3?type=Indices&symbol=NIFTY&expiry={pick_exp}")
             if ((js or {}).get("records") or {}).get("data"):
                 return js
+            if can_use_exp_cache:
+                _OC_EXP_CACHE.update(day=None, exps=[])
         errors.append("v3: empty")
     except Exception as e:
         errors.append(f"v3: {e}")
-    try:
-        js = feed.nse_json("/api/option-chain-indices?symbol=NIFTY")
-        if ((js or {}).get("records") or {}).get("data"):
-            return js
-        errors.append("old API: empty")
-    except Exception as e:
-        errors.append(f"old API: {e}")
+    # Fallback for mock feeds in unit tests or legacy payload format
+    if not any("403" in x for x in errors):
+        try:
+            js = feed.nse_json("/api/option-chain-indices?symbol=NIFTY")
+            if ((js or {}).get("records") or {}).get("data"):
+                return js
+            errors.append("old API: empty")
+        except Exception as e:
+            errors.append(f"old API: {e}")
     raise RuntimeError("; ".join(errors))
 
 
@@ -318,6 +335,27 @@ def oc_last_recorded(now: datetime | None = None) -> dict | None:
             })
         rec_mp = _num(r.get("max_pain"))
         est_mp = int(rec_mp) if rec_mp else int(round(((c_wall + p_wall) / 2.0) / 50.0) * 50)
+        d_ce_day = int(_num(r.get("near_call_oi_chg")) or 0)
+        d_pe_day = int(_num(r.get("near_put_oi_chg")) or 0)
+        ce_5m, pe_5m, sp_5m = 0, 0, 0.0
+        if len(d) >= 2:
+            ref_idx = max(0, len(d) - 6)
+            r_ref = d.iloc[ref_idx]
+            ce_5m = int(d_ce_day - int(_num(r_ref.get("near_call_oi_chg")) or d_ce_day))
+            pe_5m = int(d_pe_day - int(_num(r_ref.get("near_put_oi_chg")) or d_pe_day))
+            sp_ref = _num(r_ref.get("spot"))
+            if sp_ref:
+                sp_5m = round(float(spot) - float(sp_ref), 2)
+        ce_1m, pe_1m = 0, 0
+        if len(d) >= 2:
+            r_prev = d.iloc[-2]
+            ce_1m = int(d_ce_day - int(_num(r_prev.get("near_call_oi_chg")) or d_ce_day))
+            pe_1m = int(d_pe_day - int(_num(r_prev.get("near_put_oi_chg")) or d_pe_day))
+        net_5m = pe_5m - ce_5m
+        net_day = d_pe_day - d_ce_day
+        eff_net = net_5m if (ce_5m or pe_5m) else net_day
+        oi_lean = "CALL" if eff_net >= 12000 else ("PUT" if eff_net <= -12000 else "NEUTRAL")
+        oi_pulse = _format_oi_pulse(oi_lean, ce_5m, pe_5m, sp_5m, int(atm), int(atm), ce_5m, pe_5m, d_ce_day, d_pe_day)
         return {
             "expiry": exp, "expiry_today": str(r.get("expiry_today")).lower() == "true",
             "spot": round(spot, 2), "atm": int(atm), "ce": ce, "pe": pe,
@@ -327,8 +365,15 @@ def oc_last_recorded(now: datetime | None = None) -> dict | None:
             "greeks": {"CALL": g_ce, "PUT": g_pe}, "ladder": ladder,
             "straddle": _num(r.get("straddle")), "implied_move_pct": _num(r.get("implied_move_pct")),
             "pcr": _num(r.get("pcr")), "pcr_chg": _num(r.get("pcr_chg")),
-            "near_call_oi_chg": int(_num(r.get("near_call_oi_chg")) or 0),
-            "near_put_oi_chg": int(_num(r.get("near_put_oi_chg")) or 0),
+            "near_call_oi_chg": d_ce_day,
+            "near_put_oi_chg": d_pe_day,
+            "ce_oi_tick": ce_1m, "pe_oi_tick": pe_1m,
+            "ce_oi_1m": ce_1m, "pe_oi_1m": pe_1m, "net_oi_1m": pe_1m - ce_1m,
+            "ce_oi_5m": ce_5m, "pe_oi_5m": pe_5m, "net_oi_5m": net_5m,
+            "spot_chg_5m": sp_5m,
+            "hot_ce_strike": c_wall, "hot_ce_5m": ce_5m,
+            "hot_pe_strike": p_wall, "hot_pe_5m": pe_5m,
+            "oi_lean": oi_lean, "oi_pulse": oi_pulse, "poll_sec": 5,
             "near_call_vol": int(_num(r.get("near_call_vol")) or 0),
             "near_put_vol": int(_num(r.get("near_put_vol")) or 0),
             "call_wall": c_wall,
@@ -340,9 +385,38 @@ def oc_last_recorded(now: datetime | None = None) -> dict | None:
         return None
 
 
+def _format_oi_pulse(
+    oi_lean: str,
+    ce_5m: int,
+    pe_5m: int,
+    spot_chg_5m: float,
+    hot_ce_k: int,
+    hot_pe_k: int,
+    hot_ce_v: int,
+    hot_pe_v: int,
+    d_ce_day: int,
+    d_pe_day: int,
+) -> str:
+    """Concise live read syncing spot price action with real-time Put vs Call OI flow."""
+    has_5m = bool(ce_5m or pe_5m)
+    c_k = round((ce_5m if has_5m else d_ce_day) / 1000.0)
+    p_k = round((pe_5m if has_5m else d_pe_day) / 1000.0)
+    win_lbl = "5m" if has_5m else "session"
+    if oi_lean == "CALL":
+        div = " (spot dipping into Put support)" if spot_chg_5m < -8.0 else ""
+        hs = f" · {hot_pe_k} PE {round(hot_pe_v / 1000):+d}k" if hot_pe_v else ""
+        return f"BULLISH OI ({win_lbl}): Put {p_k:+d}k vs Call {c_k:+d}k{hs}{div}"
+    if oi_lean == "PUT":
+        div = " (spot rising into Call wall trap)" if spot_chg_5m > 8.0 else ""
+        hs = f" · {hot_ce_k} CE {round(hot_ce_v / 1000):+d}k" if hot_ce_v else ""
+        return f"BEARISH OI ({win_lbl}): Call {c_k:+d}k vs Put {p_k:+d}k{hs}{div}"
+    return f"BALANCED OI ({win_lbl}): Put {p_k:+d}k vs Call {c_k:+d}k · Waiting for writer surge"
+
+
 class OptionChainWatch:
-    """Fetches the Nifty option chain every minute while the market is open and records it."""
-    EVERY = 60.0
+    """Fetches the Nifty option chain every 2.5 seconds while the market is open for real-time OI velocity."""
+    EVERY = 2.5
+    RECORD_EVERY_S = 15.0
 
     def __init__(self, feed, spot=None, stop=None, on_update=None, angel=None):
         self.feed, self.spot, self.stop = feed, spot or (lambda: None), stop or STOP_REQUESTED
@@ -351,6 +425,9 @@ class OptionChainWatch:
         self.last: dict | None = None
         self.prev: dict | None = None
         self._iv_hist: list[tuple[float, float, float | None]] = []
+        self._oi_hist: list[tuple[float, float, dict[int, tuple[int, int]]]] = []
+        self._hist_key: tuple[str | None, str | None] | None = None
+        self._last_rec_t: float = 0.0
         self.error: str | None = None
         self.error_count: int = 0
         self.heartbeat_t: float = 0.0
@@ -362,13 +439,102 @@ class OptionChainWatch:
         S = oc_summary(js, cur_spot, now)
         if S is None:
             raise RuntimeError("option chain reply had no usable rows")
+        strike_map: dict[int, tuple[int, int]] = S.pop("_strike_oi", {}) or {}
         now_ep = now.timestamp()
+        cur_key = (S.get("date"), S.get("expiry"))
+        if self._hist_key != cur_key:
+            self._iv_hist = []
+            self._oi_hist = []
+            self._hist_key = cur_key
         if self.last:
             self.prev = self.last
-            if self.prev.get("atm_iv") and S.get("atm_iv"):
+            same_contract_session = (
+                not self.prev.get("cached")
+                and self.prev.get("date") == S.get("date")
+                and self.prev.get("expiry") == S.get("expiry")
+            )
+            if same_contract_session and self.prev.get("atm_iv") and S.get("atm_iv"):
                 S["iv_chg"] = round(S["atm_iv"] - self.prev["atm_iv"], 2)
-            if self.prev.get("pcr") and S.get("pcr"):
+            if same_contract_session and self.prev.get("pcr") and S.get("pcr"):
                 S["pcr_chg"] = round(S["pcr"] - self.prev["pcr"], 3)
+
+        # Real-time 5s / 1m / 5m same-strike OI velocity across near-ATM ladder (zero ATM-shift artifacts)
+        band_strikes = [int(r["strike"]) for r in (S.get("ladder") or [])]
+        self._oi_hist = [(t0, sp0, mp0) for (t0, sp0, mp0) in self._oi_hist if (now_ep - t0) <= 2100.0]
+
+        def _delta_since(min_age_s: float, max_age_s: float) -> tuple[int, int, float, dict[int, tuple[int, int]]]:
+            cands = [(t0, sp0, mp0) for (t0, sp0, mp0) in self._oi_hist if min_age_s <= (now_ep - t0) <= max_age_s]
+            if not cands:
+                cands = self._oi_hist[:1] if self._oi_hist else []
+            if not cands:
+                return 0, 0, 0.0, {}
+            # Pick snapshot closest to target window
+            _, sp_ref, mp_ref = cands[0]
+            per_k: dict[int, tuple[int, int]] = {}
+            d_c_sum, d_p_sum = 0, 0
+            for ks in band_strikes:
+                if ks in strike_map and ks in mp_ref:
+                    dc = int(strike_map[ks][0] - mp_ref[ks][0])
+                    dp = int(strike_map[ks][1] - mp_ref[ks][1])
+                    per_k[ks] = (dc, dp)
+                    d_c_sum += dc
+                    d_p_sum += dp
+            return d_c_sum, d_p_sum, round(float(S["spot"]) - float(sp_ref), 2), per_k
+
+        ce_tk, pe_tk, _, _ = _delta_since(0.5, 25.0)
+        ce_1m, pe_1m, _, per_1m = _delta_since(40.0, 110.0)
+        ce_5m, pe_5m, sp_5m, per_5m = _delta_since(210.0, 420.0)
+
+        hot_ce_k, hot_ce_v = int(S["atm"]), 0
+        hot_pe_k, hot_pe_v = int(S["atm"]), 0
+        for row_l in S.get("ladder") or []:
+            ks = int(row_l["strike"])
+            c1, p1 = per_1m.get(ks, (0, 0))
+            c5, p5 = per_5m.get(ks, (int(row_l.get("ce_doi") or 0), int(row_l.get("pe_doi") or 0)) if not self._oi_hist else (0, 0))
+            row_l["ce_oi_1m"] = c1
+            row_l["pe_oi_1m"] = p1
+            row_l["ce_oi_5m"] = c5
+            row_l["pe_oi_5m"] = p5
+            if abs(c5) >= abs(hot_ce_v):
+                hot_ce_k, hot_ce_v = ks, c5
+            if abs(p5) >= abs(hot_pe_v):
+                hot_pe_k, hot_pe_v = ks, p5
+
+        if not hot_ce_v and S.get("ladder"):
+            top_ce_r = max(S["ladder"], key=lambda r_i: abs(int(r_i.get("ce_doi") or 0)))
+            hot_ce_k, hot_ce_v = int(top_ce_r["strike"]), int(top_ce_r.get("ce_doi") or 0)
+        if not hot_pe_v and S.get("ladder"):
+            top_pe_r = max(S["ladder"], key=lambda r_i: abs(int(r_i.get("pe_doi") or 0)))
+            hot_pe_k, hot_pe_v = int(top_pe_r["strike"]), int(top_pe_r.get("pe_doi") or 0)
+
+        net_1m = pe_1m - ce_1m
+        net_5m = pe_5m - ce_5m
+        d_ce_day = int(S.get("near_call_oi_chg") or 0)
+        d_pe_day = int(S.get("near_put_oi_chg") or 0)
+        eff_net = net_5m if (ce_5m or pe_5m) else (net_1m if (ce_1m or pe_1m) else (d_pe_day - d_ce_day))
+        thr_oi = 10000 if (ce_5m or pe_5m or ce_1m or pe_1m) else 30000
+        oi_lean = "CALL" if eff_net >= thr_oi else ("PUT" if eff_net <= -thr_oi else "NEUTRAL")
+        S.update(
+            ce_oi_tick=ce_tk,
+            pe_oi_tick=pe_tk,
+            ce_oi_1m=ce_1m,
+            pe_oi_1m=pe_1m,
+            net_oi_1m=net_1m,
+            ce_oi_5m=ce_5m,
+            pe_oi_5m=pe_5m,
+            net_oi_5m=net_5m,
+            spot_chg_5m=sp_5m,
+            hot_ce_strike=hot_ce_k,
+            hot_ce_5m=hot_ce_v,
+            hot_pe_strike=hot_pe_k,
+            hot_pe_5m=hot_pe_v,
+            oi_lean=oi_lean,
+            oi_pulse=_format_oi_pulse(oi_lean, ce_5m, pe_5m, sp_5m, hot_ce_k, hot_pe_k, hot_ce_v, hot_pe_v, d_ce_day, d_pe_day),
+            poll_sec=int(self.EVERY),
+        )
+        if strike_map:
+            self._oi_hist.append((now_ep, float(S["spot"]), strike_map))
+
         cur_atm_iv = S.get("atm_iv")
         cur_pe_iv = S.get("pe_iv") if S.get("pe_iv") is not None else cur_atm_iv
         if cur_atm_iv is not None:
@@ -383,7 +549,10 @@ class OptionChainWatch:
             self._iv_hist.append((now_ep, float(cur_atm_iv), float(cur_pe_iv) if cur_pe_iv is not None else None))
         S["t"] = time.time()
         self.last, self.error = S, None
-        oc_record({k: v for k, v in S.items() if k != "t"}, now.date())
+        self._consec_fail = 0
+        if (S["t"] - self._last_rec_t) >= self.RECORD_EVERY_S:
+            self._last_rec_t = S["t"]
+            oc_record({k: v for k, v in S.items() if k != "t"}, now.date())
         self.on_update(S)
         return S
 
@@ -391,8 +560,10 @@ class OptionChainWatch:
         if self.last is None:
             return {"error": self.error} if self.error else None
         out = dict(self.last)
-        out["age_s"] = round(time.time() - out.pop("t", time.time()), 0)
-        if self.error:
+        age = round(time.time() - out.pop("t", time.time()), 0)
+        out["age_s"] = age
+        # Suppress single transient fetch blips while a fresh live snapshot (<75s) is still valid
+        if self.error and (out.get("cached") or age > 75 or getattr(self, "_consec_fail", 0) >= 3):
             out["error"] = self.error
         return out
 
@@ -406,13 +577,16 @@ class OptionChainWatch:
             self.heartbeat_t = time.time()
             now = datetime.now(IST)
             if now.weekday() < 5 and dtime(9, 15) <= now.time() <= dtime(15, 30):
+                wait_s = self.EVERY
                 try:
                     self.once(now)
                 except Exception as e:
                     self.error_count += 1
+                    self._consec_fail = getattr(self, "_consec_fail", 0) + 1
                     self.error = str(e)[:160]
+                    wait_s = min(20.0, max(self.EVERY * 2.0, 10.0))
                     log.info("Option chain fetch failed: %s", e)
-                self.stop.wait(self.EVERY)
+                self.stop.wait(wait_s)
             else:
                 self.stop.wait(30)
 

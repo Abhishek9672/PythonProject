@@ -209,41 +209,42 @@ class ParquetLakehouse:
             return out_r
 
         # Prefer live RAM bars when ScalpEngine / dashboard struct has active session bars
-        if tf_norm in ("1m", "15m") and getattr(nb, "_ACTIVE_SCALP", None) is not None:
-            sc = nb._ACTIVE_SCALP
-            if sc is not None and sc.bars_1m:
-                day_str = sc.bars_1m_date or str(nb.today_ist())
-                if tf_norm == "15m":
-                    return _resample_ram_1m(sc.bars_1m, day_str, 15)
-                out_live: List[Dict[str, Any]] = []
-                for b in sc.bars_1m[-lim:]:
-                    dt_ist = datetime.strptime(f"{day_str} {b['t']}", "%Y-%m-%d %H:%M").replace(tzinfo=_cfg.IST)
-                    ts_chart = int(dt_ist.timestamp()) + 19800
-                    out_live.append({
-                        "time": ts_chart,
-                        "label": str(b["t"]),
-                        "session_date": day_str,
-                        "open": float(b["o"]),
-                        "high": float(b["h"]),
-                        "low": float(b["l"]),
-                        "close": float(b["c"]),
-                        "vwap": float(b["vwap"]) if b.get("vwap") is not None else None,
-                        "ema20": float(b["e20"]) if b.get("e20") is not None else None,
-                        "regime": str(b.get("regime") or "RANGE"),
-                        "day_open": float(b["day_open"]) if b.get("day_open") is not None else None,
-                        "prev_close": float(b["prev_close"]) if b.get("prev_close") is not None else None,
-                    })
-                return out_live
+        sc = getattr(nb, "_ACTIVE_SCALP", None)
+        if tf_norm in ("1m", "5m", "15m") and sc is not None and getattr(sc, "bars_1m", None):
+            day_str = sc.bars_1m_date or str(nb.today_ist())
+            if tf_norm in ("5m", "15m"):
+                return _resample_ram_1m(sc.bars_1m, day_str, 15 if tf_norm == "15m" else 5)
+            out_live: List[Dict[str, Any]] = []
+            for b in sc.bars_1m[-lim:]:
+                dt_ist = datetime.strptime(f"{day_str} {b['t']}", "%Y-%m-%d %H:%M").replace(tzinfo=_cfg.IST)
+                ts_chart = int(dt_ist.timestamp()) + 19800
+                out_live.append({
+                    "time": ts_chart,
+                    "label": str(b["t"]),
+                    "session_date": day_str,
+                    "open": float(b["o"]),
+                    "high": float(b["h"]),
+                    "low": float(b["l"]),
+                    "close": float(b["c"]),
+                    "vwap": float(b["vwap"]) if b.get("vwap") is not None else None,
+                    "ema20": float(b["e20"]) if b.get("e20") is not None else None,
+                    "regime": str(b.get("regime") or "RANGE"),
+                    "day_open": float(b["day_open"]) if b.get("day_open") is not None else None,
+                    "prev_close": float(b["prev_close"]) if b.get("prev_close") is not None else None,
+                })
+            return out_live
 
         if tf_norm == "5m":
             S = (nb._DASH or {}).get("struct")
             today_bars = (S or {}).get("today") or []
             if today_bars:
-                raw_date = str((S or {}).get("date") or "")
-                try:
-                    day_s = datetime.strptime(raw_date, "%a %d %b %Y").strftime("%Y-%m-%d")
-                except ValueError:
-                    day_s = str(nb.today_ist())
+                day_s = getattr(sc, "bars_1m_date", None) or ""
+                if not day_s:
+                    raw_date = str((S or {}).get("date") or "")
+                    try:
+                        day_s = datetime.strptime(raw_date, "%a %d %b %Y").strftime("%Y-%m-%d")
+                    except ValueError:
+                        day_s = str(nb.today_ist())
                 closes = np.array([float(x["c"]) for x in today_bars], dtype=float)
                 highs = np.array([float(x["h"]) for x in today_bars], dtype=float)
                 lows = np.array([float(x["l"]) for x in today_bars], dtype=float)

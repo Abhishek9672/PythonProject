@@ -126,7 +126,6 @@ export function QuantWorkspace({
                   {D.spec_freeze.forward_breakdown.by_exit_reason &&
                     Object.keys(D.spec_freeze.forward_breakdown.by_exit_reason).length > 0 &&
                     ` | Exits: ${Object.entries(D.spec_freeze.forward_breakdown.by_exit_reason)
-                      .slice(0, 3)
                       .map(([k, v]) => `${k}:${v.trades}`)
                       .join(", ")}`}
                 </div>
@@ -198,20 +197,19 @@ export function QuantWorkspace({
                 <div className="sec-title" style={{ marginBottom: 6 }}>
                   EV Threshold Sensitivity (0–2 pts · {isAnecdotal ? `Anecdotal on ${maxCurveTr} trades` : "Unproven until forward trades"})
                 </div>
-                <table className="wrap-table">
-                  <thead>
-                    <tr>
-                      <th>EV ≥</th>
-                      <th className="r">Trades (C/P)</th>
-                      <th className="r">Win %</th>
-                      <th className="r">PF</th>
-                      <th className="r">Avg pts</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {M.report.ev_threshold_curve
-                      .filter((r: any) => [0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0].includes(Number(r.thr)))
-                      .map((r: any) => (
+                <div className="table-scroll">
+                  <table className="wrap-table">
+                    <thead>
+                      <tr>
+                        <th>EV ≥</th>
+                        <th className="r">Trades (C/P)</th>
+                        <th className="r">Win %</th>
+                        <th className="r">PF</th>
+                        <th className="r">Avg pts</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {M.report.ev_threshold_curve.map((r: any) => (
                         <tr key={String(r.thr)}>
                           <td className="mono">{fmtSgn(r.thr, 2)}p</td>
                           <td className="r">
@@ -222,8 +220,9 @@ export function QuantWorkspace({
                           <td className={`r ${pnlCls(r.avg_pts || 0)}`}>{r.avg_pts != null ? `${fmtSgn(r.avg_pts, 2)}p` : "—"}</td>
                         </tr>
                       ))}
-                  </tbody>
-                </table>
+                    </tbody>
+                  </table>
+                </div>
                 {isAnecdotal && (
                   <div className="mut" style={{ fontSize: 11, marginTop: 4 }}>
                     ⚠ Small sample ({maxCurveTr} trades) — treat EV curve as anecdotal until forward trades accumulate.
@@ -252,18 +251,24 @@ export function QuantWorkspace({
           )}
 
           <div style={{ marginTop: 16 }}>
-            <div className="sec-title" style={{ marginBottom: 6 }}>Practice Stream (Research Only · Default Sniper)</div>
+            <div className="sec-title" style={{ marginBottom: 6 }}>Practice Stream (Research Only · Multi-Strategy Lab)</div>
             <div className="seg" style={{ marginBottom: 8, flexWrap: "wrap" }}>
-              {["sniper", "model", "trend", "off"].map((pm) => {
+              {["discovery", "sniper", "model", "trend", "off"].map((pm) => {
                 const active = curPracticeMode === pm;
                 return (
                   <button
                     key={pm}
                     className={active ? "on" : ""}
-                    title={pm === "trend" ? "High-frequency trend stream (−1.65p/tr historical — keep off or use Sniper)" : undefined}
+                    title={
+                      pm === "discovery"
+                        ? "10-14 paper trades/day testing all 8 setups side-by-side to see what works"
+                        : pm === "trend"
+                        ? "High-frequency trend stream (−1.65p/tr historical — keep off or use Discovery/Sniper)"
+                        : undefined
+                    }
                     onClick={() => void scalpAct({ action: "practice_mode", mode: pm }, `Practice: ${pm}`)}
                   >
-                    {pm === "trend" ? "Trend ⚠" : pm.charAt(0).toUpperCase() + pm.slice(1)}
+                    {pm === "discovery" ? "Discovery (10+/d)" : pm === "trend" ? "Trend ⚠" : pm.charAt(0).toUpperCase() + pm.slice(1)}
                   </button>
                 );
               })}
@@ -284,42 +289,46 @@ export function QuantWorkspace({
           <span className="chip mono">{lake?.engine || "duckdb"}</span>
         </div>
         <div className="card-body tabular">
-          <table>
-            <thead>
-              <tr>
-                <th>Parquet Table</th>
-                <th className="r">Rows</th>
-                <th className="r">Size KB</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(lake?.tables || []).map((t) => (
-                <tr key={t.name}>
-                  <td className="mono">{t.parquet_file}</td>
-                  <td className="r">{t.rows.toLocaleString("en-IN")}</td>
-                  <td className="r">{t.size_kb}</td>
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Parquet Table</th>
+                  <th className="r">Rows</th>
+                  <th className="r">Size KB</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {(lake?.tables || []).map((t) => (
+                  <tr key={t.name}>
+                    <td className="mono">{t.parquet_file}</td>
+                    <td className="r">{t.rows.toLocaleString("en-IN")}</td>
+                    <td className="r">{t.size_kb}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
           {(lake?.book_rollup || []).length > 0 && (
             <div style={{ marginTop: 16 }}>
               <div className="sec-title" style={{ marginBottom: 8 }}>SQL Book Rollup (Valid Rows)</div>
-              <table>
-                <thead>
-                  <tr><th>Book</th><th className="r">Trades</th><th className="r">Win %</th><th className="r">Total ₹</th></tr>
-                </thead>
-                <tbody>
-                  {lake?.book_rollup.map((r) => (
-                    <tr key={r.book}>
-                      <td style={{ fontWeight: 600 }}>{r.book}</td>
-                      <td className="r">{r.trades}</td>
-                      <td className="r">{r.win_pct}%</td>
-                      <td className={`r ${pnlCls(r.total_rs)}`} style={{ fontWeight: 700 }}>{fmtRs(r.total_rs)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <div className="table-scroll">
+                <table>
+                  <thead>
+                    <tr><th>Book</th><th className="r">Trades</th><th className="r">Win %</th><th className="r">Total ₹</th></tr>
+                  </thead>
+                  <tbody>
+                    {lake?.book_rollup.map((r) => (
+                      <tr key={r.book}>
+                        <td style={{ fontWeight: 600 }}>{r.book}</td>
+                        <td className="r">{r.trades}</td>
+                        <td className="r">{r.win_pct}%</td>
+                        <td className={`r ${pnlCls(r.total_rs)}`} style={{ fontWeight: 700 }}>{fmtRs(r.total_rs)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
         </div>

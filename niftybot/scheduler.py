@@ -35,13 +35,13 @@ class TradingScheduler:
     ) -> None:
         self.scheduler.add_job(
             step_fn,
-            trigger=IntervalTrigger(seconds=2.5, timezone=_cfg.IST),
+            trigger=IntervalTrigger(seconds=1.0, timezone=_cfg.IST),
             id="dashboard_5m_step",
             replace_existing=True,
         )
         self.scheduler.add_job(
             watchdog_fn,
-            trigger=IntervalTrigger(seconds=10.0, timezone=_cfg.IST),
+            trigger=IntervalTrigger(seconds=5.0, timezone=_cfg.IST),
             id="bot_supervisor_watchdog",
             replace_existing=True,
         )

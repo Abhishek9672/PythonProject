@@ -76,7 +76,8 @@ export function OptionsWorkspace({ D, S, gates, pos30Act }: OptionsWorkspaceProp
 
           {ch && (
             <div className="why-note" style={{ marginBottom: 12 }}>
-              <strong style={{ color: "var(--ink)" }}>OI Build-Up Read:</strong> {oiBias}
+              <strong style={{ color: "var(--ink)" }}>OI Build-Up Read (5s Sync):</strong>{" "}
+              {ch.oi_pulse || oiBias}
               {ch.expiry ? ` · Expiry ${ch.expiry}` : ""}
             </div>
           )}
@@ -98,31 +99,42 @@ export function OptionsWorkspace({ D, S, gates, pos30Act }: OptionsWorkspaceProp
           )}
 
           {ch?.ladder?.length ? (
-            <table>
-              <thead>
-                <tr>
-                  <th className="r">CE OI</th>
-                  <th className="r">CE ₹</th>
-                  <th>Strike</th>
-                  <th className="r">PE ₹</th>
-                  <th className="r">PE OI</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(ch.ladder as OptionChainLadderRow[]).map((r) => (
-                  <tr
-                    key={r.strike}
-                    style={r.strike === ch?.atm ? { background: "var(--accent-dim)", fontWeight: 750 } : undefined}
-                  >
-                    <td className="r">{Math.round((r.ce_oi || 0) / 1000)}k</td>
-                    <td className="r up" style={{ fontWeight: 650 }}>{r.ce_ltp ? r.ce_ltp.toFixed(1) : "—"}</td>
-                    <td className="mono">{r.strike}</td>
-                    <td className="r down" style={{ fontWeight: 650 }}>{r.pe_ltp ? r.pe_ltp.toFixed(1) : "—"}</td>
-                    <td className="r">{Math.round((r.pe_oi || 0) / 1000)}k</td>
+            <div className="table-scroll tall">
+              <table>
+                <thead>
+                  <tr>
+                    <th className="r">CE OI</th>
+                    <th className="r">CE 5m Δ</th>
+                    <th className="r">CE ₹</th>
+                    <th>Strike</th>
+                    <th className="r">PE ₹</th>
+                    <th className="r">PE 5m Δ</th>
+                    <th className="r">PE OI</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {(ch.ladder as OptionChainLadderRow[]).map((r) => {
+                    const c5 = Number(r.ce_oi_5m ?? r.ce_doi ?? 0);
+                    const p5 = Number(r.pe_oi_5m ?? r.pe_doi ?? 0);
+                    const fk = (v: number) => `${v >= 0 ? "+" : ""}${Math.round(v / 1000)}k`;
+                    return (
+                      <tr
+                        key={r.strike}
+                        style={r.strike === ch?.atm ? { background: "var(--accent-dim)", fontWeight: 750 } : undefined}
+                      >
+                        <td className="r">{Math.round((r.ce_oi || 0) / 1000)}k</td>
+                        <td className={`r mono ${c5 > 0 ? "down" : c5 < 0 ? "up" : "mut"}`}>{c5 ? fk(c5) : "0k"}</td>
+                        <td className="r up" style={{ fontWeight: 650 }}>{r.ce_ltp ? r.ce_ltp.toFixed(1) : "—"}</td>
+                        <td className="mono">{r.strike}</td>
+                        <td className="r down" style={{ fontWeight: 650 }}>{r.pe_ltp ? r.pe_ltp.toFixed(1) : "—"}</td>
+                        <td className={`r mono ${p5 > 0 ? "up" : p5 < 0 ? "down" : "mut"}`}>{p5 ? fk(p5) : "0k"}</td>
+                        <td className="r">{Math.round((r.pe_oi || 0) / 1000)}k</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           ) : (
             <div className="mut">No recorded NSE option-chain CSV on disk yet — populates automatically on next session open.</div>
           )}

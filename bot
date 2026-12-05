@@ -87,11 +87,34 @@ stop_all() {
   fi
 
   local api_pids
-  api_pids="$(pgrep -f "niftybot.api_server.*--port $PORT" 2>/dev/null || true)"
+  api_pids="$( { pgrep -f "niftybot.api_server" 2>/dev/null || true; /usr/sbin/lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null || true; } | sort -u )"
   if [[ -n "$api_pids" ]]; then
     for ap in $api_pids; do
+      [[ "$ap" == "$$" ]] && continue
       kill -TERM "$ap" 2>/dev/null || true
       stopped_any=1
+    done
+    for _ in {1..50}; do
+      local alive=0
+      for ap in $api_pids; do
+        [[ "$ap" == "$$" ]] && continue
+        if kill -0 "$ap" 2>/dev/null; then
+          alive=1
+          break
+        fi
+      done
+      [[ "$alive" -eq 0 ]] && break
+      sleep 0.2
+    done
+    for ap in $api_pids; do
+      [[ "$ap" == "$$" ]] && continue
+      if kill -0 "$ap" 2>/dev/null; then
+        kill -9 "$ap" 2>/dev/null || true
+      fi
+    done
+    for _ in {1..25}; do
+      [[ -z "$(/usr/sbin/lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null || true)" ]] && break
+      sleep 0.2
     done
   fi
 
@@ -129,8 +152,8 @@ case "$CMD" in
       defaults write org.python.python NSAppSleepDisabled -bool YES 2>/dev/null || true
       defaults write com.apple.Terminal NSAppSleepDisabled -bool YES 2>/dev/null || true
       export NIFTYBOT_UNDER_CAFFEINATE=1
-      # Point 14: Prevent display, idle, disk, and AC system sleep while the bot is running
-      nohup /usr/bin/caffeinate -dimsu "$PY" -m niftybot.api_server --host 127.0.0.1 --port "$PORT" --no-browser >"$LOG_FILE" 2>&1 &
+      # Point 14: Prevent idle, disk, and system sleep cleanly in background/non-GUI shells (-ims avoids macOS -d display assertion failure)
+      nohup /usr/bin/caffeinate -ims "$PY" -m niftybot.api_server --host 127.0.0.1 --port "$PORT" --no-browser >"$LOG_FILE" 2>&1 &
     else
       nohup "$PY" -m niftybot.api_server --host 127.0.0.1 --port "$PORT" --no-browser >"$LOG_FILE" 2>&1 &
     fi

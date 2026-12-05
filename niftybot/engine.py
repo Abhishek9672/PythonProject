@@ -58,6 +58,20 @@ class Bot(_BotOpsMixin):
         self.price_fn = price_fn
         if not live:
             self.broker = PaperBroker()
+            from . import config as _cfg_b
+            if not _cfg_b.is_test_runner():
+                try:
+                    from .scalp_v4 import S1_PRACTICE as _prac_b
+                    pm_f = _cfg_b.BASE_DIR / "practice_mode.json"
+                    p_lots = 5
+                    if pm_f.exists():
+                        pm_d = json.loads(pm_f.read_text())
+                        if int(pm_d.get("paper_lots") or 0) > 0:
+                            p_lots = int(pm_d["paper_lots"])
+                    _prac_b["paper_lots"] = p_lots
+                    _cfg_b.CFG.risk.capital = max(float(_cfg_b.CFG.risk.capital), 100_000.0 * p_lots)
+                except Exception:
+                    pass
         elif broker == "zerodha":
             self.broker = ZerodhaBroker()
         else:

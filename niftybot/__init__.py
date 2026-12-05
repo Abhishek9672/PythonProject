@@ -50,6 +50,7 @@ MODULES = (
 
 EXPLICIT_IMPORT_MODULES = frozenset({
     *MODULES,
+    "angel_mode",
     "schemas",
     "lakehouse",
     "scheduler",

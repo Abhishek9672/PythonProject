@@ -1044,33 +1044,43 @@ def manage_scalp_tick(
     # Item #17: ATR stop is primary; rupee backstop scales cleanly with planned `risk_rs` when multi-lot
     planned_risk_rs = float(pos.get("risk_rs") or 0.0)
     hard_loss_cap_rs = max(max_loss_rs, round(planned_risk_rs * 1.15, 0)) if planned_risk_rs > 0 else max_loss_rs
-    trail_arm_rs = float(PROD_SCALP_CONFIG["trail_arm_net_rs"])
-    trail_step_rs = float(PROD_SCALP_CONFIG["trail_step_rs"])
     atr_pts = float(pos.get("atr_pts") or 0.0)
     use_d_eff = float(pos.get("delta", delta))
     be_buf = float(pos["cost"]) / max(use_d_eff, 0.25) + 0.5
+    is_5m_pos = int(pos.get("tf_min") or 1) == 5
+    pos_lots_n = max(1, int(pos.get("lots") or 1))
+    lot_rs_scale = max(1.0, pos_lots_n / 2.0) if (is_5m_pos and atr_pts > 0 and pos_lots_n > 2) else 1.0
+    trail_arm_rs = float(PROD_SCALP_CONFIG["trail_arm_net_rs"]) * lot_rs_scale
+    trail_step_rs = float(PROD_SCALP_CONFIG["trail_step_rs"]) * lot_rs_scale
 
     if trail and peak_rs >= trail_arm_rs:
         pos["trailed"] = True
         pos["rupee_trailed"] = True
 
-    # Item #8 & Point 7: Move to breakeven + costs at 1R (`stop_pts`) and ratchet `pos['stop']` along
-    # the tiered 40->30->20% ATR giveback trail so broker SL-L tracks `pos['stop']` continuously
+    # Item #8 & Point 7: Move to breakeven + costs at 1R (`stop_pts`, or 0.75*ATR early shield on 5m) and ratchet `pos['stop']` along
+    # the tiered ATR giveback trail so broker SL-L tracks `pos['stop']` continuously
     if trail and pos.get("target_pts", 0) > 0:
         tgt_pts = float(pos["target_pts"])
         stop_r = abs(float(pos.get("stop_pts") or (float(pos["entry"]) - float(pos.get("init_stop", pos["stop"])))))
         eff_atr = atr_pts if atr_pts > 0 else (max(4.0, stop_r / 1.5) if stop_r > 0 else 0.0)
         if eff_atr > 0 and stop_r > 0:
-            if pos["mfe_pts"] >= max(stop_r, be_buf):
+            be_arm_spot = (
+                min(max(stop_r, be_buf), min(max(0.55 * eff_atr, be_buf + 2.0), be_buf + 13.5))
+                if is_5m_pos
+                else max(stop_r, be_buf)
+            )
+            early_5m_opt_be = is_5m_pos and peak_opt >= 8.0 and float(pos["mfe_pts"]) >= be_buf + 2.0
+            if pos["mfe_pts"] >= be_arm_spot or early_5m_opt_be:
+                base_lock = (be_buf + 2.0) if is_5m_pos else be_buf
                 lock_pts = (
-                    max(be_buf, pos["mfe_pts"] - 1.2 * eff_atr)
-                    if pos["mfe_pts"] >= max(1.5 * stop_r, be_buf + 1.2 * eff_atr)
-                    else be_buf
+                    max(base_lock, pos["mfe_pts"] - (0.85 if is_5m_pos else 1.2) * eff_atr)
+                    if pos["mfe_pts"] >= max((1.1 if is_5m_pos else 1.5) * stop_r, base_lock + (0.85 if is_5m_pos else 1.2) * eff_atr)
+                    else base_lock
                 )
                 new_stop = round(float(pos["entry"]) + sg * lock_pts, 2)
                 if sg * (new_stop - float(pos["stop"])) > 0:
                     pos["stop"] = new_stop
-                    pos["stop_from_profit_trail"] = False
+                    pos["stop_from_profit_trail"] = bool(is_5m_pos and lock_pts > be_buf + 1.0)
                     pos["trailed"] = True
         elif pos["mfe_pts"] >= 0.65 * tgt_pts:
             lock_pts = max(be_buf, pos["mfe_pts"] - 0.45 * tgt_pts) if pos["mfe_pts"] >= 0.75 * tgt_pts else be_buf
@@ -1080,18 +1090,23 @@ def manage_scalp_tick(
                 pos["stop_from_profit_trail"] = False
                 pos["trailed"] = True
 
-    # Item #7 & #12: Scaled 1xATR profit trail with tiered giveback (40% -> 30% -> 20%), incorporating live-bid peak_opt
+    # Item #7 & #12: Scaled ATR profit trail with tiered giveback (35%->25%->20% on 5m; 40%->30%->20% on 1m), incorporating live-bid peak_opt
     atr_opt = max(0.5, use_d_eff * atr_pts) if atr_pts > 0 else 0.0
     if trail and atr_pts > 0:
-        trail_arm_spot = max(1.0 * atr_pts, be_buf + 0.4 * atr_pts)
+        trail_arm_spot = (
+            min(max(0.75 * atr_pts, be_buf + 0.30 * atr_pts), be_buf + 18.0)
+            if is_5m_pos
+            else max(1.0 * atr_pts, be_buf + 0.4 * atr_pts)
+        )
         eff_mfe_spot = max(float(pos["mfe_pts"]), (peak_opt + float(pos["cost"])) / max(use_d_eff, 0.25)) if peak_opt > 0 else float(pos["mfe_pts"])
-        if eff_mfe_spot >= trail_arm_spot and peak_opt >= max(0.75, 0.35 * atr_opt):
+        min_peak_opt = min(11.0, max(0.60, 0.28 * atr_opt)) if is_5m_pos else max(0.75, 0.35 * atr_opt)
+        if eff_mfe_spot >= trail_arm_spot and peak_opt >= min_peak_opt:
             pos["scaled_trailed"] = True
             pos["trailed"] = True
             gb_spot = (
                 0.20
-                if (pos.get("target_trailed") or pos.get("time_extended") or pos.get("rev_tightened") or eff_mfe_spot >= 3.5 * atr_pts)
-                else (0.30 if eff_mfe_spot >= 2.0 * atr_pts else 0.40)
+                if (pos.get("target_trailed") or pos.get("time_extended") or pos.get("rev_tightened") or eff_mfe_spot >= (2.5 if is_5m_pos else 3.5) * atr_pts)
+                else ((0.25 if is_5m_pos else 0.30) if eff_mfe_spot >= (1.5 if is_5m_pos else 2.0) * atr_pts else (0.35 if is_5m_pos else 0.40))
             )
             cost_spot = float(pos["cost"]) / max(use_d_eff, 0.25)
             trail_floor_spot = round(
@@ -1142,8 +1157,8 @@ def manage_scalp_tick(
     if trail and pos.get("scaled_trailed") and atr_opt > 0 and peak_opt > 0:
         giveback = (
             0.20
-            if (pos.get("target_trailed") or pos.get("time_extended") or pos.get("rev_tightened") or peak_opt >= 3.5 * atr_opt)
-            else (0.30 if peak_opt >= 2.0 * atr_opt else 0.40)
+            if (pos.get("target_trailed") or pos.get("time_extended") or pos.get("rev_tightened") or peak_opt >= (2.5 if is_5m_pos else 3.5) * atr_opt)
+            else ((0.25 if is_5m_pos else 0.30) if peak_opt >= (1.5 if is_5m_pos else 2.0) * atr_opt else (0.35 if is_5m_pos else 0.40))
         )
         if opt_pts <= max(0.15, peak_opt * (1.0 - giveback)):
             return "profit_trail", net_rs, opt_pts
@@ -1164,7 +1179,8 @@ def manage_scalp_tick(
     dead_min_sec = float(2 * pos_tf_m * 60) if pos_tf_m >= 5 else float(PROD_SCALP_CONFIG["dead_money_sec"])
 
     if held_sec >= rev_min_sec and (flow_pub is not None or vwap is not None):
-        good_profit = bool((atr_pts > 0 and opt_pts >= max(1.5, 0.5 * atr_opt)) or net_rs >= 600.0)
+        gp_rs_thr = 600.0 * max(1, pos_lots_n) if pos_lots_n > 2 else 600.0
+        good_profit = bool((atr_pts > 0 and opt_pts >= max(1.5, 0.5 * atr_opt)) or net_rs >= gp_rs_thr)
         rev_hit, rev_flips = detect_tick_reversal(pos, price, flow_pub=flow_pub, vwap=vwap, in_good_profit=good_profit)
         now_ep_t = now.timestamp()
         if rev_hit:
@@ -1196,6 +1212,16 @@ def manage_scalp_tick(
                 return "exit_reversal", net_rs, opt_pts
         elif float(pos.get("reversal_prob", 0.0)) < 0.45:
             pos["_rev_since_ts"] = None
+
+    # 1-bar failed-impulse fast scratch on 5m+: if first 5m bar moved >=0.32x ATR against entry with near-zero MFE, cut early (~-5p vs -15p)
+    if realistic and pos_tf_m >= 5 and atr_pts > 0 and held_sec >= float(pos_tf_m * 60):
+        if (
+            pts <= -0.32 * atr_pts
+            and float(pos.get("mfe_pts", 0.0)) < 0.22 * atr_pts
+            and float(pos.get("peak_opt_pts", 0.0)) <= 1.8
+            and net_rs < 0
+        ):
+            return "failed_impulse_scratch", net_rs, opt_pts
 
     if realistic and atr_pts > 0 and held_sec >= dead_min_sec:
         if pos["mfe_pts"] < float(PROD_SCALP_CONFIG["dead_money_min_atr_frac"]) * atr_pts and net_rs < 0:
@@ -1357,7 +1383,8 @@ def evaluate_ticket_gates(
         (oc or {}).get("ce" if pref_side == "CALL" else "pe") if oc and not oc.get("cached") else None
     )
     assert size_fn is not None
-    sz_est = size_fn(stop_pts, live_cost, prem_est, delta=engine._live_delta(pref_side))
+    ticket_tf_min = int((R or {}).get("tf_min") or (engine.M or {}).get("tf_min") or 1)
+    sz_est = size_fn(stop_pts, live_cost, prem_est, delta=engine._live_delta(pref_side), tf_min=ticket_tf_min)
     port_chk = portfolio_risk_check(
         pref_side, sz_est["risk_rs"], sz_est["used"], engine, day=now.date(), acquire_lock=False
     )
@@ -1595,9 +1622,12 @@ def fetch_archived_scalp_trades_db(cols: List[str], db_file: Optional[Path] = No
 
 def settle_live_scalp_close(live_adapter: Any, row: Dict[str, Any], closed_pos: Dict[str, Any], lot_sz: int) -> Optional[Dict[str, Any]]:
     """Execute SELL-first -> confirm fill -> cancel SL-L via `live_adapter.on_close`, updating `row` P&L from actual broker fill."""
+    kind_ok = closed_pos.get("kind") in ("signal", "manual") or (
+        closed_pos.get("kind") == "practice" and bool(getattr(live_adapter, "mirror_practice", False))
+    )
     if not (
         live_adapter
-        and closed_pos.get("kind") in ("signal", "manual")
+        and kind_ok
         and (
             closed_pos.get("live_opened")
             or closed_pos.get("sl_order_id")
@@ -1699,7 +1729,8 @@ def manual_ticket_precheck(
     prem = (quote_g or {}).get("ask") or (
         (oc_pub or {}).get("ce" if side == "CALL" else "pe") if oc_pub and not oc_pub.get("cached") else None
     )
-    sz = size_fn(base_R["setup"]["stop_pts"], base_R["cost_pts"], prem, delta=delta)
+    man_tf_min = int(base_R.get("tf_min") or (engine.M or {}).get("tf_min") or 1)
+    sz = size_fn(base_R["setup"]["stop_pts"], base_R["cost_pts"], prem, delta=delta, tf_min=man_tf_min)
     if not sz["lots"]:
         return False, sz["skip"] or "position size 0 lots under risk cap", {"reason_code": "sizing"}
     port_g = portfolio_risk_check(side, sz["risk_rs"], sz["used"], engine, day=now.date(), acquire_lock=acquire_lock)
@@ -1774,7 +1805,8 @@ def apply_live_scalp_gates(
     qual_g = s1_quality_score(R, quote_g, feed_g, v30, fl_pub)
     kill_g = evaluate_strategy_kill_rules(engine.M, trades_df)
     prem_est = (quote_g or {}).get("ask") or (oc_pub or {}).get("ce" if R["best"] == "CALL" else "pe")
-    sz_est = size_fn(R["setup"]["stop_pts"], R["live_cost_pts"], prem_est, delta=R["delta"])
+    gate_tf_min = int(R.get("tf_min") or M_.get("tf_min") or 1)
+    sz_est = size_fn(R["setup"]["stop_pts"], R["live_cost_pts"], prem_est, delta=R["delta"], tf_min=gate_tf_min)
     port_g = portfolio_risk_check(R["best"], sz_est["risk_rs"], sz_est["used"], engine, day=now.date())
 
     R["quality"] = qual_g
@@ -1810,6 +1842,7 @@ def apply_live_scalp_gates(
     }
 
     raw_intent = R["signal"].startswith("BUY")
+    had_candidate = bool(raw_intent or R.get("shadow"))
     block_reasons: List[Tuple[str, str]] = []
     if not profit["ok"]:
         block_reasons.append(("no_profit_side", "PROFIT SIDE: " + "; ".join(profit["reasons"])))
@@ -1823,36 +1856,37 @@ def apply_live_scalp_gates(
         block_reasons.append(("drift_shadow", msg))
         if R["signal"].startswith("BUY"):
             R["signal"], R["shadow"], R["drift_shadow"] = "WAIT", True, True
+    keep_demoted_shadow = bool(kill_g["killed"] or drift_g["shadow_active"])
     if not feed_g["ok"]:
         block_reasons.append(("stale_feed", "FEED STALE: " + "; ".join(feed_g["reasons"])))
-        R["signal"] = "WAIT"
+        R["signal"], R["shadow"] = "WAIT", keep_demoted_shadow and bool(R.get("shadow"))
     if quote_g is not None and not quote_g["ok"]:
         block_reasons.append(("quote_invalid", "QUOTE REJECTED: " + quote_g["reason"]))
-        R["signal"] = "WAIT"
+        R["signal"], R["shadow"] = "WAIT", keep_demoted_shadow and bool(R.get("shadow"))
     if need_chain and not qual_g["ok"]:
         block_reasons.append(("low_quality", f"quality score {qual_g['score']} < {qual_g['min_score']} min"))
-        R["signal"] = "WAIT"
+        R["signal"], R["shadow"] = "WAIT", keep_demoted_shadow and bool(R.get("shadow"))
     if not port_g["ok"]:
         block_reasons.append(("portfolio_risk", "PORTFOLIO LIMIT: " + "; ".join(port_g["reasons"])))
-        R["signal"] = "WAIT"
+        R["signal"], R["shadow"] = "WAIT", keep_demoted_shadow and bool(R.get("shadow"))
     if need_chain and not micro_g["ok"]:
         block_reasons.append(("microstructure", "MICROSTRUCTURE GATE: " + "; ".join(micro_g["reasons"])))
-        R["signal"] = "WAIT"
+        R["signal"], R["shadow"] = "WAIT", keep_demoted_shadow and bool(R.get("shadow"))
     if not event_g["ok"] and not force_thr_test:
         block_reasons.append(("event_gate", "EVENT GATE: " + "; ".join(event_g["reasons"])))
-        R["signal"] = "WAIT"
+        R["signal"], R["shadow"] = "WAIT", keep_demoted_shadow and bool(R.get("shadow"))
     if need_chain and not room_g["ok"] and not force_thr_test:
         block_reasons.append(("room_to_target", "ROOM TO TARGET: " + str(room_g["detail"])))
-        R["signal"] = "WAIT"
+        R["signal"], R["shadow"] = "WAIT", keep_demoted_shadow and bool(R.get("shadow"))
     if not time_g["ok"] and not force_thr_test:
         block_reasons.append(("time_window", "SESSION/EXPIRY WINDOW: " + "; ".join(time_g["reasons"])))
-        R["signal"] = "WAIT"
+        R["signal"], R["shadow"] = "WAIT", keep_demoted_shadow and bool(R.get("shadow"))
     enforce_ctx, ctx_mode = resolve_context_filter_mode(context_ab_summary())
     ctx_verdict["mode"] = ctx_mode
     if enforce_ctx and ctx_verdict.get("decision") != ("BUY_CE" if R["best"] == "CALL" else "BUY_PE"):
         msg = f"CONTEXT FILTER ({ctx_verdict.get('source')}): {ctx_verdict.get('decision')} (conf {ctx_verdict.get('confidence')}%)"
         block_reasons.append(("context_filter", msg))
-        R["signal"] = "WAIT"
+        R["signal"], R["shadow"] = "WAIT", keep_demoted_shadow and bool(R.get("shadow"))
 
     for _, txt in block_reasons:
         if txt not in R["why"]:
@@ -1862,7 +1896,7 @@ def apply_live_scalp_gates(
         "side": R["best"], "ok": bool(profit["ok"] and not pg_reasons),
         "reasons": pg_reasons, "ev_live": ev_live, "ev_live_by_side": profit.get("ev_live_by_side", {}),
     }
-    if log_blocks and raw_intent and block_reasons and engine._last_block_bar != R["bar"]:
+    if log_blocks and had_candidate and block_reasons and engine._last_block_bar != R["bar"]:
         engine._last_block_bar = R["bar"]
         s1_log_blocked({
             "time": now.strftime("%Y-%m-%d %H:%M:%S"), "bar": R["bar"], "source": "auto_signal",

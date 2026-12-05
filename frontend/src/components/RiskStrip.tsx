@@ -29,30 +29,30 @@ export function RiskStrip({ port, sharedEq, cap }: RiskStripProps) {
 
   return (
     <div className="risk-strip tabular" id="sharedRiskBar">
-      <div className="risk-card">
+      <div className={`risk-card ${vsInitialRs >= 0 ? "accent-up" : "accent-down"}`}>
         <div className="risk-card-top">
           <span>
             Portfolio Equity{" "}
-            <InfoTip text="Single unified equity figure across all execution books (excludes research-only shadow & practice trades)." />
+            <InfoTip text="Unified equity across active execution & 5-lot Paper Lab pool." />
           </span>
-          <span>1 Shared Pool</span>
+          <span className="kpi-tag">1 Shared Pool</span>
         </div>
         <div className={`risk-card-val ${pnlCls(vsInitialRs)}`}>
           ₹{Math.round(sharedEq).toLocaleString("en-IN")}
         </div>
-        <div className="mut" style={{ fontSize: 11, display: "flex", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+        <div className="kpi-sub-row mut">
           <span>vs Capital: {fmtRs(vsInitialRs)}</span>
           <span>vs Day Open: {fmtRs(vsDayOpenRs)}</span>
         </div>
       </div>
 
-      <div className="risk-card">
+      <div className={`risk-card ${vsLossCapRs < 0 ? "accent-down" : "accent-up"}`}>
         <div className="risk-card-top">
           <span>
             Day Net / Loss Cap{" "}
             <InfoTip text="Automatic daily circuit breaker: blocks new entries if today's net P&L reaches the 2% daily loss cap." />
           </span>
-          <span>{Math.round(dayLossUsedPct)}% used</span>
+          <span className="kpi-tag">{Math.round(dayLossUsedPct)}% used</span>
         </div>
         <div className={`risk-card-val ${pnlCls(vsLossCapRs)}`}>
           {fmtRs(vsLossCapRs)}{" "}
@@ -68,13 +68,13 @@ export function RiskStrip({ port, sharedEq, cap }: RiskStripProps) {
         </div>
       </div>
 
-      <div className="risk-card">
+      <div className="risk-card accent-cyan">
         <div className="risk-card-top">
           <span>
             Open Risk Budget{" "}
             <InfoTip text="Worst-case loss if every currently open stop-loss across scalper, options, and swing books hit at once." />
           </span>
-          <span>{Math.round(openRiskPct)}% reserved</span>
+          <span className="kpi-tag">{Math.round(openRiskPct)}% reserved</span>
         </div>
         <div className="risk-card-val">
           ₹{Math.round(port?.open_risk_rs || 0).toLocaleString("en-IN")}{" "}
@@ -87,13 +87,13 @@ export function RiskStrip({ port, sharedEq, cap }: RiskStripProps) {
         </div>
       </div>
 
-      <div className="risk-card">
+      <div className="risk-card accent-warn">
         <div className="risk-card-top">
           <span>
             Option Outlay{" "}
             <InfoTip text="Total rupee premium tied up in open Nifty options (capped at 35% of capital)." />
           </span>
-          <span>{Math.round(optOutlayPct)}% of cap</span>
+          <span className="kpi-tag">{Math.round(optOutlayPct)}% of cap</span>
         </div>
         <div className="risk-card-val">
           ₹{Math.round(port?.option_prem_rs || 0).toLocaleString("en-IN")}{" "}

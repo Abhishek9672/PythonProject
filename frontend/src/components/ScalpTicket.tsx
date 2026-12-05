@@ -173,22 +173,43 @@ export function ScalpTicket({
 
         <ContextFilterCard context={D?.context} />
 
+        {/* Live 8-Playbook Paper Discovery Lab Pulse */}
+        {D?.practice?.on && D.practice.check && (
+          <div className="lab-pulse-box tabular">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+              <span style={{ fontWeight: 750, fontSize: 11.5, color: "var(--ink)" }}>
+                ⚡ 8-Playbook Paper Lab ({D.practice.paper_lots || 5}L)
+              </span>
+              <span className={`chip ${D.practice.check.ok ? "ok" : ""}`} style={{ margin: 0, fontSize: 10.5, padding: "1px 7px" }}>
+                {D.practice.check.ok
+                  ? `ACTIVE · ${D.practice.check.strategy || D.practice.check.side}`
+                  : `SCANNING · ${D.practice.mode.toUpperCase()}`}
+              </span>
+            </div>
+            {Array.isArray(D.practice.check.checks) && D.practice.check.checks[1] && (
+              <div className="mut" style={{ fontSize: 11, marginTop: 4 }}>
+                {D.practice.check.checks[1].detail}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Ordered 6-Stage Trade Pipeline Checklist (Items #12 & #51) */}
         {D?.pipeline?.stages && D.pipeline.stages.length > 0 && (
-          <details className="details-popover tabular" open={Boolean(D?.open)} data-testid="six-stage-pipeline">
+          <details className="details-popover pipeline-box tabular" open={Boolean(D?.open)} data-testid="six-stage-pipeline">
             <summary>
               <span>6-Stage Trade Pipeline</span>
-              <span className={D.pipeline.ok ? "up" : "mut"}>
+              <span className={`pipeline-score-pill ${D.pipeline.ok ? "ok" : ""}`}>
                 {D.pipeline.stages.filter((s) => s.ok).length} / {D.pipeline.stages.length} passed
               </span>
             </summary>
-            <div className="details-popover-body">
+            <div className="details-popover-body pipeline-steps-list">
               {D.pipeline.stages.map((st) => (
-                <div key={st.id} className="popover-row" style={{ alignItems: "flex-start", gap: 8 }}>
-                  <span className={st.ok ? "up" : "warn"} style={{ fontWeight: 700, whiteSpace: "nowrap" }}>
+                <div key={st.id} className={`stage-step-card ${st.ok ? "pass" : "wait"}`}>
+                  <span className={`stage-step-title ${st.ok ? "up" : "warn"}`}>
                     {st.ok ? "✓" : "✗"} {st.num}. {st.label}
                   </span>
-                  <span className="mut" style={{ textAlign: "right", fontSize: 11.5 }}>
+                  <span className="stage-step-desc">
                     {st.summary}
                   </span>
                 </div>
@@ -370,8 +391,8 @@ export function ScalpTicket({
         )}
 
         {C?.why && C.why.length > 0 && (
-          <div className="why-note">
-            <strong style={{ color: "var(--ink-2)" }}>Signal notes:</strong> {C.why.slice(0, 3).join(" · ")}
+          <div className="why-note list-scroll" style={{ maxHeight: 112 }}>
+            <strong style={{ color: "var(--ink-2)" }}>Signal notes:</strong> {C.why.join(" · ")}
           </div>
         )}
       </div>

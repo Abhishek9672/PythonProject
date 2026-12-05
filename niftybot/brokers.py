@@ -273,25 +273,31 @@ class AngelOneBroker(LiveOrders):
     """
     live = True
 
-    def __init__(self):
+    def __init__(self, allow_raise: bool = False):
+        self._allow_raise = bool(allow_raise)
         try:
             import pyotp
             from SmartApi import SmartConnect
-        except ImportError:
-            sys.exit("Angel One libraries missing. Run:  pip install -r requirements.txt")
+        except ImportError as exc:
+            self._fail("Angel One libraries missing. Run: pip install smartapi-python pyotp", exc)
         self._SmartConnect, self._pyotp = SmartConnect, pyotp
         env = {k: os.getenv(k) for k in
                ("ANGEL_API_KEY", "ANGEL_CLIENT_CODE", "ANGEL_PIN", "ANGEL_TOTP_SECRET")}
         missing = [k for k, v in env.items() if not v]
         if missing:
-            sys.exit("Set these environment variables first: " + ", ".join(missing))
+            self._fail("Missing Angel One credentials: " + ", ".join(missing))
         self.env = env
-        self.check_static_ip()
+        self.check_static_ip(allow_raise=self._allow_raise)
         self.tokens = self._load_tokens()
         self.login()
 
+    def _fail(self, msg: str, exc: Exception | None = None):
+        if getattr(self, "_allow_raise", False):
+            raise RuntimeError(msg) from exc
+        sys.exit(msg)
+
     @staticmethod
-    def check_static_ip():
+    def check_static_ip(allow_raise: bool = False):
         """Since 1-Apr-2026 Angel One accepts API orders only from your registered static IP."""
         import requests
         try:
@@ -304,8 +310,10 @@ class AngelOneBroker(LiveOrders):
             log.warning("[LIVE] Public IP is %s. Angel One rejects API orders unless this is the "
                         "static IP registered in your SmartAPI app. Set ANGEL_STATIC_IP to enforce.", ip)
         elif ip != want.strip():
-            sys.exit(f"Public IP {ip} is not your registered static IP {want}. "
-                     "Angel One would reject orders - not starting.")
+            msg = f"Public IP {ip} is not your registered static IP {want}. Angel One would reject orders - not starting."
+            if allow_raise:
+                raise RuntimeError(msg)
+            sys.exit(msg)
         else:
             log.info("[LIVE] Static IP check passed (%s)", ip)
 
@@ -317,10 +325,10 @@ class AngelOneBroker(LiveOrders):
         try:
             totp = angel_totp(self.env["ANGEL_TOTP_SECRET"])
         except RuntimeError as e:
-            sys.exit(str(e))
+            self._fail(str(e), e)
         data = self.api.generateSession(self.env["ANGEL_CLIENT_CODE"], self.env["ANGEL_PIN"], totp)
         if not data or not data.get("status"):
-            sys.exit(f"Angel One login failed: {data.get('message') if data else 'no response'}")
+            self._fail(f"Angel One login failed: {data.get('message') if data else 'no response'}")
         self.login_day = today_ist()
         log.info("[LIVE] Logged in to Angel One as %s", self.env["ANGEL_CLIENT_CODE"])
 
@@ -333,7 +341,7 @@ class AngelOneBroker(LiveOrders):
     def _load_tokens(self) -> dict[str, dict]:
         eq = (load_instruments() or {}).get("eq") or {}
         if not eq:
-            sys.exit("Could not load Angel One instrument list - cannot trade live safely.")
+            self._fail("Could not load Angel One instrument list - cannot trade live safely.")
         return eq
 
     def _sym(self, symbol: str) -> tuple[str, str]:
@@ -2083,11 +2091,12 @@ def create_live_scalp_adapter(
     broker: Any = None,
     pilot_max_lots: int = 1,
     auth_check_fn: Any = None,
+    allow_raise: bool = False,
 ) -> LiveScalpProtectionAdapter:
     """Instantiate a live broker (`AngelOneBroker` or `ZerodhaBroker`) and wrap it in `LiveScalpProtectionAdapter`."""
     brk = broker
     if brk is None:
-        brk = ZerodhaBroker() if str(broker_name).lower() == "zerodha" else AngelOneBroker()
+        brk = ZerodhaBroker() if str(broker_name).lower() == "zerodha" else AngelOneBroker(allow_raise=allow_raise)
     return LiveScalpProtectionAdapter(
         broker=brk,
         contract_resolver=resolve_nfo_option_contract,

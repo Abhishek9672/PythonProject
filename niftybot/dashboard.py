@@ -302,13 +302,16 @@ def dash_health(now: datetime | None = None) -> tuple[int, dict]:
 
     status_str = "degraded" if degraded else ("healthy" if is_open else "market_closed")
     code = 503 if (degraded and is_open) else 200
+    live_active = bool(IS_LIVE or (sc is not None and getattr(getattr(sc, "paper", None), "live_adapter", None) is not None))
+    sh_active = bool(sc is not None and getattr(sc, "shadow_only", False))
+    mode_lbl = "LIVE" if live_active else ("SHADOW" if sh_active else "PAPER")
     return code, {
         "status": status_str,
         "degraded": degraded,
         "market_open": is_open,
         "degraded_reasons": degraded_reasons,
         "config_id": s1_config_fingerprint(sc.M if sc else None),
-        "mode": "LIVE" if IS_LIVE else "PAPER",
+        "mode": mode_lbl,
         "connections": {"sse_clients": sse_n, "client_resets": _METRICS["client_resets"]},
         "feeds": feed_g["feeds"],
         "feed_errors": feed_errors,
@@ -608,29 +611,45 @@ def dashboard_step(feed, st: dict, now: datetime | None = None):
     if st.get("market_status") != status:
         st["market_status"] = status
         _dash_set(status=status, next=None if not is_open else _DASH.get("next"))
-    if due:
-        st.update(first=False, slot=slot)
-        try:
-            feed._intra.clear()
-            _, row = m5_report(feed, now, st.setdefault("cache", {}))
-            st["C"] = row.get("_C")
-            if is_open:
-                m5_log(m5_log_row(row))
-            live = m5_live_record(m5_completed(m5_load(feed)[0], now))
-            nxt = f"{(slot + 5) // 60:02d}:{(slot + 5) % 60:02d}:20" if is_open else None
-            _dash_set(struct=row["struct"], error=None, status=status, live=live, next=nxt, stale=False)
-        except Exception as e:
-            log.warning("Dashboard reading failed: %s", e)
-            _dash_set(error=str(e)[:300], status=status)
+    if due and not st.get("_due_busy"):
+        st.update(first=False, slot=slot, _due_busy=True)
+
+        def _run_due() -> None:
+            try:
+                feed._intra.clear()
+                _, row = m5_report(feed, now, st.setdefault("cache", {}))
+                st["C"] = row.get("_C")
+                if is_open:
+                    m5_log(m5_log_row(row))
+                live = m5_live_record(m5_completed(m5_load(feed)[0], now))
+                nxt = f"{(slot + 5) // 60:02d}:{(slot + 5) % 60:02d}:20" if is_open else None
+                _dash_set(struct=row["struct"], error=None, status=status, live=live, next=nxt, stale=False)
+            except Exception as e:
+                log.warning("Dashboard reading failed: %s", e)
+                _dash_set(error=str(e)[:300], status=status)
+            finally:
+                st["_due_busy"] = False
+
+        if st.get("_async_due"):
+            threading.Thread(target=_run_due, daemon=True, name="dash-5m-due").start()
+        else:
+            _run_due()
     elif (getattr(feed, "history", None) and now.weekday() < 5 and dtime(9, 30) <= now.time() <= dtime(15, 35)
-          and time.time() - st.get("on_t", 0) >= 900):
+          and time.time() - st.get("on_t", 0) >= 900 and not st.get("_on_busy")):
         st["on_t"] = time.time()
-        try:
-            ov = overnight_analysis(feed, now, KNOWN_HOLIDAYS, st.setdefault("on_cache", {}))
-            _dash_set(overnight=ov, overnight_error=None)
-        except Exception as e:
-            log.warning("Overnight analysis failed: %s", e)
-            _dash_set(overnight_error=str(e)[:200])
+        st["_on_busy"] = True
+
+        def _bg_overnight() -> None:
+            try:
+                ov = overnight_analysis(feed, now, KNOWN_HOLIDAYS, st.setdefault("on_cache", {}))
+                _dash_set(overnight=ov, overnight_error=None)
+            except Exception as e:
+                log.warning("Overnight analysis failed: %s", e)
+                _dash_set(overnight_error=str(e)[:200])
+            finally:
+                st["_on_busy"] = False
+
+        threading.Thread(target=_bg_overnight, daemon=True, name="dash-overnight").start()
     elif is_open and st.get("C") and time.time() - st.get("light", 0) >= st.get("fast_sec", 3):
         st["light"] = time.time()
         try:

@@ -63,14 +63,14 @@ from .scalp_v4 import (
 )
 from .sizing import nifty_lot_size
 
-S1_VERSION = "s1-v8"
+S1_VERSION = "s1-v11"
 S1_DEFAULT_TF = "5m"
 S1_DEFAULT_TF_MIN = 5
 S1_STRATEGY_SOURCE_FILES = ("scalp.py", "scalp_v4.py", "scalp_pipeline.py")
 # (hold bars, target x ATR, stop x ATR) - timeframe-specific setup grids tested side by side;
 # chosen strictly on the selection period, with zero losing-setup fallback.
 S1_SETUPS_1M = ((5, 2.5, 1.5), (10, 4.0, 2.0), (15, 5.0, 2.5), (20, 6.0, 3.5), (25, 7.0, 4.0), (30, 8.0, 4.5))
-S1_SETUPS_5M = ((3, 1.8, 1.1), (4, 2.2, 1.3), (6, 2.6, 1.5), (8, 3.0, 1.7), (10, 3.4, 1.9), (12, 3.8, 2.0))
+S1_SETUPS_5M = ((3, 1.50, 0.90), (4, 1.75, 1.00), (5, 2.05, 1.10), (6, 2.35, 1.25), (8, 2.75, 1.40), (10, 3.15, 1.55))
 S1_SETUPS_15M = ((2, 1.5, 1.0), (3, 1.8, 1.1), (4, 2.2, 1.3), (5, 2.6, 1.5), (6, 3.0, 1.7), (8, 3.5, 2.0))
 S1_SETUPS = S1_SETUPS_1M
 # Point 2: Symmetric 5m EV grid net of all-in spread + theta + gamma costs (8 levels -> 96 trials)
@@ -499,11 +499,19 @@ def s1_features(d: pd.DataFrame, bank: pd.DataFrame | None = None,
         F["v_r5"] = F["v_lvl"] = np.zeros(n)
 
     # --- Institutional session-regime & microstructure confluence
+    if tf_bar_m >= 5:
+        for fk_r in ("r1", "r2", "r3", "r5", "r10", "r15", "r30", "r60"):
+            F[fk_r] = np.clip(F[fk_r], -6.0, 6.0)
+        F["rng_x"] = np.clip(F["rng_x"], 0.0, 5.0)
+        for fk_d in ("d_e20", "d_e50", "e_gap", "d_avg", "d_dhi", "d_dlo", "d_open", "or_hi", "or_lo", "d_pdh", "d_pdl", "d_pdc"):
+            F[fk_d] = np.clip(F[fk_d], -5.0, 5.0)
+        F["gap"] = np.clip(F["gap"], -2.5, 2.5)
+
     d_avg, d_open, r5, r15, r30 = F["d_avg"], F["d_open"], F["r5"], F["r15"], F["r30"]
     morn = ((tmin >= 5) & (tmin < 75)).astype(float)
     mid = ((tmin >= 75) & (tmin < 210)).astype(float)
     aft = (tmin >= 210).astype(float)
-    atr10 = atr_pts / 10.0
+    atr10 = np.clip(atr_pts / 10.0, 0.2, 4.0) if tf_bar_m >= 5 else (atr_pts / 10.0)
 
     F["morn_d_avg"] = morn * np.clip(d_avg, -8, 8)
     F["morn_orb"] = morn * np.clip(F["or_hi"] + F["or_lo"], -6, 6)
@@ -514,8 +522,65 @@ def s1_features(d: pd.DataFrame, bank: pd.DataFrame | None = None,
     F["pts_d_avg"] = np.clip(d_avg * atr_pts / 20.0, -10, 10)
     F["pts_aft_trend"] = aft * np.clip(d_avg * atr_pts / 20.0, -10, 10)
     F["pts_morn_ext"] = morn * np.clip(d_open * atr_pts / 20.0, -10, 10)
-    F["pb_in_up"] = ((d_avg > 1.5) & (F["e_gap"] > 0)).astype(float) * np.clip(-r5, -2, 4)
-    F["pb_in_dn"] = ((d_avg < -1.5) & (F["e_gap"] < 0)).astype(float) * np.clip(r5, -2, 4)
+    if tf_bar_m >= 5:
+        r1_v, r2_v, body_v = F["r1"], F["r2"], F["body"]
+        loww_v, upw_v = F["loww"], F["upw"]
+        or_hi_v, or_lo_v, e_gap_v, d_e20_v = F["or_hi"], F["or_lo"], F["e_gap"], F["d_e20"]
+        min_d6 = np.minimum.reduce([np.nan_to_num(_shift(d_avg, day, k), nan=9.0) for k in range(1, 7)])
+        max_d6 = np.maximum.reduce([np.nan_to_num(_shift(d_avg, day, k), nan=-9.0) for k in range(1, 7)])
+        min_de20_4 = np.minimum.reduce([np.nan_to_num(_shift(d_e20_v, day, k), nan=9.0) for k in range(1, 5)])
+        max_de20_4 = np.maximum.reduce([np.nan_to_num(_shift(d_e20_v, day, k), nan=-9.0) for k in range(1, 5)])
+        max_orhi6 = np.maximum.reduce([np.nan_to_num(_shift(or_hi_v, day, k), nan=0.0) for k in range(1, 7)])
+        min_orlo6 = np.minimum.reduce([np.nan_to_num(_shift(or_lo_v, day, k), nan=0.0) for k in range(1, 7)])
+        dip_reclaim = (
+            ((min_d6 <= -0.45) | ((min_orlo6 <= -0.10) & (or_lo_v == 0.0)) | ((e_gap_v > 0.0) & (min_d6 <= 0.25)))
+            & (d_avg >= -0.35) & (d_avg <= 1.35)
+            & ((r1_v >= 0.18) | ((r1_v >= 0.0) & (loww_v >= 0.30)))
+            & ((body_v >= 0.22) | (loww_v >= 0.35))
+        )
+        stretch_brk = (
+            ((max_d6 >= 0.45) | ((max_orhi6 >= 0.10) & (or_hi_v == 0.0)) | ((e_gap_v < 0.0) & (max_d6 >= -0.25)))
+            & (d_avg <= 0.35) & (d_avg >= -1.35)
+            & ((r1_v <= -0.18) | ((r1_v <= 0.0) & (upw_v >= 0.30)))
+            & ((body_v <= -0.22) | (upw_v >= 0.35))
+        )
+        ema_pb_up = (
+            (e_gap_v > 0.35) & (min_de20_4 <= 0.20) & (d_e20_v >= -0.05) & (d_e20_v <= 0.75)
+            & (d_avg > 1.35) & (d_avg <= 2.85)
+            & ((r1_v >= 0.15) | ((r1_v >= 0.0) & (loww_v >= 0.30)))
+            & ((body_v >= 0.20) | (loww_v >= 0.35))
+        )
+        ema_pb_dn = (
+            (e_gap_v < -0.35) & (max_de20_4 >= -0.20) & (d_e20_v <= 0.05) & (d_e20_v >= -0.75)
+            & (d_avg < -1.35) & (d_avg >= -2.85)
+            & ((r1_v <= -0.15) | ((r1_v <= 0.0) & (upw_v >= 0.30)))
+            & ((body_v <= -0.20) | (upw_v >= 0.35))
+        )
+        base_pb_up = ((d_avg > 1.5) & (e_gap_v > 0)).astype(float) * np.clip(-r5, 0, 4)
+        base_pb_dn = ((d_avg < -1.5) & (e_gap_v < 0)).astype(float) * np.clip(r5, 0, 4)
+        F["pb_in_up"] = np.maximum.reduce([
+            base_pb_up,
+            dip_reclaim.astype(float) * np.clip((0.85 + 0.55 * np.maximum(0.0, -min_d6) + 0.75 * np.maximum(0.0, r1_v) + 0.45 * body_v) * atr10, 0.25, 6.0),
+            ema_pb_up.astype(float) * np.clip((0.75 + 0.50 * np.maximum(0.0, -min_de20_4) + 0.70 * np.maximum(0.0, r1_v) + 0.40 * body_v) * atr10, 0.25, 6.0),
+        ])
+        F["pb_in_dn"] = np.maximum.reduce([
+            base_pb_dn,
+            stretch_brk.astype(float) * np.clip((0.85 + 0.55 * np.maximum(0.0, max_d6) + 0.75 * np.maximum(0.0, -r1_v) + 0.45 * (-body_v)) * atr10, 0.25, 6.0),
+            ema_pb_dn.astype(float) * np.clip((0.75 + 0.50 * np.maximum(0.0, max_de20_4) + 0.70 * np.maximum(0.0, -r1_v) + 0.40 * (-body_v)) * atr10, 0.25, 6.0),
+        ])
+        up_lost = (regime == "UP") & ((c < avg) | stretch_brk | ((r1_v < -0.25) & (r2_v <= -0.75)))
+        dn_lost = (regime == "DOWN") & ((c > avg) | dip_reclaim | ((r1_v > 0.25) & (r2_v >= 0.75)))
+        if up_lost.any() or dn_lost.any():
+            regime = regime.copy()
+            regime[up_lost] = "RANGE"
+            regime[dn_lost] = "RANGE"
+            F["reg_up"], F["reg_down"] = (regime == "UP").astype(float), (regime == "DOWN").astype(float)
+            trend_sign = np.where(regime == "UP", 1.0, np.where(regime == "DOWN", -1.0, 0.0))
+            F["x_r5_trend"] = F["r5"] * trend_sign
+            F["x_avg_range"] = F["d_avg"] * (regime == "RANGE")
+    else:
+        F["pb_in_up"] = ((d_avg > 1.5) & (F["e_gap"] > 0)).astype(float) * np.clip(-r5, -2, 4)
+        F["pb_in_dn"] = ((d_avg < -1.5) & (F["e_gap"] < 0)).astype(float) * np.clip(r5, -2, 4)
     F["cascade_dn"] = ((d_avg < -2.5) & (r5 < -1.5)).astype(float) * atr10
     F["cascade_up"] = ((d_avg > 2.5) & (r5 > 1.5)).astype(float) * atr10
     F["wick_net_pts"] = (F["loww"] - F["upw"]) * atr10
@@ -524,6 +589,10 @@ def s1_features(d: pd.DataFrame, bank: pd.DataFrame | None = None,
     F["put_pdl_brk"] = (F["d_pdl"] < 0).astype(float) * np.clip(-d_avg, 0, 6) * atr10
     F["call_pdh_brk"] = (F["d_pdh"] > 0).astype(float) * np.clip(d_avg, 0, 6) * atr10
     F["morn_gap_fade"] = morn * np.clip(F["gap"], 0.3, 3.0) * np.clip(-r5, 0, 4) * atr10
+    if tf_bar_m >= 5:
+        for fk_c in ("put_vix_spike", "put_pdl_brk", "call_pdh_brk", "morn_gap_fade", "cascade_dn", "cascade_up"):
+            F[fk_c] = np.clip(F[fk_c], 0.0, 8.0)
+        F["wick_net_pts"] = np.clip(F["wick_net_pts"], -5.0, 5.0)
 
     for rk in RELATED_FACTOR_FEATURES:
         if isinstance(related, pd.DataFrame) and rk in related.columns:
@@ -534,6 +603,8 @@ def s1_features(d: pd.DataFrame, bank: pd.DataFrame | None = None,
             F[rk] = arr_r
         else:
             F[rk] = np.zeros(n, dtype=float)
+    if tf_bar_m >= 5 and "mf_rvol" in F:
+        F["mf_rvol"] = np.clip(F["mf_rvol"], -3.0, 4.0)
 
     Fd = pd.DataFrame({k: F[k] for k in S1_FEATURES}, index=idx)
     Fd = Fd.replace([np.inf, -np.inf], 0.0).fillna(0.0)
@@ -704,8 +775,9 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
     allow_call, allow_put = wrong_way_masks(
         reg_at, ex["close"].to_numpy(), ex["avg"].to_numpy(), ex["e20"].to_numpy(), ex["e50"].to_numpy()
     )
-    di, folds = m5_folds(dates, min(R["min_days"], max(20, len(set(dates)) // 3)), R["folds"])
     n_days = len(set(dates))
+    min_fold_days = (240 if (tf_min >= 5 and n_days >= 600 and "min_days" not in (rules or {})) else R["min_days"])
+    di, folds = m5_folds(dates, min(min_fold_days, max(20, n_days // 3)), R["folds"])
     if not folds:
         return {"ok": False, "reason": f"only {n_days} days of {tf_min}m history - need {R['min_days'] + 20}+",
                 "days": n_days, "tf": f"{tf_min}m", "tf_min": tf_min}
@@ -724,7 +796,10 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
     enforce_struct = bool(R.get("enforce_entry_structure", tf_min >= 5))
     use_rescore_sim = bool(R.get("rescore_exits", tf_min >= 5 and use_live_exits))
     auto_partial = bool(R.get("auto_partial", tf_min >= 5))
-    ev_grid_use = tuple(R.get("ev_grid") or (S1_EV_GRID if tf_min >= 5 else (0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0)))
+    ev_grid_use = tuple(
+        R.get("ev_grid")
+        or ((0.0, 0.25, 0.5, 0.75, 1.0) if (tf_min == 5 and n_days >= 500) else (S1_EV_GRID if tf_min >= 5 else (0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0)))
+    )
     eq_masks = entry_quality_masks(d, F, ex, vix=vix) if enforce_struct else None
     allow_call_entry = (allow_call & eq_masks["call_ok"]) if eq_masks is not None else allow_call
     allow_put_entry = (allow_put & eq_masks["put_ok"]) if eq_masks is not None else allow_put
@@ -760,8 +835,11 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
     oos_win = {k: np.full(n, np.nan) for k in k_list}
     oos_dir = np.full(n, np.nan)
     fold_of = np.full(n, -1)
-    l2 = float(R["l2"]) if n_days >= 200 else min(float(R["l2"]), 500.0)
-    l2_reg = max(250.0, l2 * 0.5)
+    base_l2_cfg = float(R["l2"]) if (rules and "l2" in rules) else (4500.0 if tf_min == 5 else (900.0 if tf_min >= 15 else float(R["l2"])))
+    l2 = base_l2_cfg if n_days >= 200 else min(base_l2_cfg, 500.0)
+    l2_reg = max(250.0, l2 * (0.75 if tf_min == 5 else 0.5))
+    fit_call_pool = allow_call
+    fit_put_pool = allow_put
     max_hold = max(h for h, _, _ in active_setups) + max(3, max(h for h, _, _ in active_setups) // 2)
     purge_bars = max(int(R.get("purge_bars", max_hold)), max_hold)
     embargo_days = int(R.get("embargo_days", 1 if n_days >= 80 else 0))
@@ -790,8 +868,8 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
         fold_of[te] = fi
         tr_v = tr_rows[ok_tr]
         Yall = np.column_stack([Ypts[ok_tr], Ywin[ok_tr], ydir[ok_tr]])
-        c_sub = allow_call[tr_v]
-        p_sub = allow_put[tr_v]
+        c_sub = fit_call_pool[tr_v]
+        p_sub = fit_put_pool[tr_v]
         reg_tr = reg_at[tr_v]
         reg_te = reg_at[te]
         (mu, sd, ym, W), (mu_c, sd_c, ym_c, W_c), (mu_p, sd_p, ym_p, W_p), fold_reg_fits = fit_symmetric_and_side_fold(
@@ -817,9 +895,17 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
         res_gb_l = (Yall[c_sub, idx_mid_l] - Ptr[c_sub, idx_mid_l]) if c_sub.sum() >= 200 else (Yall[:, idx_mid_l] - Ptr[:, idx_mid_l])
         tr_gb_s = tr_v[p_sub] if p_sub.sum() >= 200 else tr_v
         res_gb_s = (Yall[p_sub, idx_mid_s] - Ptr[p_sub, idx_mid_s]) if p_sub.sum() >= 200 else (Yall[:, idx_mid_s] - Ptr[:, idx_mid_s])
-        gb_l = FastHistGBDT(n_trees=12, lr=0.10, min_leaf=60, l2_leaf=35.0).fit(X[tr_gb_l], res_gb_l).to_dict()
-        gb_s = FastHistGBDT(n_trees=12, lr=0.10, min_leaf=60, l2_leaf=35.0).fit(X[tr_gb_s], res_gb_s).to_dict()
-        gb_d = FastHistGBDT(n_trees=10, lr=0.08, min_leaf=90, l2_leaf=50.0).fit(X[tr_v], Yall[:, -1] - Ptr[:, -1]).to_dict()
+        if tf_min == 5 and n_days >= 500:
+            gb_l = FastHistGBDT(n_trees=8, lr=0.04, min_leaf=max(150, len(tr_gb_l) // 180), l2_leaf=120.0).fit(X[tr_gb_l], res_gb_l).to_dict()
+            gb_s = FastHistGBDT(n_trees=8, lr=0.04, min_leaf=max(150, len(tr_gb_s) // 180), l2_leaf=120.0).fit(X[tr_gb_s], res_gb_s).to_dict()
+        else:
+            gb_leaf_l = max(60, len(tr_gb_l) // 250)
+            gb_leaf_s = max(60, len(tr_gb_s) // 250)
+            gb_l2_l = 35.0 * max(1.0, (25000.0 / max(len(tr_gb_l), 1)) ** 0.5)
+            gb_l2_s = 35.0 * max(1.0, (25000.0 / max(len(tr_gb_s), 1)) ** 0.5)
+            gb_l = FastHistGBDT(n_trees=12, lr=0.10, min_leaf=gb_leaf_l, l2_leaf=gb_l2_l).fit(X[tr_gb_l], res_gb_l).to_dict()
+            gb_s = FastHistGBDT(n_trees=12, lr=0.10, min_leaf=gb_leaf_s, l2_leaf=gb_l2_s).fit(X[tr_gb_s], res_gb_s).to_dict()
+        gb_d = FastHistGBDT(n_trees=10, lr=0.08, min_leaf=max(90, len(tr_v) // 300), l2_leaf=50.0).fit(X[tr_v], Yall[:, -1] - Ptr[:, -1]).to_dict()
         boost_l, boost_s, boost_d = (
             FastHistGBDT.predict_from_dict(gb_l, X[te]),
             FastHistGBDT.predict_from_dict(gb_s, X[te]),
@@ -872,9 +958,20 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
         if enforce_struct and ok_c_sym.sum() >= 200 and ok_p_sym.sum() >= 200:
             pred_cal = np.r_[oos_pts[(si_k, 1)][ok_c_sym], oos_pts[(si_k, -1)][ok_p_sym]]
             act_cal = np.r_[outs[(si_k, 1)][0][ok_c_sym], outs[(si_k, -1)][0][ok_p_sym]]
-            kx, ky = s1_mono_cal(pred_cal, act_cal, min_bin=12 if tf_min >= 5 else 25)
+            kx, ky = s1_mono_cal(pred_cal, act_cal, min_bin=35 if tf_min == 5 else 25)
+            # Anchor deeply negative opposing-side scores (`oos_pts <= -1.5`) so wrong-way sides never clamp at positive ky[0]
+            ok_neg_c = in_sel & entry_ok & sess_k & np.isfinite(oos_pts[(si_k, 1)]) & np.isfinite(outs[(si_k, 1)][0]) & (oos_pts[(si_k, 1)] <= min(-1.5, kx[0] - 0.5))
+            ok_neg_p = in_sel & entry_ok & sess_k & np.isfinite(oos_pts[(si_k, -1)]) & np.isfinite(outs[(si_k, -1)][0]) & (oos_pts[(si_k, -1)] <= min(-1.5, kx[0] - 0.5))
+            if int(ok_neg_c.sum()) + int(ok_neg_p.sum()) >= 50:
+                p_neg = np.r_[oos_pts[(si_k, 1)][ok_neg_c], oos_pts[(si_k, -1)][ok_neg_p]]
+                a_neg = np.r_[outs[(si_k, 1)][0][ok_neg_c], outs[(si_k, -1)][0][ok_neg_p]]
+                x_neg = float(np.mean(p_neg))
+                y_neg = min(float(np.mean(a_neg)), float(ky[0]) - 0.5)
+                if x_neg < float(kx[0]) - 0.25:
+                    kx = [x_neg] + list(kx)
+                    ky = [y_neg] + list(ky)
         else:
-            kx, ky = s1_mono_cal(oos_pts[k][ok_side], outs[k][0][ok_side], min_bin=12 if (tf_min >= 5 and ok_side.sum() >= 1500) else 25)
+            kx, ky = s1_mono_cal(oos_pts[k][ok_side], outs[k][0][ok_side], min_bin=25)
         cal_pts[k] = (kx, ky)
         exp_n_k = np.interp(np.nan_to_num(oos_pts[k], nan=-1e6), kx, ky)
         e = s1_option_ev(exp_n_k, atr_pts, hold_eff_m, cost, delta=delta, is_expiry=is_exp_arr, iv_chg=iv_chg_arr)
@@ -896,10 +993,11 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
         base_allow = allow_call_entry if side_sgn > 0 else allow_put_entry
         side_lbl = "CALL" if side_sgn > 0 else "PUT"
         if sel_days >= 200:
-            def_min_tr = (25 if side_sgn > 0 else 15) if enforce_struct else max(35, int(round(sel_days * (0.065 if side_sgn > 0 else 0.04))))
+            def_min_tr = 30 if (tf_min >= 5 and enforce_struct and sel_days >= 500) else ((25 if side_sgn > 0 else 15) if enforce_struct else max(35, int(round(sel_days * (0.065 if side_sgn > 0 else 0.04)))))
             min_side_tr = int(R.get("min_side_trades_call" if side_sgn > 0 else "min_side_trades_put", def_min_tr))
         else:
             min_side_tr = max(8 if enforce_struct else 12, int(round(sel_days * (0.14 if side_sgn > 0 else 0.05))))
+        min_non_vol = 8 if (tf_min >= 5 and enforce_struct and sel_days >= 500 and "min_non_vol_trades" not in R) else int(R.get("min_non_vol_trades", 0))
         for si_i, (hold_m, tx_i, ts_i) in enumerate(active_setups):
             key_i = (si_i, side_sgn)
             opp_i = (si_i, -side_sgn)
@@ -951,7 +1049,10 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
                     for f_idx, f_id in enumerate(sel_folds):
                         fold_scores[f_idx, trial_j] = float(tr_s[f_tr == f_id, 2].sum())
                 trial_j += 1
-                if st_s["trades"] >= min_side_tr and st_s.get("avg_pts", -1) > 0:
+                non_vol_ok = True
+                if min_non_vol > 0 and len(tr_s):
+                    non_vol_ok = int(sum(reg_at[int(r_i)] != "VOLATILE" for r_i in tr_s[:, 0])) >= min_non_vol
+                if st_s["trades"] >= min_side_tr and non_vol_ok and st_s.get("avg_pts", -1) > 0:
                     if best_s is None or float(st_s.get("sharpe", 0.0)) > float(best_s[2].get("sharpe", 0.0)):
                         best_s = (si_i, thr_i, st_s, True)
         if best_s is None:
@@ -1091,8 +1192,8 @@ def s1_train(d: pd.DataFrame, bank=None, vix=None, cost: float | None = None, ru
         np.nan_to_num(y1[rv], nan=0.5),
     ])
     live, regime_models, gbdt_live = fit_live_scalp_heads(
-        X, rv, Ylive, allow_call, allow_put, reg_at, outs, active_setups, si_mid, tx_mid, L, S, d, atr_pts, dir_rep, l2, l2_reg,
-        feat_names=list(F.columns),
+        X, rv, Ylive, fit_call_pool, fit_put_pool, reg_at, outs, active_setups, si_mid, tx_mid, L, S, d, atr_pts, dir_rep, l2, l2_reg,
+        feat_names=list(F.columns), tf_min=tf_min, n_days=n_days,
     )
     side_fits = live.pop("_side_fits")
     for idx_side, (key_name, k) in enumerate((("long", L), ("short", S))):

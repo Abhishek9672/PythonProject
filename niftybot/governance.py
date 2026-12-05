@@ -97,7 +97,9 @@ class ProdScalpConfig(_FrozenConfigMapping):
     portfolio_max_option_prem_pct: float = 35.0
     max_directional_positions: int = 2
     # Deterministic tick-level rupee stop, profit-only trail & dead-money scratch
-    max_position_loss_rs: float = 2000.0      # hard net rupee stop per scalp position
+    max_position_loss_rs: float = 2000.0      # hard net rupee stop per 1m scalp position
+    tf5m_risk_pct: float = 2.5                # max % of capital at ATR stop on 5m/15m scalps (₹2,500 on ₹1L)
+    tf5m_max_position_loss_rs: float = 2500.0 # hard per-position stop budget for 5m/15m scalps
     trail_arm_net_rs: float = 2150.0          # arm ₹2,000 trail ONLY once net profit >= +₹2,150 (locks >= +₹150 net)
     trail_step_rs: float = 2000.0             # exit when net P&L pulls back ₹2,000 from peak_net_rs
     dead_money_sec: int = 180                 # scratch stalling scalps after 180s if impulse failed

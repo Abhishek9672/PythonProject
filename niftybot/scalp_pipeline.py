@@ -517,7 +517,12 @@ def check_room_to_target(
     cost_pts = float(r.get("live_cost_pts") or r.get("cost_pts") or 2.0)
     delta = max(0.25, float(r.get("delta") or 0.5))
     be_buf = cost_pts / delta + 0.5
-    trail_arm_pts = max(one_r, 1.0 * atr_pts, be_buf + 0.4 * atr_pts)
+    tf_m_room = int(r.get("tf_min") or 1)
+    trail_arm_pts = (
+        max(0.90 * atr_pts, be_buf + 0.35 * atr_pts)
+        if tf_m_room == 5
+        else max(one_r, 1.0 * atr_pts, be_buf + 0.4 * atr_pts)
+    )
     tgt_p = float(target_pts) if target_pts is not None else float((r.get("setup") or {}).get("target_pts") or 0.0)
     target_cap = max(trail_arm_pts, tgt_p) if tgt_p > 0 else trail_arm_pts
     min_gap = max(2.5, 0.18 * one_r)  # Levels closer than ~2.5p are being actively broken right now
@@ -534,17 +539,25 @@ def check_room_to_target(
         elif warn_to_target and trail_arm_pts <= dist < target_cap:
             warn_levels.append((label, round(lv, 1), round(dist, 1)))
 
-    # 1) Session VWAP (outside mean-reverting RANGE), Opening Range (up to trail-arm), & OI Walls (warn between trail-arm & target)
+    # 1) Session VWAP (outside mean-reverting RANGE), Opening Range (up to trail-arm unless already broken earlier today), & OI Walls
     reg_now = str(r.get("regime") or "UP")
     if reg_now != "RANGE":
         _check_ahead("Session VWAP", r.get("vwap"), warn_to_target=False)
 
+    sess_hi = max((float(x["h"]) for x in b1 if "h" in x), default=price)
+    sess_lo = min((float(x["l"]) for x in b1 if "l" in x), default=price)
     if side == "CALL":
-        _check_ahead("Opening Range High", r.get("orh"), warn_to_target=False)
+        orh_v = r.get("orh")
+        orh_cleared = bool(orh_v is not None and sess_hi > float(orh_v) + 0.4 * atr_pts)
+        if not orh_cleared:
+            _check_ahead("Opening Range High", orh_v, warn_to_target=False)
         if not oc.get("cached"):
             _check_ahead("Max Call-OI Wall", oc.get("call_wall"), warn_to_target=True)
     else:
-        _check_ahead("Opening Range Low", r.get("orl"), warn_to_target=False)
+        orl_v = r.get("orl")
+        orl_cleared = bool(orl_v is not None and sess_lo < float(orl_v) - 0.4 * atr_pts)
+        if not orl_cleared:
+            _check_ahead("Opening Range Low", orl_v, warn_to_target=False)
         if not oc.get("cached"):
             _check_ahead("Max Put-OI Wall", oc.get("put_wall"), warn_to_target=True)
 
@@ -713,12 +726,16 @@ def historical_backtest_gate_masks(
 
     est_dhi = np.full(n, np.nan)
     est_dlo = np.full(n, np.nan)
+    run_dhi = np.full(n, np.nan)
+    run_dlo = np.full(n, np.nan)
     reg_arr = ex["regime"].to_numpy()
     for s0, s1 in zip(starts, ends):
         m_len = s1 - s0
+        acc_h = np.maximum.accumulate(h[s0:s1])
+        acc_l = np.minimum.accumulate(lo[s0:s1])
+        run_dhi[s0:s1] = acc_h
+        run_dlo[s0:s1] = acc_l
         if m_len > 20:
-            acc_h = np.maximum.accumulate(h[s0:s1])
-            acc_l = np.minimum.accumulate(lo[s0:s1])
             est_dhi[s0 + 20 : s1] = acc_h[10 : m_len - 10]
             est_dlo[s0 + 20 : s1] = acc_l[10 : m_len - 10]
     not_up_reg = reg_arr != "UP"
@@ -738,7 +755,11 @@ def historical_backtest_gate_masks(
     def _room_masks(tx: float, ts: float) -> Tuple[np.ndarray, np.ndarray]:
         del tx  # Point 6: Only levels strictly before `trail_arm` block entry; levels between trail_arm and target warn!
         one_r = float(ts) * atr
-        trail_arm = np.maximum(one_r, np.maximum(1.0 * atr, be_buf + 0.4 * atr))
+        trail_arm = (
+            np.maximum(0.90 * atr, be_buf + 0.35 * atr)
+            if int(tf_min) == 5
+            else np.maximum(one_r, np.maximum(1.0 * atr, be_buf + 0.4 * atr))
+        )
         min_gap = np.maximum(2.5, 0.18 * one_r)
         min_day_gap = np.maximum(4.0, 0.25 * one_r)
 
@@ -752,15 +773,19 @@ def historical_backtest_gate_masks(
                 dist = c - lvl
                 return np.isfinite(lvl) & (dist > mg) & (dist < trail_arm)
 
+        with np.errstate(invalid="ignore"):
+            orh_unbroken = ~(np.isfinite(orh) & (run_dhi > orh + 0.4 * atr))
+            orl_unbroken = ~(np.isfinite(orl) & (run_dlo < orl - 0.4 * atr))
+
         blk_c = (
             (_obs_c(vwap, min_gap) & not_range_reg)
-            | _obs_c(orh, min_gap)
+            | (_obs_c(orh, min_gap) & orh_unbroken)
             | _obs_c(pdh, min_gap)
             | (_obs_c(est_dhi, min_day_gap) & not_up_reg)
         )
         blk_p = (
             (_obs_p(vwap, min_gap) & not_range_reg)
-            | _obs_p(orl, min_gap)
+            | (_obs_p(orl, min_gap) & orl_unbroken)
             | _obs_p(pdl, min_gap)
             | (_obs_p(est_dlo, min_day_gap) & not_dn_reg)
         )

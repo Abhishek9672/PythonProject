@@ -36,11 +36,13 @@ class LiveFeed:
       3. Yahoo quote, every ~2 s                     - last resort
     The poller only runs while the stream is silent, so there is never double traffic.
     """
-    NSE_EVERY, YAHOO_EVERY, STREAM_SILENT = 1.0, 1.5, 4.0
+    NSE_EVERY, YAHOO_EVERY, STREAM_SILENT = 0.5, 0.8, 2.0
 
-    def __init__(self, feed, on_tick, angel: "AngelData | None" = None, stop=None, on_extra=None):
+    def __init__(self, feed, on_tick, angel: "AngelData | None" = None, stop=None, on_extra=None, chain_spot_fn=None):
         self.feed, self.on_tick, self.angel = feed, on_tick, angel
         self.on_extra = on_extra                     # Bank Nifty + India VIX from the same NSE reply
+        self.chain_spot_fn = chain_spot_fn
+        self._last_nse_idx_px: float | None = None
         self.extra: dict = {}
         self.stop = stop or STOP_REQUESTED
         self.last: float | None = None
@@ -126,13 +128,22 @@ class LiveFeed:
                 px = nse_index_last(js)
                 if px:
                     self.nse_fail = 0
+                    use_px = float(px)
+                    if self.chain_spot_fn is not None and self._last_nse_idx_px == use_px:
+                        try:
+                            ch_px = self.chain_spot_fn()
+                            if ch_px and abs(float(ch_px) - use_px) >= 1.5:
+                                use_px = float(ch_px)
+                        except Exception:
+                            pass
+                    self._last_nse_idx_px = float(px)
                     self.extra = {"bank": nse_index_last(js, "NIFTY BANK"), "vix": nse_index_last(js, "INDIA VIX")}
                     if self.on_extra:
                         try:
                             self.on_extra(self.extra, time.time())
                         except Exception as e:
                             log.warning("on_extra callback failed: %s", e)
-                    self._emit(px, "NSE live", recv_ms=rtt_ms)
+                    self._emit(use_px, "NSE live", recv_ms=rtt_ms)
                     return self.NSE_EVERY
                 self.nse_fail += 1
                 self.total_errors += 1

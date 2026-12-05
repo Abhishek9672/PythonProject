@@ -42,6 +42,7 @@ SCALP_EXTRA_SCHEMA_COLS: tuple[tuple[str, str], ...] = (
     ("peak_opt_pts", "REAL"),
     ("peak_rs", "REAL"),
     ("capture_pct", "REAL"),
+    ("trigger", "TEXT"),
 )
 
 
