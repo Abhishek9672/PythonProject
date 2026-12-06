@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hmac
 import json
 import logging
 import subprocess
@@ -55,7 +56,7 @@ def _nb() -> Any:
 def _verify_csrf_token(x_token: Optional[str]) -> bool:
     nb = _nb()
     expected = str((nb._DASH or {}).get("token") or "")
-    return bool(x_token and expected and x_token == expected)
+    return bool(x_token and expected and hmac.compare_digest(str(x_token), expected))
 
 
 def _verify_same_origin(request: Request, allowed_hosts: Sequence[str]) -> bool:
@@ -83,10 +84,15 @@ def _start_live_runtime(spawn_worker: bool = True, live: bool = False, broker: s
     use_live = bool(live or nb.IS_LIVE)
     live_adapter = None
     if use_live:
-        from .brokers import create_live_scalp_adapter
+        from .live_scalp import create_live_scalp_adapter
         from .worker_service import verify_live_worker_authorization
 
         verify_live_worker_authorization(live=True, auto=False)
+        from .angel_mode import live_evidence_check
+
+        ev_ok, ev = live_evidence_check(None, max_age_s=0.0)
+        if not ev_ok:
+            raise PermissionError(f"Live scalping refused - no proven forward edge yet: {ev.get('why')}")
         nb.use_live_files()
         live_adapter = create_live_scalp_adapter(broker_name=broker)
 
@@ -133,11 +139,18 @@ def _start_live_runtime(spawn_worker: bool = True, live: bool = False, broker: s
             nb.S1_PRACTICE["mode"] = "discovery"
             try:
                 pm_file.write_text(json.dumps({"on": True, "mode": "discovery", "paper_lots": paper_lots}))
-            except Exception:
-                pass
+            except Exception as exc:
+                log.warning("_start_live_runtime: ignored error: %s", exc)
         if not _cfg.is_test_runner():
             nb.S1_PRACTICE["paper_lots"] = paper_lots
             nb.CFG.risk.capital = max(float(nb.CFG.risk.capital), 100_000.0 * paper_lots)
+    if live_adapter is None:
+        try:
+            from .angel_mode import restore_execution_mode_state
+
+            log.info("Execution mode restored: %s", restore_execution_mode_state(scalp, nb.S1_PRACTICE))
+        except Exception as exc_mode:
+            log.warning("Could not restore execution mode (%s) - staying in paper", exc_mode)
     if live_adapter is not None:
         try:
             rec_st = scalp.reconcile_live_startup()
@@ -476,13 +489,15 @@ def create_app(
         from .angel_mode import get_angel_execution_status, save_angel_credentials, verify_angel_smartapi_session
 
         nb = _nb()
-        save_angel_credentials(
+        saved = save_angel_credentials(
             api_key=req.api_key,
             client_code=req.client_code,
             pin=req.pin,
             totp_secret=req.totp_secret,
             static_ip=req.static_ip,
         )
+        if saved.get("error"):
+            return JSONResponse(status_code=400, content={"ok": False, "error": saved["error"]})
         ok, res = verify_angel_smartapi_session(wire_feeds=True)
         sc = getattr(nb, "_ACTIVE_SCALP", None)
         if sc is not None and (sc.M or {}).get("ok"):
@@ -511,6 +526,7 @@ def create_app(
             live_lots=req.live_lots,
             mirror_practice=req.mirror_practice,
             confirm_live=req.confirm_live,
+            allow_pilot_override=req.allow_pilot_override,
         )
         if sc is not None:
             sc.invalidate_today()

@@ -22,6 +22,9 @@ _HAS_MODERN_STACK = all(
     for mod in ("fastapi", "pydantic", "apscheduler", "duckdb", "pyarrow", "httpx")
 )
 
+import os  # noqa: E402
+
+os.environ["NIFTYBOT_TEST_MODE"] = "1"
 import nifty50_bot as _b_mod  # noqa: E402
 
 b: Any = _b_mod

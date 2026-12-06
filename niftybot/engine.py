@@ -70,8 +70,8 @@ class Bot(_BotOpsMixin):
                             p_lots = int(pm_d["paper_lots"])
                     _prac_b["paper_lots"] = p_lots
                     _cfg_b.CFG.risk.capital = max(float(_cfg_b.CFG.risk.capital), 100_000.0 * p_lots)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.warning("__init__: ignored error: %s", exc)
         elif broker == "zerodha":
             self.broker = ZerodhaBroker()
         else:

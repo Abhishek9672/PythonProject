@@ -441,6 +441,41 @@ export interface AngelExecutionStatus {
   static_ip?: string;
   available_cash_rs?: number | null;
   last_error?: string;
+  live_evidence?: {
+    ok: boolean;
+    why?: string;
+    trades?: number | null;
+    min_trades?: number | null;
+    disabled?: boolean;
+  };
+  order_stream?: {
+    connected: boolean;
+    healthy: boolean;
+    connects: number;
+    cached_orders: number;
+    last_msg_age_s?: number | null;
+    last_error?: string;
+  } | null;
+  playbook_learning?: {
+    trades_analyzed: number;
+    playbooks: Record<
+      string,
+      {
+        trades: number;
+        win_pct: number;
+        avg_rs_1lot: number;
+        net_rs_1lot: number;
+        consec_losses: number;
+        state: "hot" | "guarded" | "neutral";
+      }
+    >;
+    midday: {
+      trades: number;
+      win_pct?: number;
+      avg_rs_1lot?: number;
+      guarded: boolean;
+    };
+  };
 }
 
 export interface ScalpState {

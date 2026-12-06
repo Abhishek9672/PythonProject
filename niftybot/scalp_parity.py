@@ -22,6 +22,7 @@ from .governance import (
     s1_sim_option_pnl,
 )
 from .intraday_model import LogitModel, m5_apply_cal
+from .logs import log
 from .scalp_v4 import (
     FastHistGBDT,
     apply_open_position_action,
@@ -954,8 +955,8 @@ def execute_scalp_desk_action(
                     if int(practice_cfg.get("paper_lots") or 0) > 0:
                         pm_payload["paper_lots"] = int(practice_cfg["paper_lots"])
                     (_cfg_mod.BASE_DIR / "practice_mode.json").write_text(json.dumps(pm_payload))
-            except Exception:
-                pass
+            except Exception as exc:
+                log.warning("execute_scalp_desk_action: ignored error: %s", exc)
             return 200, {"ok": True, "on": practice_cfg["on"], "mode": practice_cfg["mode"], "research_only": True}
     return 400, {"error": "unknown scalp action"}
 

@@ -83,6 +83,8 @@ class SharedRiskBudget:
             sector_used_rs: dict[str, float] = {}
             all_time_realised_rs = 0.0
             net_beta_rs = 0.0
+            # Live Nifty reference for exposure maths when a position lacks its own entry spot (no hardcoded level)
+            spot_live = float(getattr(scalp_engine, "last_px", 0.0) or 0.0)
 
             # Read closed swing TRADE_LOG to split swing_stocks vs swing_options P&L accurately
             stk_closed_today = 0.0
@@ -121,7 +123,7 @@ class SharedRiskBudget:
                         sector_used_rs[sec] = sector_used_rs.get(sec, 0.0) + p.entry * p.qty
                         net_beta_rs += p.entry * p.qty
                     for o in st.options.values():
-                        spot_ref = float(o.entry_spot or 25000.0)
+                        spot_ref = float(o.entry_spot or spot_live)
                         delta_eq = 0.30 if getattr(o, "short_strike", None) else 0.50
                         net_beta_rs += (1.0 if o.kind == "CE" else -1.0) * delta_eq * spot_ref * o.qty
 
@@ -200,7 +202,7 @@ class SharedRiskBudget:
             m5_prem = m5_prem_unit * lot * m5_lots_open if m5p else 0.0
             m5_risk = (0.5 * float(m5p.get("stop_pts", 25.0)) + 2.5) * lot * m5_lots_open if m5p else 0.0
             if m5p:
-                spot_m5 = float(m5p.get("entry") or 25000.0)
+                spot_m5 = float(m5p.get("entry") or spot_live)
                 net_beta_rs += (1.0 if m5p.get("side") == "CALL" else -1.0) * 0.5 * spot_m5 * lot * m5_lots_open
             books["m5_advisor"] = {
                 "execution": True,
@@ -258,7 +260,7 @@ class SharedRiskBudget:
                 )
                 prem_rs = round(float(active.get("used", 0.0)), 0) if active else 0.0
                 if is_exec and active:
-                    spot_sc = float(active.get("entry") or 25000.0)
+                    spot_sc = float(active.get("entry") or spot_live)
                     lots_sc = int(active.get("lots") or 1)
                     d_sc = float(active.get("delta") or 0.5)
                     net_beta_rs += (1.0 if active.get("side") == "CALL" else -1.0) * d_sc * spot_sc * lot * lots_sc

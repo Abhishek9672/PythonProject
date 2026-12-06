@@ -14,37 +14,76 @@ import pandas as pd
 from .advisor import M5_OPTION_RULES
 from .config import CFG, IST, KILL_FILE, RISK_LOCK_FILE, today_ist
 from .context_filter import (
-    AsyncContextFilter, apply_live_scalp_gates, context_ab_summary, evaluate_ticket_gates,
-    fetch_archived_scalp_trades_db, manage_scalp_tick, manual_ticket_precheck,
-    persist_closed_scalp, rotate_csv_if_oversized, seed_scalp_trades_db, settle_live_scalp_close,
+    AsyncContextFilter,
+    apply_live_scalp_gates,
+    context_ab_summary,
+    enrich_scalp_today_recent,
+    evaluate_ticket_gates,
+    fetch_archived_scalp_trades_db,
+    manage_scalp_tick,
+    manual_ticket_precheck,
+    persist_closed_scalp,
+    rotate_csv_if_oversized,
+    seed_scalp_trades_db,
+    settle_live_scalp_close,
 )
 from .execdb import Alerter
 from .flow import flow_last_recorded
 from .governance import (
-    PROD_SCALP_CONFIG, DriftMonitor, RiskLockTimeoutError, cross_process_risk_lock,
-    is_nse_trading_session, is_regular_session_timestamp, s1_config_fingerprint,
-    s1_feed_gate, s1_sim_entry_fill, s1_sim_option_pnl, s1_write_open_pos,
+    PROD_SCALP_CONFIG,
+    DriftMonitor,
+    RiskLockTimeoutError,
+    cross_process_risk_lock,
+    is_nse_trading_session,
+    is_regular_session_timestamp,
+    s1_config_fingerprint,
+    s1_feed_gate,
+    s1_sim_entry_fill,
+    s1_sim_option_pnl,
+    s1_write_open_pos,
 )
 from .history5m import HIST1_DIR, hist5_merge
+from .live_scalp import anchor_reconciled_spot, evaluate_live_playbook_learning
 from .logs import log
 from .optionchain import oc_last_recorded, oc_premium_at
 from .portfolio_risk import RISK_BUDGET, portfolio_exposure, portfolio_risk_check
 from .scalp import (
-    S1_LOG_FILE, S1_PAPER_RISK, S1_PRACTICE, S1_RULES, S1_SYMS, TickBars, _merge_prefer,
-    s1_clean, s1_combine, s1_cost_pts, s1_days, s1_get_model, s1_history,
-    s1_practice_check, s1_public, s1_reading,
+    S1_LOG_FILE,
+    S1_PAPER_RISK,
+    S1_PRACTICE,
+    S1_RULES,
+    S1_SYMS,
+    TickBars,
+    _merge_prefer,
+    s1_clean,
+    s1_combine,
+    s1_cost_pts,
+    s1_days,
+    s1_get_model,
+    s1_history,
+    s1_practice_check,
+    s1_public,
+    s1_reading,
 )
 from .scalp_parity import execute_scalp_desk_action
 from .scalp_pipeline import (
-    build_chart_bars_1m, build_engine_pipeline_bundle, ensure_fii_dii_history,
-    fetch_and_append_nse_fii_dii, s1_resample_ohlcv,
+    build_chart_bars_1m,
+    build_engine_pipeline_bundle,
+    ensure_fii_dii_history,
+    fetch_and_append_nse_fii_dii,
+    s1_resample_ohlcv,
 )
 from .scalp_v4 import (
-    STOP_EXIT_REASONS, build_live_related_factor_row, build_scalp_close_row, build_scalp_today_report,
-    enrich_open_position_status, load_scalp_trades_synced, rescore_open_position, s1_write_bar_log,
+    STOP_EXIT_REASONS,
+    build_live_related_factor_row,
+    build_scalp_close_row,
+    build_scalp_today_report,
+    enrich_open_position_status,
+    load_scalp_trades_synced,
+    rescore_open_position,
+    s1_write_bar_log,
 )
 from .sizing import drawdown_multiplier, nifty_lot_size
-
 
 _PAPER_LOTS_MEM: dict = {"mtime": None, "lots": 0}
 
@@ -52,6 +91,7 @@ _PAPER_LOTS_MEM: dict = {"mtime": None, "lots": 0}
 def _live_paper_lots() -> int:
     """Return standard paper lot count (`CFG.options.paper_lots` = 5, or `data/practice_mode.json` override)."""
     import json as _json
+
     from . import config as _c
 
     if _c.IS_LIVE:
@@ -71,8 +111,8 @@ def _live_paper_lots() -> int:
             if _PAPER_LOTS_MEM["lots"] > 0:
                 S1_PRACTICE["paper_lots"] = _PAPER_LOTS_MEM["lots"]
                 return int(_PAPER_LOTS_MEM["lots"])
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug("_live_paper_lots: ignored error: %s", exc)
     use_lots = explicit if explicit > 0 else default_lots
     S1_PRACTICE["paper_lots"] = use_lots
     return use_lots
@@ -89,8 +129,7 @@ def s1_account() -> dict:
 
 def s1_size(stop_pts: float, cost: float, premium: float | None, delta: float = 0.5,
             capital: float | None = None, drawdown_pct: float | None = None, tf_min: int = 1) -> dict:
-    """How many lots a scalp may use: ATR stop risk <= min(risk_pct of capital, hard position cap)
-    AND premium paid <= premium_pct of capital, scaled down during portfolio drawdowns."""
+    """Lots allowed: ATR stop risk <= min(risk_pct of capital, hard cap) AND premium <= premium_pct, drawdown-scaled."""
     A = s1_account()
     cap = A["capital"] if capital is None else float(capital)
     dd_mult = drawdown_multiplier(drawdown_pct)
@@ -122,16 +161,22 @@ def s1_size(stop_pts: float, cost: float, premium: float | None, delta: float = 
         if risk_lot <= one_lot_5m_cap:
             by_risk = 1
     by_prem = int(cap * A["premium_pct"] / 100 * dd_mult // (prem * lot))
+    # 1-lot Angel One real pilot floor on funded ₹25k-₹1L accounts: allow 1 lot when premium <= 55% of cash
+    # (leaving >=45% cash cushion) and 1-lot stop risk <= min(3.2% of cash, hard position loss cap).
+    if capital is not None and cap >= 25_000.0 and risk_lot > 0:
+        if by_prem == 0 and (prem * lot) <= (cap * 0.55 * dd_mult):
+            by_prem = 1
+        if by_risk == 0 and risk_lot <= min(cap * 0.032, float(PROD_SCALP_CONFIG["max_position_loss_rs"])) * dd_mult:
+            by_risk = 1
     lots = max(0, min(by_risk, by_prem))
     why = "" if lots else ("stop too wide for the risk limit" if by_risk < 1 else "premium too high for the account")
     return {"lots": lots, "premium": round(prem, 2), "used": round(prem * lot * lots, 0),
-            "risk_rs": round(risk_lot * lots, 0), "risk_pct": round(risk_lot * lots / cap * 100, 2),
+            "risk_rs": round(risk_lot * lots, 0), "risk_pct": round(risk_lot * lots / max(cap, 1.0) * 100, 2),
             "by_risk": by_risk, "by_premium": by_prem, "dd_mult": dd_mult, "skip": why}
 
 
 class ScalpPaper:
-    """Opens a paper scalp on a confirmed signal (or 2-step verified manual order) and closes it on
-    target / stop / trailing-lock / time from live ticks, with realistic bid/ask/slippage/gamma/theta fills."""
+    """Paper/live scalp book: opens on a confirmed signal or 2-step manual order; exits on target/stop/trail/time."""
     COLS = ["kind", "side", "entry_time", "entry", "target", "stop", "exit_by", "exit_time", "exit",
             "reason", "nifty_pts", "option_pts", "rs_lot", "regime", "ev", "lots", "premium", "used", "rs",
             "config_id", "quality_score", "fill_ratio", "slippage_pts", "spread_pts", "valid",
@@ -223,16 +268,30 @@ class ScalpPaper:
                 el_db_s = (now - xt).total_seconds()
                 if same_d_db and 0.0 <= el_db_s < stop_cd_s:
                     return f"post-stop cooldown: {int(math.ceil(stop_cd_s - el_db_s))}s left after {last_row.get('side')} {last_why}"
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("entry_guard: ignored error: %s", exc)
         is_disc_prac = bool(kind_filter == "practice" and S1_PRACTICE.get("mode") == "discovery")
-        pnl = float(pd.to_numeric(today["rs"], errors="coerce").fillna(0).sum())
-        loss_pct_cap = float(S1_PRACTICE.get("discovery_daily_loss_pct", 15.0)) if is_disc_prac else float(S1_PAPER_RISK["daily_loss_pct"])
-        paper_lots_n = max(1, int(S1_PRACTICE.get("paper_lots") or 1)) if self.live_adapter is None else 1
-        eff_cap_guard = max(float(s1_account()["capital"]), 100_000.0 * paper_lots_n) if paper_lots_n > 1 else float(s1_account()["capital"])
+        live_prac = bool(kind_filter == "practice" and self.live_adapter is not None and getattr(self.live_adapter, "mirror_practice", False))
+        use_live_guard = self.live_adapter is not None and (kind_filter != "practice" or live_prac)
+        live_cash = self.live_adapter.live_capital() if use_live_guard else None
+        if live_cash is not None and live_cash <= 0.0:
+            if kind_filter != "practice":
+                return "live broker funds unavailable — new live entries paused"
+            live_cash = None
+        if live_cash is not None:
+            lots_cap = float(max(1, int(getattr(self.live_adapter, "pilot_max_lots", 1))))
+            r_lots = pd.to_numeric(today["lots"], errors="coerce").fillna(1.0).clip(lower=1.0) if "lots" in today.columns else 1.0
+            pnl = float((pd.to_numeric(today["rs"], errors="coerce").fillna(0.0) * (lots_cap / r_lots).clip(upper=1.0)).sum())
+            loss_pct_cap = 10.0 if is_disc_prac else float(S1_PAPER_RISK["daily_loss_pct"])
+            eff_cap_guard = max(float(live_cash), 25_000.0)
+        else:
+            pnl = float(pd.to_numeric(today["rs"], errors="coerce").fillna(0).sum())
+            loss_pct_cap = float(S1_PRACTICE.get("discovery_daily_loss_pct", 15.0)) if is_disc_prac else float(S1_PAPER_RISK["daily_loss_pct"])
+            paper_lots_n = max(1, int(S1_PRACTICE.get("paper_lots") or 1)) if self.live_adapter is None else 1
+            eff_cap_guard = max(float(s1_account()["capital"]), 100_000.0 * paper_lots_n) if paper_lots_n > 1 else float(s1_account()["capital"])
         limit = -eff_cap_guard * loss_pct_cap / 100
         if pnl <= limit:
-            return f"daily paper loss ₹{abs(pnl):,.0f} reached the ₹{abs(limit):,.0f} circuit breaker"
+            return f"daily loss ₹{abs(pnl):,.0f} reached the ₹{abs(limit):,.0f} circuit breaker"
         losses = 0
         for pnl_one in pd.to_numeric(today["rs"], errors="coerce").fillna(0).iloc[::-1]:
             if pnl_one >= 0:
@@ -266,24 +325,51 @@ class ScalpPaper:
                 tf_min=int(R.get("tf_min") or 1),
             )
             if blocked:
-                self.last_skip = {"time": now.strftime("%H:%M"), "side": side, "kind": kind, "why": blocked,
-                                  "risk_1lot": 0}
+                self.last_skip = {"time": now.strftime("%H:%M"), "side": side, "kind": kind, "why": blocked, "risk_1lot": 0}
                 return None
         sg = 1 if side == "CALL" else -1
         st = R["setup"]
         delta = float(R.get("delta", 0.5))
-        z = s1_size(
-            st["stop_pts"], R["cost_pts"], premium, delta=delta,
-            drawdown_pct=drawdown_pct, tf_min=int(R.get("tf_min") or 1),
+        live_skip_note = str(R.get("_live_skip_reason") or "")
+        want_live_prac = bool(
+            kind == "practice"
+            and self.live_adapter is not None
+            and bool(getattr(self.live_adapter, "mirror_practice", False))
+            and not bool(R.get("_live_skip_by_learner"))
         )
+        live_k = bool(self.live_adapter) and (kind in ("signal", "manual") or want_live_prac)
+        if live_k and hasattr(self.live_adapter, "has_active_live_position") and self.live_adapter.has_active_live_position():
+            if kind == "practice":
+                live_k = False
+                live_skip_note = "another live NFO position is already open (1-position mutex)"
+            else:
+                self.last_skip = {"time": now.strftime("%H:%M"), "side": side, "kind": kind,
+                                  "why": "another live NFO position is already open", "risk_1lot": 0}
+                return None
+        live_block = self.live_adapter.entry_block_reason(now) if live_k else None
+        if live_block and kind == "practice":
+            live_k = False
+            live_skip_note = live_block
+            live_block = None
+        live_cap_rs = self.live_adapter.live_capital() if live_k else None
+        z = s1_size(st["stop_pts"], R["cost_pts"], premium, delta=delta, drawdown_pct=drawdown_pct,
+                    tf_min=int(R.get("tf_min") or 1), capital=live_cap_rs)
+        if live_block or (live_k and self.live_adapter.cap_lots(z["lots"]) <= 0):
+            z = {**z, "lots": 0, "skip": live_block or z["skip"] or "live broker funds unavailable"}
         if not z["lots"]:
             self.last_skip = {"time": now.strftime("%H:%M"), "side": side, "kind": kind, "why": z["skip"],
                               "risk_1lot": round((delta * st["stop_pts"] + R["cost_pts"]) * s1_account()["lot"], 0)}
             return None
 
-        live_k = self.live_adapter and (kind in ("signal", "manual") or (kind == "practice" and getattr(self.live_adapter, "mirror_practice", False)))
         paper_std_lots = _live_paper_lots() if not live_k else 0
         lots = self.live_adapter.cap_lots(z["lots"]) if live_k else (paper_std_lots if paper_std_lots > 0 else z["lots"])
+        # When user arms multi-lot pilot (e.g. 3L) on a ₹25k-₹5L account, allow up to `pilot_max_lots`
+        # whenever actual Angel cash covers `premium * lot * lots <= 85%` of cash (leaving >=15% cushion).
+        if live_k and self.live_adapter.pilot_max_lots > lots and live_cap_rs is not None and 25_000.0 <= live_cap_rs < 500_000.0:
+            lot_sz_live = s1_account()["lot"]
+            affordable = int((live_cap_rs * 0.85) // max(1.0, float(z["premium"]) * lot_sz_live))
+            if affordable > lots:
+                lots = self.live_adapter.cap_lots(affordable)
         prem_used = z["premium"]
         used_rs = round(prem_used * s1_account()["lot"] * lots, 0)
         risk_rs = round((delta * abs(st["stop_pts"]) + R["cost_pts"]) * s1_account()["lot"] * lots, 0)
@@ -322,7 +408,7 @@ class ScalpPaper:
         ctx_snap = R.get("context") or {}
         hold_m = int(st.get("hold_min") or st["hold"])
         ext_hold_m = hold_m + max(5, hold_m // 2)
-        sess_close_cap = now.replace(hour=15, minute=25, second=0, microsecond=0)
+        sess_close_cap = now.replace(hour=15, minute=10 if live_k else 25, second=0, microsecond=0)  # live flat by 15:10
         exit_dt = now + timedelta(minutes=hold_m)
         hard_dt = now + timedelta(minutes=ext_hold_m)
         if now < sess_close_cap:
@@ -363,7 +449,8 @@ class ScalpPaper:
                     "valid": is_valid,
                     "mfe_pts": 0.0, "mae_pts": 0.0, "peak_opt_pts": -round(float(R["cost_pts"]), 2),
                     "peak_net_rs": -round(R["cost_pts"] * s1_account()["lot"] * lots, 0),
-                    "trailed": False, "rupee_trailed": False, "auto_partial_done": False, **fill_meta}
+                    "trailed": False, "rupee_trailed": False, "auto_partial_done": False,
+                    "live_skipped_reason": live_skip_note, **fill_meta}
         log.info(
             "SCALP_ENTRY_DIAG side=%s kind=%s regime=%s d_vwap_atr=%+.2f entry_iv=%s iv_chg=%s vix_jump_30m=%s put_iv_jump_30m=%s trigger=%s",
             side, kind, R.get("regime"), vwap_dist_atr, self.pos["entry_iv"], self.pos["entry_iv_chg"],
@@ -377,7 +464,11 @@ class ScalpPaper:
         """Run live NFO BUY + broker SL-L placement and disk snapshot outside `ScalpEngine.lock`."""
         if not pos:
             return
-        if self.live_adapter and (pos.get("kind") in ("signal", "manual") or (pos.get("kind") == "practice" and getattr(self.live_adapter, "mirror_practice", False))):
+        can_live = not pos.get("live_skipped_reason") and (
+            pos.get("kind") in ("signal", "manual")
+            or (pos.get("kind") == "practice" and bool(getattr(self.live_adapter, "mirror_practice", False)))
+        )
+        if self.live_adapter and can_live:
             self.live_adapter.on_open(pos)
             if pos.get("live_entry_rejected"):
                 self.last_skip = {
@@ -461,7 +552,7 @@ class ScalpPaper:
             return []
         rows_p = list(P.pop("_pending_partial_rows", []))
         if rows_p:
-            if self.live_adapter and P.get("live_opened") and (P.get("kind") in ("signal", "manual") or getattr(self.live_adapter, "mirror_practice", False)):
+            if self.live_adapter and P.get("live_opened"):
                 for prow in rows_p:
                     if hasattr(self.live_adapter, "on_partial_close"):
                         self.live_adapter.on_partial_close(P, int(prow.get("lots") or 0))
@@ -502,6 +593,7 @@ class ScalpPaper:
         P = self.pos
         if not P or not price:
             return None, None
+        anchor_reconciled_spot(P, float(price))
         reason, net_rs, _ = manage_scalp_tick(
             P, float(price), now, delta=delta, trail=self.trail, realistic=self.realistic,
             chain_pub=chain_pub, flow_pub=flow_pub, vwap=vwap,
@@ -566,68 +658,7 @@ class ScalpPaper:
             A["shared_capital"] = True
         t_df = ScalpPaper.trades()
         rep = build_scalp_today_report(t_df, A, day)
-        if len(t_df):
-            t_sorted = t_df.sort_values("entry_time")
-            for kind in ("signal", "manual", "practice", "shadow"):
-                if kind not in rep or int(rep[kind].get("trades") or 0) <= 15:
-                    continue
-                allk = t_sorted[t_sorted["kind"] == kind]
-                if kind in ("signal", "manual") and len(allk):
-                    allk = allk[pd.to_numeric(allk["valid"], errors="coerce").fillna(1).astype(int) == 1]
-                k = allk[allk["entry_time"].astype(str).str[:10] == str(day)]
-                if not len(k):
-                    continue
-                start_bal = float(rep[kind].get("start") or A["capital"])
-                bal = start_bal + pd.to_numeric(k["rs"], errors="coerce").fillna(0.0).cumsum()
-                rows = k.assign(
-                    balance=bal.round(0),
-                    entry_time=k["entry_time"].astype(str).str[11:16],
-                    exit_time=k["exit_time"].astype(str).str[11:16],
-                )
-                last_cols = ["side", "entry_time", "exit_time", "reason", "lots", "option_pts", "rs", "balance"]
-                if "trigger" in rows.columns:
-                    rows = rows.assign(trigger=rows["trigger"].fillna("").astype(str))
-                    last_cols.append("trigger")
-                rep[kind]["last"] = rows.iloc[::-1][last_cols].head(200).to_dict("records")
-            if len(t_sorted) > 14:
-                work = t_sorted.tail(100).iloc[::-1]
-                full_recent = []
-                for _, r in work.iterrows():
-                    et = str(r.get("entry_time") or "")
-                    xt = str(r.get("exit_time") or "")
-                    rs_v = pd.to_numeric(r.get("rs"), errors="coerce")
-                    opt_v = pd.to_numeric(r.get("option_pts"), errors="coerce")
-                    lots_v = pd.to_numeric(r.get("lots"), errors="coerce")
-                    pk_v = pd.to_numeric(r.get("peak_rs"), errors="coerce")
-                    cp_v = pd.to_numeric(r.get("capture_pct"), errors="coerce")
-                    vw_v = pd.to_numeric(r.get("vwap_dist_atr"), errors="coerce")
-                    iv_v = pd.to_numeric(r.get("entry_iv"), errors="coerce")
-                    ivc_v = pd.to_numeric(r.get("iv_chg"), errors="coerce")
-                    en_v = pd.to_numeric(r.get("entry"), errors="coerce")
-                    ex_v = pd.to_numeric(r.get("exit"), errors="coerce")
-                    prem_v = pd.to_numeric(r.get("premium"), errors="coerce")
-                    buy_p = round(float(prem_v), 2) if pd.notna(prem_v) and float(prem_v) > 0 else None
-                    sell_p = round(buy_p + float(opt_v), 2) if buy_p is not None and pd.notna(opt_v) else None
-                    strike_v = int(round(float(en_v) / 50.0) * 50) if pd.notna(en_v) and float(en_v) > 0 else None
-                    full_recent.append({
-                        "kind": str(r.get("kind") or "signal"), "side": str(r.get("side") or "CALL"),
-                        "date": et[:10], "entry_time": et[11:16] if len(et) >= 16 else et,
-                        "exit_time": xt[11:16] if len(xt) >= 16 else xt,
-                        "entry": round(float(en_v), 2) if pd.notna(en_v) else None,
-                        "exit": round(float(ex_v), 2) if pd.notna(ex_v) else None,
-                        "strike": strike_v, "premium": buy_p, "sell_premium": sell_p,
-                        "reason": str(r.get("reason") or "exit"), "lots": max(1, int(lots_v)) if pd.notna(lots_v) else 1,
-                        "option_pts": round(float(opt_v), 1) if pd.notna(opt_v) else 0.0,
-                        "rs": round(float(rs_v), 0) if pd.notna(rs_v) else 0.0,
-                        "vwap_dist_atr": round(float(vw_v), 2) if pd.notna(vw_v) else None,
-                        "entry_iv": round(float(iv_v), 2) if pd.notna(iv_v) else None,
-                        "iv_chg": round(float(ivc_v), 2) if pd.notna(ivc_v) else None,
-                        "peak_rs": round(float(pk_v), 0) if pd.notna(pk_v) else None,
-                        "capture_pct": round(float(cp_v), 1) if pd.notna(cp_v) else None,
-                        "trigger": str(r.get("trigger") or "") if pd.notna(r.get("trigger")) else "",
-                    })
-                rep["recent_all"] = full_recent
-        return rep
+        return enrich_scalp_today_recent(rep, t_df, A, day)
 
 
 def s1_log(R: dict, model_id: str):
@@ -688,7 +719,8 @@ class ScalpEngine:
         """Point 5 & 22: Reconcile open NFO INTRADAY/MIS positions & SL-L orders when `live_adapter` is attached."""
         if self.paper.live_adapter is None:
             return None
-        res = self.paper.live_adapter.reconcile_on_startup(self.paper, now=now or self.clock_fn(), lot_size=s1_account()["lot"])
+        res = self.paper.live_adapter.reconcile_on_startup(self.paper, now=now or self.clock_fn(), lot_size=s1_account()["lot"],
+                                                           spot_fn=lambda: self.last_px)
         self.live_reconcile_status = res
         return res
 
@@ -784,8 +816,22 @@ class ScalpEngine:
                     self.invalidate_today()
                 elif self.practice.pos is not None:
                     self.practice._flush_pending_partials()
-                    if self.practice.live_adapter is not None:
-                        self.practice.live_adapter.sync_live_protection(self.practice.pos)
+                    pr_ref = self.practice.pos
+                    if pr_ref is not None and self.practice.live_adapter is not None:
+                        self.practice.live_adapter.sync_live_protection(pr_ref)
+                        if pr_ref.get("sl_skipped_market_filled") or pr_ref.get("sl_filled_at_broker"):
+                            why_pb = "sl_skipped_market_exit" if pr_ref.get("sl_skipped_market_filled") else "broker_sl_fill"
+                            pb_tr = None
+                            with self.lock:
+                                if self.practice.pos is pr_ref:
+                                    pb_tr = self.practice._pop_close_transition(
+                                        float(price), now_dt_tick, why_pb, self._live_delta(pr_ref["side"]),
+                                        chain_pub=self.chain.public() if self.chain is not None else None,
+                                    )
+                            if pb_tr is not None:
+                                self.practice._flush_close_transition(*pb_tr)
+                                self.practice_last = now_dt_tick
+                                self.invalidate_today()
         for k, v in (extra or {}).items():
             if k in ("bank", "vix") and v:
                 self.bars.add(k, v, now_ts)
@@ -1241,6 +1287,14 @@ class ScalpEngine:
                     R_open["trigger"] = chk["strategy"]
                     if "sides" in R_open and chk["side"] in R_open["sides"]:
                         R_open["sides"] = {**R_open["sides"], chk["side"]: {**R_open["sides"][chk["side"]], "trigger": chk["strategy"]}}
+            if self.practice.live_adapter is not None and bool(getattr(self.practice.live_adapter, "mirror_practice", False)):
+                learn = evaluate_live_playbook_learning(
+                    R_open, chk["side"], now, trades_df=ScalpPaper.trades(),
+                    adj_score=chk.get("adj_score"), flow_confirmed=bool(fl and fl != "MIXED"),
+                )
+                chk["live_learning"] = {k: v for k, v in learn.items() if k != "summary"}
+                if not learn["ok"]:
+                    R_open = {**R_open, "_live_skip_by_learner": True, "_live_skip_reason": learn["reason"]}
             defer_lv = self.practice.live_adapter is not None and self.lock.locked()
             opened_pr = self.practice.open(R_open, now, prem, kind="practice", side=chk["side"], chain_pub=oc_pub, defer_side_effects=defer_lv)
             if opened_pr:

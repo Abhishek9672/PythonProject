@@ -94,8 +94,8 @@ def _probe_internet_and_clock(timeout_s: float = 5.0) -> Tuple[bool, str, bool, 
                 clock_checked = True
                 clock_ok = drift_s <= MAX_CLOCK_DRIFT_S
                 clock_detail = f"NTP drift {drift_s:.2f}s ({'ok' if clock_ok else f'> {MAX_CLOCK_DRIFT_S}s limit'})"
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("_probe_internet_and_clock: ignored error: %s", exc)
 
     for url in ("https://www.nseindia.com", "https://api.ipify.org", "https://www.google.com"):
         try:
@@ -167,8 +167,8 @@ def _probe_wifi_backup(env: Mapping[str, str]) -> Tuple[bool, str]:
         active_ifaces = len(re.findall(r"^\s*status:\s*active\s*$", ifc.stdout or "", flags=re.MULTILINE))
         if active_ifaces >= 2:
             return True, f"{active_ifaces} active network interfaces connected (redundant link ready)"
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug("_probe_wifi_backup: ignored error: %s", exc)
 
     # 2) Check macOS preferred wireless networks list for >= 2 saved SSIDs (primary Wi-Fi + backup hotspot)
     wifi_dev = "en0"
@@ -197,8 +197,8 @@ def _probe_wifi_backup(env: Mapping[str, str]) -> Tuple[bool, str]:
         ]
         if len(nets) >= 2:
             return True, f"{len(nets)} saved Wi-Fi networks on {wifi_dev} (primary + backup hotspot)"
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug("_probe_wifi_backup: ignored error: %s", exc)
 
     return (
         False,
@@ -254,8 +254,8 @@ def _probe_auto_updates_off(now: Optional[datetime] = None) -> Tuple[bool, str]:
         sw = subprocess.run(["softwareupdate", "--schedule"], capture_output=True, text=True, timeout=3, check=False)
         if "turned on" in ((sw.stdout or "") + " " + (sw.stderr or "")).lower():
             sched_on = True
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug("_probe_auto_updates_off: ignored error: %s", exc)
     for pref_key in ("AutomaticallyInstallMacOSUpdates", "ConfigDataInstall", "CriticalUpdateInstall"):
         try:
             pr = subprocess.run(
@@ -295,8 +295,8 @@ def _probe_mac_advisories() -> List[str]:
         )
         if '"AppleClamshellState" = Yes' in (lid.stdout or ""):
             warnings.append("MacBook lid is closed (clamshell) — keep external monitor + keyboard + AC power connected.")
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug("_probe_mac_advisories: ignored error: %s", exc)
     return warnings
 
 
@@ -429,16 +429,16 @@ def rotate_and_prune_archives(
                 try:
                     old_f.unlink(missing_ok=True)
                     pruned += 1
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("rotate_and_prune_archives: ignored error: %s", exc)
     if base.exists():
         csv_arch = sorted(base.glob("scalp_log_*.csv"), key=lambda p: p.stat().st_mtime)
         for old_c in csv_arch[:-max(1, int(max_log_archives))]:
             try:
                 old_c.unlink(missing_ok=True)
                 pruned += 1
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("rotate_and_prune_archives: ignored error: %s", exc)
     free_b = int(shutil.disk_usage(base).free) if base.exists() else 0
     free_gb = round(free_b / (1024.0 ** 3), 2)
     low_disk = free_b < MIN_FREE_DISK_BYTES
@@ -601,8 +601,8 @@ def run_paper_failure_drills(tmp_dir: Optional[Path] = None) -> Dict[str, Any]:
     2) Frozen process > 60s market-hours heartbeat -> CRITICAL phone alert fired.
     3) Mid-trade crash/restart -> broker NFO INTRADAY position & SL-L reconciled automatically.
     4) Unreachable Mac -> phone `/kill` Telegram command arms KILL_SWITCH & flattens open scalp."""
-    from .brokers import LiveScalpProtectionAdapter
     from .governance import s1_feed_gate
+    from .live_scalp import LiveScalpProtectionAdapter
     from .worker_service import check_worker_heartbeat_health
 
     own_tmp = tmp_dir is None
@@ -700,7 +700,8 @@ def run_paper_failure_drills(tmp_dir: Optional[Path] = None) -> Dict[str, Any]:
             "detail": replies[0] if replies else "no reply",
         }
 
-        # Drill 5: Live exit-first ordering (SELL -> confirm -> cancel SL) + skipped SL-L collar market sweep
+        # Drill 5: Live exit ordering (cancel SL-L -> confirm cancel -> SELL -> confirm). Selling while the stop
+        # still rests for the same quantity can over-sell into a naked short option if both fill.
         seq_log: List[str] = []
 
         class _ExitDrillBroker:
@@ -723,6 +724,7 @@ def run_paper_failure_drills(tmp_dir: Optional[Path] = None) -> Dict[str, Any]:
 
             def cancel_option_sl_limit(self, _oid: str) -> bool:
                 seq_log.append("cancel_sl")
+                self.sl_state = "cancelled"
                 return True
 
             def nfo_order_status(self, oid: str) -> Dict[str, Any]:
@@ -742,9 +744,9 @@ def run_paper_failure_drills(tmp_dir: Optional[Path] = None) -> Dict[str, Any]:
         pos_d5: Dict[str, Any] = {"kind": "signal", "side": "PUT", "sg": -1, "entry": 25000.0, "stop": 25020.0, "lots": 1, "premium": 100.0, "delta": 0.5}
         ex_adp.on_open(pos_d5)
         close_d5 = ex_adp.on_close(pos_d5, reason="profit_trail")
-        results["5_exit_first_sell_then_cancel_sl"] = {
+        results["5_exit_cancel_sl_then_sell"] = {
             "ok": bool(close_d5.get("ok")) and seq_log == [
-                "buy_entry", "confirm_buy-d5", "place_sl", "sell_exit", "confirm_sell-d5", "cancel_sl"
+                "buy_entry", "confirm_buy-d5", "place_sl", "cancel_sl", "sell_exit", "confirm_sell-d5"
             ],
             "detail": " -> ".join(seq_log),
         }

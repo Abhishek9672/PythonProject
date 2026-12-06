@@ -109,11 +109,18 @@ def load_dotenv_file(
     return loaded
 
 
+TEST_MODE_ENV = "NIFTYBOT_TEST_MODE"
+
+
 def is_test_runner() -> bool:
-    """True only when invoked under unittest or pytest (not merely because numpy imported unittest.mock)."""
-    if os.environ.get("PYTEST_CURRENT_TEST"):
+    """True only inside the test suite. Decided by an explicit flag (`NIFTYBOT_TEST_MODE=1`, set by tests/helpers.py,
+    tests/conftest.py and scripts/run_tests.sh) or by the interpreter actually running `python -m unittest` /
+    `python -m pytest` - never by searching command-line text, so a production path that merely contains the
+    word "unittest" or "pytest" can no longer switch off real-money safeguards."""
+    if os.environ.get(TEST_MODE_ENV) == "1" or os.environ.get("PYTEST_CURRENT_TEST"):
         return True
-    return any(("unittest" in str(a) or "pytest" in str(a)) for a in sys.argv)
+    spec = getattr(sys.modules.get("__main__"), "__spec__", None)
+    return str(getattr(spec, "name", "") or "").split(".")[0] in ("unittest", "pytest")
 
 
 if not is_test_runner():
@@ -395,6 +402,10 @@ def trade_costs(asset: str, buy_value: float, sell_value: float, cc: "CostConfig
 @dataclass
 class SafetyConfig:
     max_data_age_min: int = 30          # latest 15-min Nifty candle older than this = stale data
+    # Real-money option scalping is refused until the frozen spec's forward test proves an edge
+    # (>= go_live_min_trades post-freeze trades, Deflated Sharpe >= go_live_min_dsr, 95% CI > 0).
+    # Turning this off is a deliberate decision to trade an unproven strategy with real money.
+    require_forward_edge_for_live: bool = True
     weekly_loss_limit_pct: float = 3.0  # stop new trades for the week after this loss
     weekly_limit_in_paper: bool = True  # enforce weekly loss limit in paper trading to match live
     sl_gtt_buffer_pct: float = 2.5      # GTT stop-loss limit buffer below trigger (fills up to 2.5% gap-down)

@@ -81,7 +81,7 @@ def _has_unexpired_live_confirm_file(
         age_days = (cur_day - file_day).days
         if 0 <= age_days < max(1, int(max_valid_days)):
             txt = p.read_text().strip()
-            if txt == "YES" or '"confirmed": "YES"' in txt or '"confirmed":"YES"' in txt:
+            if txt == "YES" or txt.startswith("UI_CONFIRMED") or '"confirmed": "YES"' in txt or '"confirmed":"YES"' in txt:
                 return True, str(p)
         else:
             found_stale.append(p.name)

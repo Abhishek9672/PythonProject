@@ -5,6 +5,7 @@ import os
 import sys
 import time
 from datetime import datetime, timedelta
+from datetime import time as dtime
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
@@ -16,6 +17,11 @@ from .sizing import load_instruments
 
 if TYPE_CHECKING:
     from .state import Position
+
+# Live option scalps: no new entries from 15:00 IST and a hard flat-by of 15:10 IST, so the bot always exits
+# before the broker's own intraday auto square-off window (never selling a position the broker already closed).
+LIVE_ENTRY_CUTOFF = dtime(15, 0)
+LIVE_HARD_EXIT = dtime(15, 10)
 
 
 # ---------------------------------------------------------------------------
@@ -236,7 +242,8 @@ class LiveOrders:
             time.sleep(2)
             try:
                 st, filled, avg, text = self._status(boid)
-            except Exception:
+            except Exception as e_st:
+                db.event(oid, "STATUS_ERROR", e_st)
                 continue
             if st in ("cancelled", "complete", "rejected"):
                 final = {"cancelled": "CANCELLED", "complete": "COMPLETE", "rejected": "REJECTED"}[st]
@@ -287,6 +294,7 @@ class AngelOneBroker(LiveOrders):
         if missing:
             self._fail("Missing Angel One credentials: " + ", ".join(missing))
         self.env = env
+        self.order_stream: Any = None
         self.check_static_ip(allow_raise=self._allow_raise)
         self.tokens = self._load_tokens()
         self.login()
@@ -300,17 +308,23 @@ class AngelOneBroker(LiveOrders):
     def check_static_ip(allow_raise: bool = False):
         """Since 1-Apr-2026 Angel One accepts API orders only from your registered static IP."""
         import requests
+        want = os.getenv("ANGEL_STATIC_IP")
+        allowed_ips = [x.strip() for x in (want or "").split(",") if x.strip()]
+
+        def _refuse(msg: str):
+            if allow_raise:
+                raise RuntimeError(msg)
+            sys.exit(msg)
+
+        if not allowed_ips:
+            _refuse("ANGEL_STATIC_IP is not set. Angel One rejects API orders unless they come from the static IP "
+                    "registered in your SmartAPI app - set it before live trading.")
         try:
             ip = requests.get("https://api.ipify.org", timeout=10).text.strip()
         except Exception as e:
-            log.warning("Could not check public IP (%s)", e)
+            _refuse(f"Could not verify your public IP ({e}) - not starting live trading (fail closed).")
             return
-        want = os.getenv("ANGEL_STATIC_IP")
-        allowed_ips = [x.strip() for x in (want or "").split(",") if x.strip()]
-        if not allowed_ips:
-            log.warning("[LIVE] Public IP is %s. Angel One rejects API orders unless this is the "
-                        "static IP registered in your SmartAPI app. Set ANGEL_STATIC_IP to enforce.", ip)
-        elif ip not in allowed_ips:
+        if ip not in allowed_ips:
             msg = f"Public IP {ip} is not your registered static IP {want}. Angel One would reject orders - not starting."
             if allow_raise:
                 raise RuntimeError(msg)
@@ -332,6 +346,12 @@ class AngelOneBroker(LiveOrders):
             self._fail(f"Angel One login failed: {data.get('message') if data else 'no response'}")
         self.login_day = today_ist()
         log.info("[LIVE] Logged in to Angel One as %s", self.env["ANGEL_CLIENT_CODE"])
+        st = getattr(self, "order_stream", None)
+        if st is not None and getattr(st, "_ws", None) is not None and getattr(st, "connected", False):
+            try:
+                st._ws.close()  # reconnect loop picks up the fresh JWT automatically
+            except Exception as exc_ws:
+                log.debug("Order stream socket cycle on re-login: %s", exc_ws)
 
     def ensure_session(self):
         """Angel sessions expire daily - log in again on a new day."""
@@ -354,16 +374,28 @@ class AngelOneBroker(LiveOrders):
         t = (self.tokens.get(symbol) or {}).get("tick", 0.05) if symbol else 0.05
         return round(round(p / t) * t, 2)
 
+    # Calls that create or change orders. These are NEVER re-sent automatically: the first call may have
+    # reached the exchange even though it raised, and a blind retry can double the order.
+    MUTATING_CALLS = frozenset({"placeOrder", "modifyOrder", "cancelOrder",
+                                "gttCreateRule", "gttModifyRule", "gttCancelRule"})
+    _SESSION_ERR = ("invalid token", "token expired", "invalid session", "session expired",
+                    "unauthor", "ag8001", "ag8002", "ag8003")
+
     def _api(self, fn, *a):
-        """Call SmartAPI; on a session/token error log in again once and retry."""
+        """Call SmartAPI. On a session error log in again; retry read-only calls once, but re-raise for
+        order-changing calls so the caller verifies the order book instead of sending a duplicate."""
         try:
             return fn(*a)
         except Exception as e:
-            if any(w in str(e).lower() for w in ("token", "session", "unauthor", "invalid")):
-                log.warning("Angel session problem (%s) - logging in again", e)
-                self.login()
-                return getattr(self.api, fn.__name__)(*a)
-            raise
+            if not any(w in str(e).lower() for w in self._SESSION_ERR):
+                raise
+            log.warning("Angel session problem (%s) - logging in again", e)
+            self.login()
+            name = getattr(fn, "__name__", "")
+            if name in self.MUTATING_CALLS:
+                raise RuntimeError(f"Angel session expired during {name}; logged in again but NOT re-sent - "
+                                   "verify the order book before retrying") from e
+            return getattr(self.api, name)(*a)
 
     # ---- market data --------------------------------------------------------
     def ltp(self, symbol: str) -> float:
@@ -690,8 +722,48 @@ class AngelOneBroker(LiveOrders):
         log.info("[LIVE] Placed NFO INTRADAY SELL %s for %s x%d (%s)", oid, tradingsymbol, int(qty), otype)
         return {"order_id": str(oid), "tradingsymbol": tradingsymbol, "token": str(token), "qty": int(qty), "product": "INTRADAY"}
 
+    # ---- real-time order updates (WebSocket) with REST fallback ------------------------------------------------
+    def _stream_headers(self) -> dict:
+        tok = str(getattr(self.api, "access_token", "") or "")
+        feed = ""
+        try:
+            feed = str(self.api.getfeedToken() or "")
+        except Exception as exc:
+            log.debug("feed token unavailable for order stream: %s", exc)
+        return {
+            "Authorization": tok if tok.startswith("Bearer ") else f"Bearer {tok}",
+            "x-api-key": str(self.env.get("ANGEL_API_KEY") or ""),
+            "x-client-code": str(self.env.get("ANGEL_CLIENT_CODE") or ""),
+            "x-feed-token": feed,
+        }
+
+    def start_order_stream(self) -> None:
+        """Subscribe to Angel's order-update WebSocket (one connection; Angel allows 3 per client code)."""
+        from .order_updates import OrderUpdateStream
+
+        if self.order_stream is None:
+            self.order_stream = OrderUpdateStream(self._stream_headers)
+        self.order_stream.start()
+
+    def stop_order_stream(self) -> None:
+        if self.order_stream is not None:
+            self.order_stream.stop()
+
+    def wait_for_order_update(self, order_id: str, timeout: float) -> None:
+        """Sleep up to `timeout`, waking early when the stream reports a terminal status for `order_id`."""
+        st = self.order_stream
+        if st is not None and st.healthy():
+            st.wait(str(order_id), timeout)
+        else:
+            time.sleep(timeout)
+
     def nfo_order_status(self, order_id: str) -> dict:
-        """Return normalized status/fill snapshot for an NFO entry, exit, or STOPLOSS_LIMIT order."""
+        """Return normalized status/fill snapshot for an NFO entry, exit, or STOPLOSS_LIMIT order.
+        Uses the order-update stream when its answer is trustworthy, else the REST order book."""
+        cached = self.order_stream.get(str(order_id)) if self.order_stream is not None else None
+        if cached is not None:
+            return {k: cached[k] for k in ("order_id", "status", "filled_qty", "avg_price", "trigger_price",
+                                           "limit_price", "text")}
         o = self._order_status(str(order_id)) or {}
         return {
             "order_id": str(order_id),
@@ -868,11 +940,40 @@ class AngelOneBroker(LiveOrders):
         log.info("[LIVE] Cancelled NFO SL-L %s (variety=STOPLOSS)", order_id)
         return True
 
+    def find_order_by_tag(self, tag: str) -> str | None:
+        """Order id carrying our unique tag in today's order book (raises if the book cannot be read)."""
+        if self.order_stream is not None:
+            hit = self.order_stream.order_for_tag(str(tag)[:12])
+            if hit:
+                return hit
+        r = self._api(self.api.orderBook)
+        if not r or not r.get("status"):
+            raise RuntimeError(f"order book unavailable: {(r or {}).get('message')}")
+        for o in r.get("data") or []:
+            if str(o.get("ordertag") or "") == str(tag)[:12]:
+                return str(o.get("orderid"))
+        return None
+
+    def option_ltp(self, tradingsymbol: str, token: str) -> float:
+        r = self._api(self.api.ltpData, "NFO", tradingsymbol, str(token))
+        if not r or not r.get("status"):
+            raise RuntimeError(f"NFO LTP {tradingsymbol} failed: {(r or {}).get('message')}")
+        return float(r["data"]["ltp"])
+
+    def nifty_spot(self) -> float:
+        r = self._api(self.api.ltpData, "NSE", "Nifty 50", "99926000")
+        if not r or not r.get("status"):
+            raise RuntimeError(f"Nifty LTP failed: {(r or {}).get('message')}")
+        return float(r["data"]["ltp"])
+
 
 def spot_stop_to_option_premium(pos: dict, tick: float = 0.05) -> float:
     """Convert the bot's live Nifty spot stop (`pos['stop']`, including 1R breakeven & 40->30->20% ATR trail)
     into an NFO option trigger premium price."""
-    entry_prem = max(tick * 2, float(pos.get("premium") or 100.0))
+    raw_entry = float(pos.get("premium") or 0.0)
+    if raw_entry <= 0:
+        raise ValueError("position has no entry premium - refusing to invent one for a live stop")
+    entry_prem = max(tick * 2, raw_entry)
     entry_spot = float(pos.get("entry") or 0.0)
     stop_spot = float(pos.get("stop") or entry_spot)
     sg = int(pos.get("sg") or (1 if str(pos.get("side") or "CALL").upper() == "CALL" else -1))
@@ -1092,6 +1193,19 @@ class ZerodhaBroker(LiveOrders):
             log.error("Could not delete GTT %s for %s: %s", gid, pos.symbol, e)
             return [gid]
         return []
+
+    def find_order_by_tag(self, tag: str) -> str | None:
+        for o in self.k.orders():
+            if str(o.get("tag") or "") == str(tag)[:8]:
+                return str(o["order_id"])
+        return None
+
+    def option_ltp(self, tradingsymbol: str, token: str = "") -> float:
+        key = f"NFO:{tradingsymbol}"
+        return float(self.k.ltp(key)[key]["last_price"])
+
+    def nifty_spot(self) -> float:
+        return float(self.k.ltp("NSE:NIFTY 50")["NSE:NIFTY 50"]["last_price"])
 
     def nfo_intraday_positions(self) -> list[dict]:
         """Point 22: Read open NFO MIS intraday positions from Zerodha Kite Connect."""
@@ -1316,791 +1430,16 @@ class ZerodhaBroker(LiveOrders):
         return True
 
 
-def resolve_nfo_option_contract(
-    pos: dict,
-    now: datetime | None = None,
-    instruments: list[dict] | None = None,
-) -> dict | None:
-    """Resolve the active NIFTY NFO OPTIDX contract (`tradingsymbol`, `token`, `lot_size`, `strike`, `expiry`)
-    for a CALL (`CE`) or PUT (`PE`) scalp, automatically rolling past 0-DTE after 14:00 IST."""
-    from datetime import date as _date
-    from datetime import time as _dtime
-
-    now_dt = now or datetime.now(IST)
-    ref_day = now_dt.date()
-    side = str(pos.get("side") or "CALL").upper()
-    want_kind = "CE" if side == "CALL" else "PE"
-    spot = float(pos.get("entry") or 0.0)
-    want_strike = float(pos.get("entry_strike") or (round(spot / 50.0) * 50.0 if spot > 0 else 0.0))
-    if want_strike <= 0:
-        return None
-
-    rows: list[dict] = list(instruments) if instruments is not None else []
-    if not rows:
-        cached = load_instruments() or {}
-        if isinstance(cached.get("nfo_nifty_opt"), list) and cached["nfo_nifty_opt"]:
-            rows = list(cached["nfo_nifty_opt"])
-        else:
-            from .scalp_pipeline import _load_nfo_nifty_instruments
-
-            rows = _load_nfo_nifty_instruments()
-    if not rows:
-        return None
-
-    cands: list[tuple[_date, float, str, str, int]] = []
-    for r in rows:
-        if str(r.get("instrumenttype", "OPTIDX")).upper() != "OPTIDX":
-            continue
-        sym = str(r.get("symbol") or r.get("tradingsymbol") or "").strip()
-        if not sym.upper().endswith(want_kind):
-            continue
-        tok = str(r.get("token") or "").strip()
-        exp_raw = str(r.get("expiry") or "").strip()
-        exp_d: _date | None = None
-        for fmt in ("%d%b%Y", "%d-%b-%Y", "%Y-%m-%d"):
-            try:
-                exp_d = datetime.strptime(exp_raw.title() if fmt == "%d%b%Y" else exp_raw, fmt).date()
-                break
-            except ValueError:
-                continue
-        if exp_d is None or exp_d < ref_day:
-            continue
-        if exp_d == ref_day and now_dt.time() >= _dtime(14, 0):
-            continue  # Point 8 / 0-DTE rule: roll to next weekly expiry after 14:00 IST
-        try:
-            raw_k = float(r.get("strike") or 0.0)
-            strike = raw_k / 100.0 if raw_k > 200000 else raw_k
-        except (TypeError, ValueError):
-            continue
-        lot_sz = int(float(r.get("lotsize") or r.get("lot_size") or 65))
-        if tok and strike > 0:
-            cands.append((exp_d, strike, sym, tok, lot_sz))
-
-    if not cands:
-        return None
-    nearest_exp = min(c[0] for c in cands)
-    exp_cands = [c for c in cands if c[0] == nearest_exp]
-    best = min(exp_cands, key=lambda c: abs(c[1] - want_strike))
-    if abs(best[1] - want_strike) > 150.0:
-        return None
-    return {
-        "tradingsymbol": best[2],
-        "token": best[3],
-        "lot_size": best[4],
-        "strike": int(round(best[1])),
-        "expiry": best[0].isoformat(),
-        "option_type": want_kind,
-    }
+# The live option-scalp order manager lives in `live_scalp.py`. These names are forwarded lazily so older
+# imports (`from niftybot.brokers import LiveScalpProtectionAdapter`) keep working without a circular import.
+_MOVED_TO_LIVE_SCALP = frozenset({
+    "LiveScalpProtectionAdapter", "anchor_reconciled_spot", "create_live_scalp_adapter", "resolve_nfo_option_contract",
+})
 
 
-class LiveScalpProtectionAdapter:
-    """Wires live NFO `INTRADAY`/`MIS` option BUY entry, exchange-resting `STOPLOSS_LIMIT` (`SL-L`) placement,
-    ATR-trail (`pos['stop']` -> premium) SL ratcheting, skipped-SL collar market sweep, and SELL-first confirmed
-    exits (preventing naked short options), gated by `verify_live_worker_authorization`."""
+def __getattr__(name: str) -> Any:
+    if name in _MOVED_TO_LIVE_SCALP:
+        from . import live_scalp
 
-    def __init__(
-        self,
-        broker: Any,
-        contract_resolver: Any = None,
-        pilot_max_lots: int = 1,
-        auth_check_fn: Any = None,
-        db_factory: Any = None,
-        retry_cooldown_s: float = 5.0,
-        min_ratchet_pts: float = 0.50,
-        sl_breach_grace_s: float = 3.0,
-        confirm_attempts: int = 12,
-        confirm_poll_s: float = 0.5,
-        clock_fn: Any = None,
-        sleep_fn: Any = None,
-    ) -> None:
-        if not getattr(broker, "live", False):
-            raise PermissionError("LiveScalpProtectionAdapter requires a live broker instance")
-        if auth_check_fn is not None:
-            auth_check_fn()
-        else:
-            from .worker_service import verify_live_worker_authorization
-
-            verify_live_worker_authorization(live=True, auto=False, broker=broker)
-        self.broker = broker
-        self.contract_resolver = contract_resolver or resolve_nfo_option_contract
-        self.pilot_max_lots = max(1, int(pilot_max_lots))
-        self.db_factory = db_factory or ExecDB
-        self.retry_cooldown_s = max(0.0, float(retry_cooldown_s))
-        self.min_ratchet_pts = max(0.05, float(min_ratchet_pts))
-        self.sl_breach_grace_s = max(0.5, float(sl_breach_grace_s))
-        self.confirm_attempts = max(1, int(confirm_attempts))
-        self.confirm_poll_s = max(0.0, float(confirm_poll_s))
-        self._clock = clock_fn or time.monotonic
-        self._sleep = sleep_fn or time.sleep
-
-    def _product_type(self) -> str:
-        return "MIS" if type(self.broker).__name__ == "ZerodhaBroker" else "INTRADAY"
-
-    def cap_lots(self, requested_lots: int) -> int:
-        return min(int(requested_lots), self.pilot_max_lots)
-
-    def _audit(self, event_name: str, detail: dict) -> None:
-        import json as _json
-
-        with self.db_factory() as db:
-            db.event("-", event_name, _json.dumps(detail, default=str))
-
-    def _order_status(self, order_id: str) -> dict | None:
-        if not order_id:
-            return None
-        if hasattr(self.broker, "nfo_order_status"):
-            try:
-                st = self.broker.nfo_order_status(str(order_id))
-                if isinstance(st, dict):
-                    return st
-            except Exception as exc:
-                log.warning("Could not read NFO order status for %s: %s", order_id, exc)
-                return None
-        return None
-
-    def _confirm_order_fill(
-        self,
-        order_id: str,
-        expected_qty: int,
-        side: str = "SELL",
-        cancel_on_timeout: bool = False,
-    ) -> dict:
-        """Poll `nfo_order_status` until `complete` (or `rejected`/`cancelled`).
-        If the broker is a minimal unit-test stub without `nfo_order_status`, treats synchronous acceptance as filled."""
-        if not hasattr(self.broker, "nfo_order_status"):
-            return {"ok": True, "order_id": str(order_id), "status": "complete", "filled_qty": int(expected_qty), "avg_price": 0.0}
-        last_st: dict = {"order_id": str(order_id), "status": "open", "filled_qty": 0, "avg_price": 0.0, "text": ""}
-        for idx_p in range(self.confirm_attempts):
-            info = self._order_status(str(order_id))
-            if info is not None:
-                last_st = info
-                st = str(info.get("status") or "").lower()
-                filled = int(info.get("filled_qty") or 0)
-                avg_px = float(info.get("avg_price") or 0.0)
-                if st == "complete" or (expected_qty > 0 and filled >= expected_qty):
-                    return {
-                        "ok": True,
-                        "order_id": str(order_id),
-                        "status": "complete",
-                        "filled_qty": filled or int(expected_qty),
-                        "avg_price": avg_px,
-                    }
-                if st in ("rejected", "cancelled"):
-                    return {
-                        "ok": filled > 0,
-                        "order_id": str(order_id),
-                        "status": st,
-                        "filled_qty": filled,
-                        "avg_price": avg_px,
-                        "error": str(info.get("text") or st),
-                    }
-            if idx_p + 1 < self.confirm_attempts and self.confirm_poll_s > 0:
-                self._sleep(self.confirm_poll_s)
-
-        if cancel_on_timeout and side == "BUY":
-            try:
-                if hasattr(self.broker, "_cancel"):
-                    self.broker._cancel(str(order_id))
-            except Exception as exc_c:
-                log.warning("Could not cancel timed-out NFO BUY %s: %s", order_id, exc_c)
-            after = self._order_status(str(order_id)) or last_st
-            got = int(after.get("filled_qty") or (expected_qty if str(after.get("status")).lower() == "complete" else 0))
-            return {
-                "ok": got > 0,
-                "order_id": str(order_id),
-                "status": str(after.get("status") or "cancelled"),
-                "filled_qty": got,
-                "avg_price": float(after.get("avg_price") or 0.0),
-                "error": "NFO BUY timed out before filling",
-            }
-        return {
-            "ok": False,
-            "order_id": str(order_id),
-            "status": str(last_st.get("status") or "pending"),
-            "filled_qty": int(last_st.get("filled_qty") or 0),
-            "avg_price": float(last_st.get("avg_price") or 0.0),
-            "error": f"NFO {side} {order_id} not confirmed within {self.confirm_attempts} checks",
-        }
-
-    def on_open(self, pos: dict) -> dict | None:
-        contract = self.contract_resolver(pos)
-        if not contract:
-            pos["sl_unprotected"] = True
-            pos["sl_emergency_exit_required"] = True
-            pos["sl_fail_count"] = int(pos.get("sl_fail_count") or 0) + 1
-            pos["sl_next_retry_at"] = self._clock() + self.retry_cooldown_s
-            if not pos.get("reconciled_from_broker") and not pos.get("live_opened") and hasattr(self.broker, "place_option_entry"):
-                pos["live_entry_rejected"] = True
-                pos["live_entry_error"] = "no active NIFTY NFO option contract resolved"
-            log.error("[LIVE] CRITICAL: Live scalp contract resolver returned no NFO symbol/token")
-            return None
-        tsym = str(contract["tradingsymbol"])
-        tok = str(contract.get("token") or "")
-        lot_sz = int(contract.get("lot_size") or 65)
-        qty = int(pos["lots"]) * lot_sz
-        entry_prem = float(pos["premium"])
-        prod = self._product_type()
-
-        # Point 5: Place and confirm the live NFO INTRADAY/MIS option BUY order before arming SL-L
-        if not pos.get("reconciled_from_broker") and not pos.get("live_opened") and hasattr(self.broker, "place_option_entry"):
-            lim_buy = round(round(entry_prem * 1.01 / 0.05) * 0.05, 2) if entry_prem > 0 else None
-            try:
-                ent = self.broker.place_option_entry(
-                    tradingsymbol=tsym,
-                    token=tok,
-                    qty=qty,
-                    limit_price=lim_buy,
-                    product=prod,
-                    tag=f"scb-{int(time.time()) % 100000}",
-                )
-            except Exception as exc_ent:
-                pos["live_entry_rejected"] = True
-                pos["live_entry_error"] = f"NFO BUY failed: {exc_ent}"
-                self._audit("LIVE_SCALP_ENTRY_REJECTED", {"tradingsymbol": tsym, "qty": qty, "error": str(exc_ent)[:160]})
-                return None
-            if not ent or not ent.get("order_id"):
-                pos["live_entry_rejected"] = True
-                pos["live_entry_error"] = "broker returned no entry order_id"
-                return None
-            conf_buy = self._confirm_order_fill(str(ent["order_id"]), qty, side="BUY", cancel_on_timeout=True)
-            filled_q = int(conf_buy.get("filled_qty") or 0)
-            if not conf_buy.get("ok") or filled_q <= 0:
-                pos["live_entry_rejected"] = True
-                pos["live_entry_error"] = str(conf_buy.get("error") or "NFO BUY did not fill")
-                self._audit("LIVE_SCALP_ENTRY_UNFILLED", {"tradingsymbol": tsym, "order_id": ent["order_id"], **conf_buy})
-                return None
-            qty = filled_q
-            pos["lots"] = max(1, qty // max(1, lot_sz))
-            if float(conf_buy.get("avg_price") or 0.0) > 0:
-                entry_prem = round(float(conf_buy["avg_price"]), 2)
-                pos["premium"] = entry_prem
-                pos["used"] = round(entry_prem * qty, 0)
-            pos["live_opened"] = True
-            pos["entry_order_id"] = str(ent["order_id"])
-            pos["live_tradingsymbol"] = tsym
-            pos["live_token"] = tok
-            pos["live_qty"] = qty
-            pos["lot_size"] = lot_sz
-            self._audit("LIVE_SCALP_ENTRY_CONFIRMED", {
-                "order_id": ent["order_id"],
-                "tradingsymbol": tsym,
-                "qty": qty,
-                "avg_price": entry_prem,
-                "product": prod,
-            })
-
-        atr_stop_prem = spot_stop_to_option_premium(pos)
-        sl_kwargs: dict[str, Any] = {
-            "tradingsymbol": tsym,
-            "token": tok,
-            "qty": qty,
-            "entry_premium": entry_prem,
-            "max_loss_rs": 2000.0,
-            "peak_net_rs": float(pos.get("peak_net_rs") or 0.0),
-        }
-        import inspect as _insp
-
-        sig_params = _insp.signature(self.broker.place_option_sl_limit).parameters
-        has_var_kw = any(p.kind == _insp.Parameter.VAR_KEYWORD for p in sig_params.values())
-        if has_var_kw or "stop_premium" in sig_params:
-            sl_kwargs["stop_premium"] = atr_stop_prem
-        if (has_var_kw or "current_option_ltp" in sig_params) and pos.get("live_opt_bid") is not None:
-            sl_kwargs["current_option_ltp"] = float(pos["live_opt_bid"])
-        try:
-            res = self.broker.place_option_sl_limit(**sl_kwargs)
-        except Exception as exc:
-            pos["sl_unprotected"] = True
-            pos["sl_fail_count"] = int(pos.get("sl_fail_count") or 0) + 1
-            pos["sl_next_retry_at"] = self._clock() + self.retry_cooldown_s
-            if pos["sl_fail_count"] >= 2:
-                pos["sl_emergency_exit_required"] = True
-            log.error("[LIVE] CRITICAL: NFO SL-L placement failed for %s (%s) - retrying after %.1fs",
-                      tsym, exc, self.retry_cooldown_s)
-            self._audit("LIVE_SCALP_SL_FAILED", {
-                "tradingsymbol": tsym, "attempt": pos["sl_fail_count"], "error": str(exc)[:160],
-                "emergency_exit_required": bool(pos.get("sl_emergency_exit_required")),
-            })
-            return None
-        if res:
-            pos["sl_unprotected"] = False
-            pos.pop("sl_next_retry_at", None)
-            pos["sl_order_id"] = res["order_id"]
-            pos["sl_tradingsymbol"] = tsym
-            pos["sl_token"] = tok
-            pos["sl_qty"] = qty
-            pos["sl_trigger"] = res["trigger_price"]
-            pos["sl_limit"] = res.get("limit_price")
-            self._audit("LIVE_SCALP_SL_PLACED", res)
-        return res
-
-    def on_tick_ratchet(self, pos: dict) -> dict | None:
-        """Point 7: Ratchet broker SL-L directly to the bot's current `pos['stop']` converted to an option premium."""
-        oid = pos.get("sl_order_id")
-        if not oid:
-            return None
-        peak_rs = float(pos.get("peak_net_rs") or 0.0)
-        sg = int(pos.get("sg") or (1 if str(pos.get("side") or "CALL").upper() == "CALL" else -1))
-        init_stop = float(pos.get("init_stop", pos.get("stop", 0.0)))
-        cur_stop = float(pos.get("stop", init_stop))
-        stop_moved = sg * (cur_stop - init_stop) > 0.01
-        if not (pos.get("trailed") or stop_moved or peak_rs >= 2150.0):
-            return None
-        qty = int(pos.get("sl_qty") or pos.get("live_qty") or (int(pos.get("lots") or 1) * 65))
-        entry_prem = float(pos["premium"])
-        stop_prem = spot_stop_to_option_premium(pos)
-        live_ltp = float(pos["live_opt_bid"]) if pos.get("live_opt_bid") is not None else None
-        cur_trig = pos.get("sl_trigger")
-        last_req = float(pos.get("sl_last_requested_trigger") or cur_trig or 0.0)
-        preview = build_option_sl_limit_order(
-            entry_premium=entry_prem,
-            qty=qty,
-            max_loss_rs=2000.0,
-            peak_net_rs=peak_rs,
-            stop_premium=stop_prem,
-            current_option_ltp=live_ltp,
-        )
-        if cur_trig is not None and (preview["trigger_price"] - max(float(cur_trig), last_req)) < self.min_ratchet_pts:
-            return None
-        import inspect as _insp
-
-        mod_params = _insp.signature(self.broker.modify_option_sl_limit).parameters
-        mod_var_kw = any(p.kind == _insp.Parameter.VAR_KEYWORD for p in mod_params.values())
-        mod_kw: dict[str, Any] = {
-            "order_id": str(oid),
-            "tradingsymbol": str(pos.get("sl_tradingsymbol") or pos.get("live_tradingsymbol") or ""),
-            "token": str(pos.get("sl_token") or pos.get("live_token") or ""),
-            "qty": qty,
-            "entry_premium": entry_prem,
-            "peak_net_rs": peak_rs,
-            "current_trigger": cur_trig,
-        }
-        if mod_var_kw or "stop_premium" in mod_params:
-            mod_kw["stop_premium"] = stop_prem
-        if (mod_var_kw or "current_option_ltp" in mod_params) and live_ltp is not None:
-            mod_kw["current_option_ltp"] = live_ltp
-        try:
-            res = self.broker.modify_option_sl_limit(**mod_kw)
-        except Exception as exc:
-            log.warning("NFO SL-L ratchet modify failed for %s: %s", oid, exc)
-            return None
-        if res:
-            pos["sl_trigger"] = res["trigger_price"]
-            pos["sl_last_requested_trigger"] = max(float(res["trigger_price"]), float(preview["trigger_price"]))
-            if res.get("limit_price") is not None:
-                pos["sl_limit"] = res["limit_price"]
-            self._audit("LIVE_SCALP_SL_RATCHETED", res)
-        return res
-
-    def check_sl_execution_and_gap(self, pos: dict) -> dict | None:
-        """Point 8: Detect broker SL-L execution OR fast-gap collar skip (trigger hit, order open/unfilled past
-        `sl_breach_grace_s` or gapped below `sl_limit`), cancelling the stuck SL-L and sweeping with a MARKET SELL."""
-        oid = pos.get("sl_order_id")
-        if not oid or not hasattr(self.broker, "nfo_order_status"):
-            return None
-        now_m = self._clock()
-        live_bid = float(pos["live_opt_bid"]) if pos.get("live_opt_bid") is not None else None
-        sl_trig = float(pos.get("sl_trigger") or 0.0)
-        sl_lim = float(pos.get("sl_limit") or (sl_trig * 0.97 if sl_trig > 0 else 0.0))
-        near_trig = live_bid is not None and sl_trig > 0 and live_bid <= sl_trig
-        last_poll = float(pos.get("_sl_last_poll_t") or 0.0)
-        if not near_trig and not pos.get("sl_triggered_at") and (now_m - last_poll) < 1.0:
-            return None
-        pos["_sl_last_poll_t"] = now_m
-        info = self._order_status(str(oid))
-        if info is None:
-            return None
-
-        st = str(info.get("status") or "").lower()
-        filled_q = int(info.get("filled_qty") or 0)
-        total_q = int(pos.get("sl_qty") or pos.get("live_qty") or (int(pos.get("lots") or 1) * 65))
-        avg_px = float(info.get("avg_price") or 0.0)
-
-        if st == "complete" or (total_q > 0 and filled_q >= total_q):
-            pos["sl_filled_at_broker"] = True
-            pos["sl_fill_price"] = avg_px or sl_trig
-            self._audit("LIVE_SCALP_SL_FILLED_AT_BROKER", {"order_id": str(oid), "avg_price": pos["sl_fill_price"], "qty": total_q})
-            return {"action": "sl_filled", "avg_price": pos["sl_fill_price"], "qty": total_q}
-
-        # On NSE/Angel/Zerodha, SL-L sits in 'trigger pending' until trigger hits, then becomes 'open'
-        triggered = (st == "open") or (near_trig and st in ("open", "trigger pending"))
-        if not triggered:
-            pos.pop("sl_triggered_at", None)
-            return None
-
-        trig_t = float(pos.setdefault("sl_triggered_at", now_m))
-        gapped_below_limit = live_bid is not None and sl_lim > 0 and live_bid < sl_lim
-        elapsed = now_m - trig_t
-        if not gapped_below_limit and elapsed < self.sl_breach_grace_s:
-            return None
-
-        # Trigger hit and limit skipped / timed out -> cancel SL-L, verify filled qty, send MARKET SELL for remainder
-        try:
-            self.broker.cancel_option_sl_limit(str(oid))
-        except Exception as exc_c:
-            log.warning("Cancel of skipped SL-L %s raised (%s) - checking status before market exit", oid, exc_c)
-        after = self._order_status(str(oid)) or info
-        st_after = str(after.get("status") or "").lower()
-        filled_after = int(after.get("filled_qty") or 0)
-        if st_after == "complete" or (total_q > 0 and filled_after >= total_q):
-            pos["sl_filled_at_broker"] = True
-            pos["sl_fill_price"] = float(after.get("avg_price") or avg_px or sl_trig)
-            return {"action": "sl_filled_on_cancel_race", "avg_price": pos["sl_fill_price"], "qty": total_q}
-
-        rem_qty = max(0, total_q - filled_after)
-        if rem_qty <= 0:
-            pos["sl_filled_at_broker"] = True
-            pos["sl_fill_price"] = float(after.get("avg_price") or sl_trig)
-            return {"action": "sl_filled", "avg_price": pos["sl_fill_price"], "qty": total_q}
-
-        tsym = str(pos.get("sl_tradingsymbol") or pos.get("live_tradingsymbol") or "")
-        tok = str(pos.get("sl_token") or pos.get("live_token") or "")
-        prod = self._product_type()
-        if hasattr(self.broker, "place_option_exit"):
-            ex_ord = self.broker.place_option_exit(tradingsymbol=tsym, token=tok, qty=rem_qty, product=prod, tag="slgap-mkt")
-            ex_oid = str(ex_ord["order_id"])
-        else:
-            ex_oid = str(self.broker.flatten_nfo_intraday_position(tsym, tok, rem_qty, product=prod))
-        conf = self._confirm_order_fill(ex_oid, rem_qty, side="SELL")
-        mkt_avg = float(conf.get("avg_price") or live_bid or sl_lim or entry_prem_fallback(pos))
-        pos["sl_skipped_market_filled"] = True
-        pos["sl_fill_price"] = mkt_avg
-        pos.pop("sl_order_id", None)
-        self._audit("LIVE_SCALP_SL_SKIPPED_MARKET_EXIT", {
-            "sl_order_id": str(oid),
-            "market_order_id": ex_oid,
-            "rem_qty": rem_qty,
-            "avg_price": mkt_avg,
-            "gapped_below_limit": gapped_below_limit,
-            "elapsed_s": round(elapsed, 2),
-        })
-        return {"action": "sl_skipped_market_exit", "order_id": ex_oid, "avg_price": mkt_avg, "qty": rem_qty}
-
-    def sync_live_protection(self, pos: dict) -> dict | None:
-        """Ensure live option scalp has a resting NFO SL-L, sweep with market exit if SL-L collar is skipped,
-        and ratchet SL-L upward to track `pos['stop']`."""
-        if pos.get("sl_unprotected") and not pos.get("sl_order_id"):
-            if self._clock() < float(pos.get("sl_next_retry_at") or 0.0):
-                return None
-            return self.on_open(pos)
-        gap_res = self.check_sl_execution_and_gap(pos)
-        if gap_res is not None:
-            return gap_res
-        return self.on_tick_ratchet(pos)
-
-    def on_partial_close(self, pos: dict, booked_lots: int) -> dict | None:
-        """Execute a live 50% staged partial SELL first, confirm fill, and reduce resting SL-L qty."""
-        if booked_lots <= 0:
-            return None
-        lot_sz = int(pos.get("lot_size") or 65)
-        sell_qty = int(booked_lots) * lot_sz
-        tsym = str(pos.get("sl_tradingsymbol") or pos.get("live_tradingsymbol") or "")
-        tok = str(pos.get("sl_token") or pos.get("live_token") or "")
-        if not tsym or not hasattr(self.broker, "place_option_exit"):
-            return None
-        prod = self._product_type()
-        ex_ord = self.broker.place_option_exit(tradingsymbol=tsym, token=tok, qty=sell_qty, product=prod, tag="sc-part50")
-        conf = self._confirm_order_fill(str(ex_ord["order_id"]), sell_qty, side="SELL")
-        if not conf.get("ok"):
-            return {"ok": False, "error": conf.get("error", "partial sell unconfirmed")}
-        rem_qty = max(0, int(pos.get("sl_qty") or (int(pos.get("lots") or 1) * lot_sz + sell_qty)) - int(conf["filled_qty"]))
-        pos["sl_qty"] = rem_qty
-        pos["live_qty"] = rem_qty
-        oid = pos.get("sl_order_id")
-        if oid and rem_qty > 0:
-            try:
-                self.broker.modify_option_sl_limit(
-                    order_id=str(oid),
-                    tradingsymbol=tsym,
-                    token=tok,
-                    qty=rem_qty,
-                    entry_premium=float(pos["premium"]),
-                    peak_net_rs=float(pos.get("peak_net_rs") or 0.0),
-                    stop_premium=spot_stop_to_option_premium(pos),
-                )
-            except Exception as exc_m:
-                log.warning("Could not resize SL-L %s to %d after partial exit: %s", oid, rem_qty, exc_m)
-        self._audit("LIVE_SCALP_PARTIAL_EXIT", {"order_id": ex_ord["order_id"], "sold_qty": conf["filled_qty"], "rem_qty": rem_qty})
-        return {"ok": True, "avg_price": conf.get("avg_price"), "sold_qty": conf["filled_qty"], "rem_qty": rem_qty}
-
-    def reconcile_on_startup(self, paper: Any, now: datetime | None = None, lot_size: int = 65) -> dict:
-        """Point 22: Reconcile live NFO INTRADAY/MIS option positions and working SL-L orders from the broker
-        before running any new entries. Never assumes 'no position' when the broker cannot answer."""
-        from .governance import s1_write_open_pos
-
-        now_dt = now or datetime.now(IST)
-        if not hasattr(self.broker, "nfo_intraday_positions"):
-            raise HoldingsUnavailable("Broker adapter does not expose nfo_intraday_positions()")
-        open_positions = [p for p in self.broker.nfo_intraday_positions() if int(p.get("qty") or 0) > 0]
-        sl_orders = self.broker.open_nfo_sl_orders() if hasattr(self.broker, "open_nfo_sl_orders") else []
-
-        if not open_positions:
-            if getattr(paper, "pos", None) is not None and (paper.pos.get("sl_order_id") or paper.pos.get("live_opened")):
-                old_sym = str(paper.pos.get("sl_tradingsymbol") or paper.pos.get("live_tradingsymbol") or paper.pos.get("side") or "")
-                paper.pos = None
-                s1_write_open_pos(None, unrealised_rs=0.0)
-                self._audit("LIVE_SCALP_RECONCILED_FLAT", {"closed_at_broker": old_sym, "ts": now_dt.isoformat()})
-                return {"ok": True, "action": "cleared_closed_at_broker", "symbol": old_sym}
-            self._audit("LIVE_SCALP_RECONCILED_OK", {"open": 0, "ts": now_dt.isoformat()})
-            return {"ok": True, "action": "flat", "open": 0}
-
-        bp = open_positions[0]
-        tsym = str(bp["tradingsymbol"])
-        tok = str(bp.get("token") or "")
-        qty = int(bp["qty"])
-        lots = max(1, qty // max(1, int(lot_size)))
-        side = "PUT" if tsym.upper().endswith("PE") else "CALL"
-        sg = 1 if side == "CALL" else -1
-        avg_prem = float(bp.get("avg_price") or bp.get("ltp") or 100.0)
-
-        if getattr(paper, "pos", None) is None or str(paper.pos.get("side")) != side:
-            spot_est = 25000.0
-            paper.pos = {
-                "kind": "signal",
-                "side": side,
-                "sg": sg,
-                "entry_time": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
-                "entry_bar": now_dt.strftime("%H:%M"),
-                "entry": spot_est,
-                "target": round(spot_est + sg * 45.0, 2),
-                "stop": round(spot_est - sg * 25.0, 2),
-                "init_stop": round(spot_est - sg * 25.0, 2),
-                "target_pts": 45.0,
-                "stop_pts": 25.0,
-                "atr_pts": 15.0,
-                "tf_min": 5,
-                "exit_by": now_dt.replace(hour=15, minute=20, second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S"),
-                "hard_exit_by": now_dt.replace(hour=15, minute=20, second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S"),
-                "cost": 2.0,
-                "regime": "RECONCILED",
-                "delta": 0.5,
-                "ev": 0.0,
-                "lots": lots,
-                "lot_size": lot_size,
-                "premium": round(avg_prem, 2),
-                "used": round(avg_prem * qty, 0),
-                "risk_rs": min(2000.0, round(avg_prem * qty, 0)),
-                "valid": 1,
-                "mfe_pts": 0.0,
-                "mae_pts": 0.0,
-                "peak_opt_pts": 0.0,
-                "peak_net_rs": 0.0,
-                "trailed": False,
-                "rupee_trailed": False,
-                "auto_partial_done": False,
-                "reconciled_from_broker": True,
-                "live_opened": True,
-                "live_tradingsymbol": tsym,
-                "live_token": tok,
-                "live_qty": qty,
-            }
-        else:
-            paper.pos["lots"] = lots
-            paper.pos["live_opened"] = True
-            paper.pos["live_tradingsymbol"] = tsym
-            paper.pos["live_token"] = tok
-            paper.pos["live_qty"] = qty
-
-        matching_sl = [o for o in sl_orders if str(o.get("tradingsymbol")) == tsym]
-        if matching_sl:
-            sl0 = matching_sl[0]
-            paper.pos["sl_unprotected"] = False
-            paper.pos["sl_order_id"] = str(sl0["id"])
-            paper.pos["sl_tradingsymbol"] = tsym
-            paper.pos["sl_token"] = tok
-            paper.pos["sl_qty"] = qty
-            paper.pos["sl_trigger"] = float(sl0.get("trigger_price") or 0.0)
-            paper.pos["sl_limit"] = float(sl0.get("limit_price") or 0.0)
-            self.sync_live_protection(paper.pos)
-            sl_action = "reattached_existing_sl"
-        else:
-            old_res = self.contract_resolver
-
-            def _reconcile_contract(_p: dict) -> dict:
-                return {"tradingsymbol": tsym, "token": tok, "lot_size": lot_size}
-
-            self.contract_resolver = _reconcile_contract
-            try:
-                placed = self.on_open(paper.pos)
-            finally:
-                self.contract_resolver = old_res
-            sl_action = "placed_missing_sl" if placed else "sl_placement_failed"
-
-        s1_write_open_pos(dict(paper.pos), unrealised_rs=0.0)
-        res_out = {
-            "ok": sl_action != "sl_placement_failed",
-            "action": sl_action,
-            "tradingsymbol": tsym,
-            "qty": qty,
-            "lots": lots,
-            "sl_order_id": paper.pos.get("sl_order_id"),
-            "sl_trigger": paper.pos.get("sl_trigger"),
-        }
-        self._audit("LIVE_SCALP_STARTUP_RECONCILED", res_out)
-        return res_out
-
-    def on_close(self, pos: dict, reason: str = "exit") -> dict:
-        """Point 6: Safe live option exit sequence:
-        1) If broker SL-L already filled, NEVER send another SELL (prevents naked short options).
-        2) Otherwise send MARKET SELL first and confirm the fill.
-        3) Only AFTER confirming the SELL fill, cancel the resting SL-L (ignoring cancel errors if SL already closed,
-           never sending a second SELL)."""
-        if pos.get("sl_filled_at_broker") or pos.get("sl_skipped_market_filled"):
-            return {
-                "ok": True,
-                "action": "already_closed_at_broker",
-                "avg_price": pos.get("sl_fill_price"),
-            }
-
-        oid = pos.get("sl_order_id")
-        tsym = str(pos.get("sl_tradingsymbol") or pos.get("live_tradingsymbol") or "")
-        tok = str(pos.get("sl_token") or pos.get("live_token") or "")
-        lot_sz = int(pos.get("lot_size") or 65)
-        total_qty = int(pos.get("sl_qty") or pos.get("live_qty") or (int(pos.get("lots") or 1) * lot_sz))
-        sl_partial_filled = 0
-
-        if oid:
-            sl_info = self._order_status(str(oid))
-            if sl_info is not None:
-                st_sl = str(sl_info.get("status") or "").lower()
-                filled_sl = int(sl_info.get("filled_qty") or 0)
-                if st_sl == "complete" or (total_qty > 0 and filled_sl >= total_qty):
-                    avg_sl = float(sl_info.get("avg_price") or pos.get("sl_trigger") or 0.0)
-                    pos["sl_filled_at_broker"] = True
-                    pos["sl_fill_price"] = avg_sl
-                    self._audit("LIVE_SCALP_EXIT_ALREADY_FILLED_BY_SL", {
-                        "sl_order_id": str(oid), "avg_price": avg_sl, "qty": filled_sl or total_qty, "reason": reason,
-                    })
-                    return {"ok": True, "action": "already_filled_by_sl", "avg_price": avg_sl}
-                sl_partial_filled = max(0, filled_sl)
-
-        rem_qty = max(0, total_qty - sl_partial_filled)
-        has_live_exit = hasattr(self.broker, "place_option_exit") or hasattr(self.broker, "flatten_nfo_intraday_position")
-        exit_avg_price: float | None = None
-        exit_order_id: str | None = None
-
-        if rem_qty > 0 and tsym and has_live_exit:
-            prod = self._product_type()
-            try:
-                if hasattr(self.broker, "place_option_exit"):
-                    ex_res = self.broker.place_option_exit(
-                        tradingsymbol=tsym, token=tok, qty=rem_qty, product=prod, tag="sc-exit"
-                    )
-                    exit_order_id = str(ex_res["order_id"])
-                else:
-                    exit_order_id = str(self.broker.flatten_nfo_intraday_position(tsym, tok, rem_qty, product=prod))
-                conf = self._confirm_order_fill(exit_order_id, rem_qty, side="SELL")
-            except Exception as exc_sell:
-                # Did the resting SL-L fill at the exact instant our SELL was rejected?
-                if oid:
-                    sl_race = self._order_status(str(oid))
-                    if sl_race and (
-                        str(sl_race.get("status") or "").lower() == "complete"
-                        or int(sl_race.get("filled_qty") or 0) >= total_qty
-                    ):
-                        avg_race = float(sl_race.get("avg_price") or pos.get("sl_trigger") or 0.0)
-                        pos["sl_filled_at_broker"] = True
-                        pos["sl_fill_price"] = avg_race
-                        self._audit("LIVE_SCALP_EXIT_RACE_FILLED_BY_SL", {"sl_order_id": str(oid), "avg_price": avg_race})
-                        return {"ok": True, "action": "already_filled_by_sl", "avg_price": avg_race}
-                    err_low = str(exc_sell).lower()
-                    if any(w in err_low for w in ("margin", "insufficient", "blocked", "open order")):
-                        # Broker blocked closing SELL due to resting SL-L margin lock -> cancel SL, verify NOT filled, then SELL
-                        try:
-                            self.broker.cancel_option_sl_limit(str(oid))
-                        except Exception:
-                            pass
-                        after_cancel = self._order_status(str(oid))
-                        if after_cancel and (
-                            str(after_cancel.get("status") or "").lower() == "complete"
-                            or int(after_cancel.get("filled_qty") or 0) >= total_qty
-                        ):
-                            avg_ac = float(after_cancel.get("avg_price") or pos.get("sl_trigger") or 0.0)
-                            pos["sl_filled_at_broker"] = True
-                            pos["sl_fill_price"] = avg_ac
-                            return {"ok": True, "action": "already_filled_by_sl", "avg_price": avg_ac}
-                        rem_after = max(0, total_qty - int((after_cancel or {}).get("filled_qty") or 0))
-                        oid = None
-                        if rem_after > 0:
-                            if hasattr(self.broker, "place_option_exit"):
-                                ex_res2 = self.broker.place_option_exit(tradingsymbol=tsym, token=tok, qty=rem_after, product=prod, tag="sc-exit2")
-                                exit_order_id = str(ex_res2["order_id"])
-                            else:
-                                exit_order_id = str(self.broker.flatten_nfo_intraday_position(tsym, tok, rem_after, product=prod))
-                            conf = self._confirm_order_fill(exit_order_id, rem_after, side="SELL")
-                        else:
-                            conf = {"ok": True, "filled_qty": 0, "avg_price": 0.0}
-                    else:
-                        log.error("[LIVE] CRITICAL: NFO SELL exit failed for %s (%s) — keeping resting SL-L active!", tsym, exc_sell)
-                        self._audit("LIVE_SCALP_EXIT_FAILED", {"tradingsymbol": tsym, "reason": reason, "error": str(exc_sell)[:160]})
-                        return {"ok": False, "action": "sell_failed_sl_kept", "error": str(exc_sell)}
-                else:
-                    log.error("[LIVE] CRITICAL: NFO SELL exit failed for %s (%s)", tsym, exc_sell)
-                    self._audit("LIVE_SCALP_EXIT_FAILED", {"tradingsymbol": tsym, "reason": reason, "error": str(exc_sell)[:160]})
-                    return {"ok": False, "action": "sell_failed", "error": str(exc_sell)}
-
-            if not conf.get("ok"):
-                # Check if SL-L filled while our SELL was rejected/cancelled
-                if oid:
-                    sl_chk = self._order_status(str(oid))
-                    if sl_chk and (
-                        str(sl_chk.get("status") or "").lower() == "complete"
-                        or int(sl_chk.get("filled_qty") or 0) >= total_qty
-                    ):
-                        avg_chk = float(sl_chk.get("avg_price") or pos.get("sl_trigger") or 0.0)
-                        pos["sl_filled_at_broker"] = True
-                        pos["sl_fill_price"] = avg_chk
-                        return {"ok": True, "action": "already_filled_by_sl", "avg_price": avg_chk}
-                log.error("[LIVE] CRITICAL: NFO SELL %s unconfirmed (%s) — keeping resting SL-L active!", exit_order_id, conf)
-                self._audit("LIVE_SCALP_EXIT_UNCONFIRMED", {"tradingsymbol": tsym, **conf})
-                return {"ok": False, "action": "sell_unconfirmed", "error": str(conf.get("error") or "unconfirmed")}
-
-            if float(conf.get("avg_price") or 0.0) > 0:
-                exit_avg_price = float(conf["avg_price"])
-            self._audit("LIVE_SCALP_EXIT_CONFIRMED", {
-                "order_id": exit_order_id, "tradingsymbol": tsym, "qty": conf.get("filled_qty", rem_qty),
-                "avg_price": exit_avg_price, "reason": reason,
-            })
-
-        # Step 3: Cancel resting SL-L AFTER SELL fill is confirmed (never send another SELL if cancel fails!)
-        if oid:
-            try:
-                if hasattr(self.broker, "cancel_option_sl_limit"):
-                    self.broker.cancel_option_sl_limit(str(oid))
-                elif hasattr(self.broker, "_cancel"):
-                    self.broker._cancel(str(oid))
-                self._audit("LIVE_SCALP_SL_CANCELLED", {"order_id": str(oid)})
-            except Exception as exc:
-                sl_post = self._order_status(str(oid))
-                post_st = str((sl_post or {}).get("status") or "").lower()
-                log.warning(
-                    "Resting NFO SL-L %s cancel after confirmed exit returned (%s, sl_status=%s) — NOT selling again",
-                    oid, exc, post_st or "unknown",
-                )
-                self._audit("LIVE_SCALP_SL_CANCEL_AFTER_EXIT_SKIPPED", {
-                    "order_id": str(oid), "sl_status": post_st, "note": str(exc)[:140],
-                })
-
-        return {"ok": True, "action": "sold_and_cancelled_sl", "order_id": exit_order_id, "avg_price": exit_avg_price}
-
-
-def entry_prem_fallback(pos: dict) -> float:
-    return max(0.10, float(pos.get("premium") or 50.0))
-
-
-def create_live_scalp_adapter(
-    broker_name: str = "angel",
-    broker: Any = None,
-    pilot_max_lots: int = 1,
-    auth_check_fn: Any = None,
-    allow_raise: bool = False,
-) -> LiveScalpProtectionAdapter:
-    """Instantiate a live broker (`AngelOneBroker` or `ZerodhaBroker`) and wrap it in `LiveScalpProtectionAdapter`."""
-    brk = broker
-    if brk is None:
-        brk = ZerodhaBroker() if str(broker_name).lower() == "zerodha" else AngelOneBroker(allow_raise=allow_raise)
-    return LiveScalpProtectionAdapter(
-        broker=brk,
-        contract_resolver=resolve_nfo_option_contract,
-        pilot_max_lots=pilot_max_lots,
-        auth_check_fn=auth_check_fn,
-    )
+        return getattr(live_scalp, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -91,7 +91,7 @@ class TestWave7LiveSafetyAndSpecHash(Base):
         self.assertIn("CALL disabled – no proven edge", txt_dis)
         self.assertIn("[anecdotal <50 tr]", txt_dis)
 
-    def test_live_buy_atr_sl_ratchet_sell_first_exit_and_skipped_sl_market_sweep(self) -> None:
+    def test_live_buy_atr_sl_ratchet_cancel_first_exit_and_skipped_sl_market_sweep(self) -> None:
         from niftybot.brokers import spot_stop_to_option_premium
 
         class _FullLiveBroker:
@@ -206,26 +206,36 @@ class TestWave7LiveSafetyAndSpecHash(Base):
         self.assertGreater(fb.sl_trigger, 120.0)
         self.assertGreater(fb.sl_trigger, init_trig)
 
-        # c) Unconfirmed SELL keeps position open and SL-L active
+        # c) Exit order is CANCEL SL-L -> confirm -> SELL. A rejected SELL re-arms the broker stop and keeps the position.
         fb.fail_exit = True
         fb.events.clear()
         closed_fail = eng_live.paper.close_now(25028.0, t0 + dt.timedelta(seconds=45))
         self.assertIsNotNone(closed_fail)
         self.assertTrue(closed_fail["live_exit_pending"])
         self.assertIsNotNone(eng_live.paper.pos)
-        self.assertNotIn("CANCEL_SL:SL-1", fb.events)
+        self.assertEqual(fb.events[0], "CANCEL_SL:SL-1")
+        self.assertTrue(fb.events[1].startswith("SELL:"))
+        self.assertTrue(fb.events[2].startswith("PLACE_SL:"), fb.events)   # stop re-armed after the failed SELL
         fb.fail_exit = False
+        fb.sl_status = "trigger pending"                                    # the re-armed stop is resting again
 
-        # d) Normal exit: SELL first -> confirm fill -> cancel SL-L (even if cancel raises, NO second SELL)
+        # d1) If the stop cancel cannot be confirmed, NO SELL is sent (the resting stop still protects the long)
         fb.fail_cancel = True
+        fb.events.clear()
+        closed_unconf = eng_live.paper.close_now(25028.0, t0 + dt.timedelta(seconds=48))
+        self.assertTrue(closed_unconf["live_exit_pending"])
+        self.assertIsNotNone(eng_live.paper.pos)
+        self.assertEqual([e for e in fb.events if e.startswith("SELL:")], [])
+        fb.fail_cancel = False
+
+        # d2) Normal exit: cancel SL-L first, then exactly one SELL
         fb.events.clear()
         closed_ok = eng_live.paper.close_now(25028.0, t0 + dt.timedelta(seconds=50))
         self.assertIsNotNone(closed_ok)
         self.assertIsNone(eng_live.paper.pos)
         sell_ev = [e for e in fb.events if e.startswith("SELL:")]
         self.assertEqual(len(sell_ev), 1)
-        self.assertLess(fb.events.index(sell_ev[0]), fb.events.index("CANCEL_SL:SL-1"))
-        fb.fail_cancel = False
+        self.assertLess(fb.events.index("CANCEL_SL:SL-1"), fb.events.index(sell_ev[0]))
 
         # e) Race guard: if broker SL-L ALREADY filled before exit, on_close does NOT send any SELL (prevents naked short)
         fb.events.clear()
@@ -521,7 +531,7 @@ class TestWave7LiveSafetyAndSpecHash(Base):
         self.assertEqual(bm_res["rows"][0]["tf"], "5m")
         self.assertTrue(b.S1_TF_BENCHMARK_FILE.exists())
 
-    def test_angel_three_way_execution_mode_and_practice_live_mirror(self) -> None:
+    def test_angel_three_way_execution_mode_and_practice_never_live(self) -> None:
         from niftybot.angel_mode import get_angel_execution_status, switch_execution_mode
 
         class _MockAngelLiveBroker:
@@ -530,9 +540,10 @@ class TestWave7LiveSafetyAndSpecHash(Base):
             def __init__(self) -> None:
                 self.events: List[str] = []
                 self.sl_status = "trigger pending"
+                self.net = 0
 
             def nfo_intraday_positions(self) -> List[Dict[str, Any]]:
-                return []
+                return [{"tradingsymbol": "NIFTY03DEC2625000CE", "qty": self.net}] if self.net else []
 
             def open_nfo_sl_orders(self) -> List[Dict[str, Any]]:
                 return []
@@ -541,9 +552,11 @@ class TestWave7LiveSafetyAndSpecHash(Base):
                 otype = "LIMIT" if kw.get("limit_price") else "MARKET"
                 self.events.append(f"BUY:{otype}:{kw['qty']}:{kw.get('product', 'INTRADAY')}")
                 self._last_qty = int(kw["qty"])
+                self.net += int(kw["qty"])
                 return {"order_id": "BUY-1", "qty": kw["qty"], "product": kw.get("product", "INTRADAY")}
 
             def place_option_sl_limit(self, **kw: Any) -> Dict[str, Any]:
+                self.sl_status = "trigger pending"
                 spec = b.build_option_sl_limit_order(
                     kw["entry_premium"], kw["qty"], max_loss_rs=kw.get("max_loss_rs", 2000.0),
                     stop_premium=kw.get("stop_premium"), current_option_ltp=kw.get("current_option_ltp"),
@@ -562,6 +575,7 @@ class TestWave7LiveSafetyAndSpecHash(Base):
             def place_option_exit(self, **kw: Any) -> Dict[str, Any]:
                 otype = "LIMIT" if kw.get("limit_price") else "MARKET"
                 self.events.append(f"SELL:{otype}:{kw['qty']}:{kw.get('product', 'INTRADAY')}")
+                self.net -= int(kw["qty"])
                 return {"order_id": "SELL-1", "qty": kw["qty"], "product": kw.get("product", "INTRADAY")}
 
             def nfo_order_status(self, order_id: str) -> Dict[str, Any]:
@@ -610,18 +624,28 @@ class TestWave7LiveSafetyAndSpecHash(Base):
                 pilot_max_lots=2,
             )
 
+        # No frozen spec / forward record in this sandbox -> the evidence gate refuses real money
+        code_ev, res_ev = switch_execution_mode(
+            "angel_live", eng_sw, b.S1_PRACTICE, live_lots=2, confirm_live=True, adapter_factory=_mk_adapter,
+        )
+        self.assertEqual(code_ev, 409)
+        self.assertIn("not proven an edge", res_ev["error"])
+        self.assertIsNone(eng_sw.paper.live_adapter)
+
         code_lv, res_lv = switch_execution_mode(
             "angel_live", eng_sw, b.S1_PRACTICE, live_lots=2,
             mirror_practice=True, confirm_live=True, adapter_factory=_mk_adapter,
+            evidence_fn=lambda _e: (True, {"ok": True, "why": "test: forward edge proven"}),
         )
         self.assertEqual(code_lv, 200)
         self.assertEqual(res_lv["execution"]["mode"], "angel_live")
         self.assertEqual(res_lv["execution"]["live_lots"], 2)
+        self.assertTrue(res_lv["execution"]["mirror_practice"])
         self.assertIsNotNone(eng_sw.paper.live_adapter)
         self.assertIsNotNone(eng_sw.practice.live_adapter)
         self.assertEqual(get_angel_execution_status(eng_sw)["mode"], "angel_live")
 
-        # Practice discovery trade mirrors real Angel One BUY + STOPLOSS_LIMIT capped at 2 lots (130 qty)
+        # Practice auto-trade mirrors real Angel One BUY + STOPLOSS_LIMIT capped at pilot_max_lots=2 (130 qty)
         fb.events.clear()
         b.S1_PRACTICE["paper_lots"] = 5
         opened_pr = eng_sw.practice.open(R_prac, t0, premium=120.0, kind="practice", side="CALL")
@@ -631,14 +655,29 @@ class TestWave7LiveSafetyAndSpecHash(Base):
         self.assertTrue(any(e.startswith("BUY:") and ":130:INTRADAY" in e for e in fb.events))
         self.assertTrue(any(e.startswith("PLACE_SL:130:") for e in fb.events))
 
+        # Guard: block switching back to Paper while an Angel One live practice position is still open
+        code_blk_pr, _ = switch_execution_mode("paper", eng_sw, b.S1_PRACTICE)
+        self.assertEqual(code_blk_pr, 409)
+        eng_sw.practice.close_now(25025.0, t0 + dt.timedelta(minutes=1))
+        fb.events.clear()
+
+        # A real signal trade also goes to Angel One, capped at the 2-lot pilot (130 qty)
+        opened_sig = eng_sw.paper.open(R_prac, t0 + dt.timedelta(minutes=2), premium=120.0, kind="signal", side="CALL")
+        self.assertIsNotNone(opened_sig)
+        self.assertEqual(opened_sig["lots"], 2)
+        self.assertTrue(opened_sig.get("live_opened"))
+        self.assertTrue(any(e.startswith("BUY:") and ":130:INTRADAY" in e for e in fb.events))
+        self.assertTrue(any(e.startswith("PLACE_SL:130:") for e in fb.events))
+
         # Guard: block switching back to Paper while an Angel One live position is still open
         code_blk, _ = switch_execution_mode("paper", eng_sw, b.S1_PRACTICE)
         self.assertEqual(code_blk, 409)
 
-        # Flatten live practice trade -> SELL + cancel SL -> switch back to Paper cleanly
-        closed_pr = eng_sw.practice.close_now(25025.0, t0 + dt.timedelta(minutes=2))
+        # Flatten live trade -> cancel SL -> SELL -> switch back to Paper cleanly
+        closed_pr = eng_sw.paper.close_now(25025.0, t0 + dt.timedelta(minutes=3))
         self.assertIsNotNone(closed_pr)
         self.assertTrue(any(e.startswith("SELL:") for e in fb.events))
+        self.assertLess(fb.events.index("CANCEL_SL:SL-1"), [i for i, e in enumerate(fb.events) if e.startswith("SELL:")][0])
         code_back, res_back = switch_execution_mode("paper", eng_sw, b.S1_PRACTICE)
         self.assertEqual(code_back, 200)
         self.assertEqual(res_back["execution"]["mode"], "paper")

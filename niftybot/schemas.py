@@ -63,6 +63,7 @@ class ExecutionModeSwitchRequest(BaseModel):
     live_lots: int = Field(default=1, ge=1, le=10)
     mirror_practice: bool = True
     confirm_live: bool = False
+    allow_pilot_override: bool = False
 
 
 class WatchdogResumeResponse(BaseModel):

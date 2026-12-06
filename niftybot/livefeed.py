@@ -134,8 +134,8 @@ class LiveFeed:
                             ch_px = self.chain_spot_fn()
                             if ch_px and abs(float(ch_px) - use_px) >= 1.5:
                                 use_px = float(ch_px)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            log.debug("_poll_once: ignored error: %s", exc)
                     self._last_nse_idx_px = float(px)
                     self.extra = {"bank": nse_index_last(js, "NIFTY BANK"), "vix": nse_index_last(js, "INDIA VIX")}
                     if self.on_extra:

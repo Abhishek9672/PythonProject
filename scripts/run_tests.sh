@@ -9,6 +9,7 @@
 #   ./scripts/run_tests.sh --backend  # run Python lint, mypy & unittest only
 
 set -euo pipefail
+export NIFTYBOT_TEST_MODE=1   # explicit test-mode flag read by niftybot.config.is_test_runner
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"

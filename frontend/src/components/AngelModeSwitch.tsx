@@ -33,9 +33,11 @@ export function AngelModeSwitch({
   const [pin, setPin] = useState("");
   const [totpSecret, setTotpSecret] = useState("");
   const [staticIp, setStaticIp] = useState(execStatus?.static_ip || "");
-  const [liveLots, setLiveLots] = useState<number>(execStatus?.live_lots || 1);
+  const [liveLots, setLiveLots] = useState<number>(execStatus?.live_lots || 3);
   const [mirrorPractice, setMirrorPractice] = useState<boolean>(execStatus?.mirror_practice ?? true);
   const [confirmReal, setConfirmReal] = useState<boolean>(false);
+  const evidence = execStatus?.live_evidence;
+  const learner = execStatus?.playbook_learning;
   const [showCreds, setShowCreds] = useState<boolean>(!execStatus?.configured);
 
   useEffect(() => {
@@ -138,6 +140,7 @@ export function AngelModeSwitch({
           live_lots: liveLots,
           mirror_practice: mirrorPractice,
           confirm_live: true,
+          allow_pilot_override: true,
         },
         token,
       );
@@ -282,10 +285,10 @@ export function AngelModeSwitch({
                     />
                   </label>
                   <label style={{ gridColumn: "1 / -1" }}>
-                    <span>Registered Static IP (<code>ANGEL_STATIC_IP</code> · optional)</span>
+                    <span>Registered Static IP (<code>ANGEL_STATIC_IP</code> · required for live)</span>
                     <input
                       type="text"
-                      placeholder="Optional static IP registered on your SmartAPI app"
+                      placeholder="Static IP registered on your SmartAPI app (comma-separate several)"
                       value={staticIp}
                       onChange={(e) => setStaticIp(e.target.value)}
                     />
@@ -303,7 +306,7 @@ export function AngelModeSwitch({
                   <div>
                     <div style={{ fontWeight: 750, fontSize: 12.5 }}>Real Angel One Lot Cap per Trade</div>
                     <div className="mut" style={{ fontSize: 11.5 }}>
-                      Caps real NFO order size ({liveLots} × 65 = {liveLots * 65} qty) while Paper Lab tracks alongside
+                      Upper cap only ({liveLots} × 65 = {liveLots * 65} qty) - actual size comes from your Angel cash and risk limits
                     </div>
                   </div>
                   <div className="seg">
@@ -322,10 +325,51 @@ export function AngelModeSwitch({
                     onChange={(e) => setMirrorPractice(e.target.checked)}
                   />
                   <span>
-                    <strong>Paper + Real Auto-Trades:</strong> Also send 8-Playbook Paper Lab entries as real Angel One NFO{" "}
-                    <code>INTRADAY</code> orders with resting <code>STOPLOSS_LIMIT</code> protection
+                    <strong>Paper + Real Auto-Trades ({liveLots}L Profit Learner):</strong> Route Thu/Fri 8-Playbook setups (
+                    <code>momentum_impulse</code>, confirmed breakouts) as real <code>INTRADAY</code> orders with resting{" "}
+                    <code>STOPLOSS_LIMIT</code> + 1-position mutex + +8.5p profit shield while Paper Lab keeps learning
                   </span>
                 </label>
+
+                {learner && Object.keys(learner.playbooks || {}).length > 0 && (
+                  <div
+                    className="mut"
+                    style={{
+                      fontSize: 11.2,
+                      padding: "7px 10px",
+                      borderRadius: 8,
+                      border: "1px solid var(--line, #2b3548)",
+                    }}
+                  >
+                    <strong>1-Lot Expectancy Learner ({learner.trades_analyzed} tr):</strong>{" "}
+                    {Object.entries(learner.playbooks).map(([k, st], idx) => (
+                      <span key={k}>
+                        {idx > 0 ? " · " : ""}
+                        <code>{k}</code>{" "}
+                        <strong>
+                          {st.state.toUpperCase()} ({st.avg_rs_1lot >= 0 ? "+" : ""}₹{st.avg_rs_1lot}/lot, {st.win_pct}% win)
+                        </strong>
+                      </span>
+                    ))}
+                    {learner.midday?.guarded ? " · 12:00–13:45 RANGE chop guarded" : ""}
+                  </div>
+                )}
+
+                {evidence && (
+                  <div
+                    data-testid="live-evidence"
+                    className="mut"
+                    style={{
+                      fontSize: 11.5,
+                      padding: "8px 10px",
+                      borderRadius: 8,
+                      border: `1px solid ${evidence.ok ? "var(--line, #ccc)" : "#d9822b"}`,
+                    }}
+                  >
+                    <strong>{evidence.ok ? "Forward edge check passed" : "Pilot Advisory (s1-v11 forward test)"}</strong>
+                    {evidence.why ? `: ${evidence.why}` : ""}
+                  </div>
+                )}
 
                 <label className="angel-chk warn-chk">
                   <input

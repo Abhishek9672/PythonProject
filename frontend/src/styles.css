@@ -28,31 +28,31 @@
 }
 
 [data-theme="light"] {
-  --bg-0: #ecf1f8;
-  --bg-1: #ffffff;
-  --bg-2: #f5f8fc;
-  --bg-3: #e6edf7;
-  --ink: #0f172a;
+  --bg-0: #dce3ec;
+  --bg-1: #e9eef4;
+  --bg-2: #e1e7ef;
+  --bg-3: #d4dde8;
+  --ink: #111827;
   --ink-2: #334155;
-  --muted: #64748b;
-  --border: rgba(15, 23, 42, 0.09);
-  --border-hi: rgba(15, 23, 42, 0.18);
+  --muted: #526075;
+  --border: rgba(15, 23, 42, 0.11);
+  --border-hi: rgba(15, 23, 42, 0.20);
   --up: #059669;
   --up-txt: #047857;
-  --up-dim: rgba(5, 150, 105, 0.11);
-  --up-line: rgba(5, 150, 105, 0.3);
+  --up-dim: rgba(5, 150, 105, 0.12);
+  --up-line: rgba(5, 150, 105, 0.32);
   --down: #e11d48;
   --down-txt: #be123c;
-  --down-dim: rgba(225, 29, 72, 0.1);
-  --down-line: rgba(225, 29, 72, 0.28);
+  --down-dim: rgba(225, 29, 72, 0.11);
+  --down-line: rgba(225, 29, 72, 0.30);
   --warn: #d97706;
-  --warn-dim: rgba(217, 119, 6, 0.11);
+  --warn-dim: rgba(217, 119, 6, 0.13);
   --accent: #0284c7;
-  --accent-dim: rgba(2, 132, 199, 0.11);
-  --overlay-bg: rgba(255, 255, 255, 0.92);
-  --glass-hdr: rgba(255, 255, 255, 0.88);
-  --card-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.9);
-  --shadow-card: 0 2px 6px rgba(15, 23, 42, 0.06), 0 12px 28px rgba(15, 23, 42, 0.05);
+  --accent-dim: rgba(2, 132, 199, 0.12);
+  --overlay-bg: rgba(233, 238, 244, 0.94);
+  --glass-hdr: rgba(220, 227, 236, 0.90);
+  --card-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.45);
+  --shadow-card: 0 2px 6px rgba(15, 23, 42, 0.07), 0 10px 24px rgba(15, 23, 42, 0.06);
 }
 
 *,
@@ -1691,5 +1691,222 @@ table.wrap-table td {
   .risk-strip,
   .hz-strip {
     grid-template-columns: 1fr;
+  }
+}
+
+/* =========================================================================
+   Motion, Live Beacons & Dual-Theme Visual Polish
+   ========================================================================= */
+@keyframes stageRise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes modalBackdropIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes modalPopIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes liveBeaconRipple {
+  0% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.48);
+  }
+  70% {
+    box-shadow: 0 0 0 7px rgba(16, 185, 129, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0);
+  }
+}
+
+@keyframes liveArmGlow {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(244, 63, 94, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  }
+  50% {
+    box-shadow: 0 0 14px 1px rgba(244, 63, 94, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  }
+}
+
+@keyframes signalSweep {
+  0% {
+    transform: translateX(-120%) skewX(-18deg);
+  }
+  100% {
+    transform: translateX(240%) skewX(-18deg);
+  }
+}
+
+@keyframes warnPulseBorder {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.16);
+  }
+  50% {
+    box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.04);
+  }
+}
+
+.status-pill.live .status-beacon {
+  animation: liveBeaconRipple 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.exec-seg-btn.live.on {
+  animation: liveArmGlow 2.6s ease-in-out infinite;
+}
+
+.brand-badge {
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.2s ease;
+}
+.brand-badge:hover {
+  transform: scale(1.04) rotate(-2deg);
+}
+
+.spot-px,
+.spot-chg {
+  transition: color 0.22s ease, background-color 0.22s ease, border-color 0.22s ease;
+}
+
+.nordic-stage > * {
+  animation: stageRise 0.3s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.nordic-stage > *:nth-child(2) {
+  animation-delay: 0.03s;
+}
+.nordic-stage > *:nth-child(3) {
+  animation-delay: 0.06s;
+}
+.nordic-stage > *:nth-child(4) {
+  animation-delay: 0.09s;
+}
+
+.risk-strip .risk-card {
+  animation: stageRise 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition: border-color 0.18s ease, transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.2s ease;
+}
+.risk-strip .risk-card:nth-child(1) { animation-delay: 0.02s; }
+.risk-strip .risk-card:nth-child(2) { animation-delay: 0.06s; }
+.risk-strip .risk-card:nth-child(3) { animation-delay: 0.10s; }
+.risk-strip .risk-card:nth-child(4) { animation-delay: 0.14s; }
+.risk-strip .risk-card:hover {
+  transform: translateY(-2px);
+}
+[data-theme="dark"] .risk-strip .risk-card:hover {
+  box-shadow: var(--card-sheen), 0 8px 24px rgba(0, 0, 0, 0.36);
+}
+[data-theme="light"] .risk-strip .risk-card:hover {
+  box-shadow: var(--card-sheen), 0 8px 20px rgba(15, 23, 42, 0.10);
+}
+
+.card {
+  transition: border-color 0.2s ease, box-shadow 0.22s ease, background-color 0.2s ease;
+}
+.card:hover {
+  border-color: var(--border-hi);
+}
+
+.ws-btn,
+.btn,
+.seg button,
+.theme-switch button,
+.exec-seg-btn,
+.exec-seg-gear {
+  transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+}
+.btn:hover:not(:disabled),
+.exec-seg-btn:hover:not(:disabled),
+.exec-seg-gear:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+.btn:active:not(:disabled),
+.ws-btn:active,
+.seg button:active,
+.theme-switch button:active,
+.exec-seg-btn:active:not(:disabled),
+.exec-seg-gear:active:not(:disabled) {
+  transform: scale(0.97);
+}
+.ws-btn:hover:not(.on) {
+  transform: translateX(2px);
+}
+
+.decision-bar.call,
+.decision-bar.put {
+  overflow: hidden;
+}
+.decision-bar.call::after,
+.decision-bar.put::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 38%;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.14), transparent);
+  animation: signalSweep 4.8s ease-in-out infinite;
+}
+[data-theme="light"] .decision-bar.call::after,
+[data-theme="light"] .decision-bar.put::after {
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.36), transparent);
+}
+
+.live-pos-panel {
+  animation: stageRise 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.rev-light {
+  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease, transform 0.18s ease;
+}
+.rev-light.flipped {
+  transform: translateY(-1px);
+}
+.rev-light.flipped .rev-dot {
+  animation: liveBeaconRipple 1.8s ease-out infinite;
+}
+
+.confirm-box {
+  animation: stageRise 0.2s ease both, warnPulseBorder 2s ease-in-out infinite;
+}
+
+.angel-modal-backdrop {
+  animation: modalBackdropIn 0.16s ease-out both;
+}
+.angel-modal {
+  animation: modalPopIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+[data-theme="light"] .angel-modal-backdrop {
+  background: rgba(15, 23, 42, 0.44);
+}
+[data-theme="light"] .angel-modal {
+  box-shadow: 0 22px 54px rgba(15, 23, 42, 0.22);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
   }
 }

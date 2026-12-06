@@ -1198,6 +1198,10 @@ def s1_sim_entry_fill(side: str, requested_lots: int, spot_px: float, now: datet
     }
 
 
+# A live position's broker LTP older than this is ignored (falls back to the chain bid / model).
+LIVE_LTP_MAX_AGE_S = 5.0
+
+
 def s1_sim_option_pnl(P: dict, spot_px: float, now: datetime, exit_reason: str | None = None,
                       chain_pub: dict | None = None) -> dict:
     """Compute realistic mark-to-market or exit option P&L using Delta + 0.5*Gamma*dS^2 + Theta*dt
@@ -1228,11 +1232,10 @@ def s1_sim_option_pnl(P: dict, spot_px: float, now: datetime, exit_reason: str |
         exit_sp = float(P.get("spread_pts", 0.8))
 
     tod_exit = s1_tod_slippage_pts(now)
-    # Stop-losses cross fast markets; target exits fill on resting/touch limit with minimal extra sweep
+    # Stop-losses cross fast markets. Target exits are sent as MARKET SELLs live (no resting target order),
+    # so paper charges them the same time-of-day slippage as any other market exit - no optimistic discount.
     if exit_reason == "stop":
         exit_slip = round(tod_exit + 0.35 * exit_sp + 0.20, 2)
-    elif exit_reason == "target":
-        exit_slip = round(0.35 * tod_exit, 2)
     else:
         exit_slip = tod_exit
 
@@ -1240,10 +1243,22 @@ def s1_sim_option_pnl(P: dict, spot_px: float, now: datetime, exit_reason: str |
     lot = nifty_lot_size()
     prem_in = float(P.get("premium", M5_OPTION_RULES["premium"]))
 
-    # Item #14: Price exits on the held strike's live option bid (even when spot moved and ATM shifted!)
+    # Live positions: price P&L (and so rupee stops / trails / exits) on the broker's own LTP for the HELD
+    # contract when it is fresh, not on the Taylor model or a 60-90 s old NSE chain snapshot.
     live_bid_used = False
+    ltp_wall = float(P.get("live_opt_ltp_wall") or 0.0)
+    if P.get("live_opened") and P.get("live_opt_ltp") and 0.0 <= time.time() - ltp_wall <= LIVE_LTP_MAX_AGE_S:
+        prem_out = max(0.05, float(P["live_opt_ltp"]) - 0.5 * exit_sp - exit_slip)
+        charges_pts = round(trade_costs("option", prem_in * lot, prem_out * lot) / lot, 2)
+        total_exec_cost = round(exit_half + charges_pts, 2)
+        net_opt_pts = round((prem_out - prem_in) - charges_pts, 2)
+        live_bid_used = True
+        P["pnl_source"] = "broker_ltp"
+
+    # Item #14: Price exits on the held strike's live option bid (even when spot moved and ATM shifted!)
     if (
-        chain_pub
+        not live_bid_used
+        and chain_pub
         and chain_pub.get("atm")
         and not chain_pub.get("cached")
         and float(chain_pub.get("age_s") or 0.0) <= 75.0

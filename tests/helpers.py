@@ -1,6 +1,8 @@
 """Shared test base, offline DataFeed/NSE stubs, scriptable FakeLiveBroker, and synthetic market generators."""
 from __future__ import annotations
 
+import copy
+import os
 import shutil
 import sys
 import tempfile
@@ -11,6 +13,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+os.environ["NIFTYBOT_TEST_MODE"] = "1"   # explicit test-mode flag (see config.is_test_runner)
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -63,6 +66,12 @@ class Base(unittest.TestCase):
         self._oq, self._nse = b.option_quote, b.DataFeed.nse_json
         self._feeds = b.NEWS_FEEDS
         self._s1_rules = dict(b.S1_RULES)
+        # Snapshot shared mutable settings so no test can leak practice lots / capital / risk limits into the next
+        self._s1_practice = copy.deepcopy(b.S1_PRACTICE)
+        from niftybot import angel_mode as _am
+
+        _am._EVIDENCE_CACHE.update(t=0.0, res=None)          # no cached live-evidence verdict across tests
+        self._cfg_parts = {k: copy.deepcopy(getattr(b.CFG, k)) for k in vars(b.CFG)}
         b._M5_SER.clear()
         b._M5_MODELS.clear()
         b._OC_COST.update(t=0.0, v=None)
@@ -80,6 +89,14 @@ class Base(unittest.TestCase):
         b.DataFeed.nse_json = self._nse
         b.S1_RULES.clear()
         b.S1_RULES.update(self._s1_rules)
+        b.S1_PRACTICE.clear()
+        b.S1_PRACTICE.update(self._s1_practice)
+        for k, saved in self._cfg_parts.items():          # restore IN PLACE: modules may hold CFG.<section> refs
+            cur = getattr(b.CFG, k)
+            if hasattr(saved, "__dict__") and cur is not saved and type(cur) is type(saved):
+                cur.__dict__.update(copy.deepcopy(saved.__dict__))
+            else:
+                setattr(b.CFG, k, saved)
         b.fetch_news.__defaults__ = (self._feeds,) + b.fetch_news.__defaults__[1:]
         shutil.rmtree(self.tmp, ignore_errors=True)
 
