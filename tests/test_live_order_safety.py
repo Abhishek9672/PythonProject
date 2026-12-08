@@ -56,7 +56,7 @@ class FakeNFOBroker:
     def fill(self, oid: str, avg: float = 133.0) -> None:
         o = self.orders[oid]
         o.update(status="complete", filled=o["qty"], avg=avg)
-        if o["kind"] == "SELL":
+        if o["kind"] in ("SELL", "TGT"):
             self.net -= o["qty"]
 
     def available_funds(self) -> float:
@@ -417,6 +417,8 @@ class TestLiveEntrySafety(Base):
         self.assertEqual(calls["login"], 2)
 
     def test_static_ip_check_fails_closed(self) -> None:
+        from niftybot.worker_service import verify_live_worker_authorization, write_live_confirm_token
+
         with mock.patch.dict(os.environ, {"ANGEL_STATIC_IP": ""}):
             with self.assertRaises(RuntimeError):
                 b.AngelOneBroker.check_static_ip(allow_raise=True)
@@ -424,6 +426,13 @@ class TestLiveEntrySafety(Base):
                 mock.patch("requests.get", side_effect=OSError("offline")):
             with self.assertRaises(RuntimeError):
                 b.AngelOneBroker.check_static_ip(allow_raise=True)
+        with mock.patch.dict(os.environ, {"ANGEL_STATIC_IP": "any"}):
+            b.AngelOneBroker.check_static_ip(allow_raise=True)
+            write_live_confirm_token(data_dir=self.tmp, today=dt.date(2026, 12, 7))
+            verify_live_worker_authorization(
+                live=True, auto=False, env={"ANGEL_STATIC_IP": "any"}, data_dir=self.tmp,
+                today=dt.date(2026, 12, 7), platform_name="linux",
+            )
 
     def test_stop_conversion_refuses_missing_premium(self) -> None:
         with self.assertRaises(ValueError):
@@ -511,6 +520,11 @@ class TestLiveReconcileAndSizing(Base):
         p2 = eng3.practice.open(dict(R3), dt.datetime(2026, 12, 7, 11, 15, tzinfo=IST), premium=210.0, kind="practice", side="CALL")
         self.assertIsNotNone(p2)
         self.assertEqual(p2["lots"], 2)
+        eng3.practice.close_now(25020.0, dt.datetime(2026, 12, 7, 11, 20, tzinfo=IST))
+        adp3.pilot_max_lots = 5
+        p5 = eng3.practice.open(dict(R3), dt.datetime(2026, 12, 7, 11, 25, tzinfo=IST), premium=105.0, kind="practice", side="CALL")
+        self.assertIsNotNone(p5)
+        self.assertEqual(p5["lots"], 5)
 
         # Rolling learner: momentum_impulse HOT executes live; guarded vwap_reclaim_brk in RANGE stays Paper-only
         hist = pd.DataFrame([
@@ -598,6 +612,28 @@ class TestModeCredentialsAndPaperRealism(Base):
         self.assertIsNone(eng.paper.live_adapter)
         self.assertFalse(prac["on"])                                 # user's practice choice preserved
 
+    def test_saved_live_mode_auto_connects_and_surfaces_error(self) -> None:
+        from niftybot import angel_mode
+
+        f = self.tmp / "execution_mode.json"
+        f.write_text(json.dumps({"mode": "angel_live", "live_lots": 5, "mirror_practice": True}))
+        eng = b.ScalpEngine(types.SimpleNamespace(intraday=lambda *a, **k: None), enforce_prod=False)
+        prac = {"on": True, "mode": "discovery"}
+        fb = FakeNFOBroker()
+        with mock.patch.object(angel_mode, "EXEC_MODE_FILE", f), \
+             mock.patch.object(angel_mode, "angel_credentials_present", return_value=(True, [])):
+            # 1) Auto-connect succeeds when broker factory succeeds
+            res_ok = angel_mode.restore_execution_mode_state(eng, prac, adapter_factory=lambda: _adapter(fb))
+            self.assertEqual(res_ok["restored_mode"], "angel_live")
+            self.assertIsNotNone(eng.paper.live_adapter)
+            # 2) Auto-connect failure falls back to paper and populates last_error for UI popup
+            def _boom() -> Any:
+                raise RuntimeError("TOTP login failed")
+            res_err = angel_mode.restore_execution_mode_state(eng, prac, adapter_factory=_boom)
+            self.assertEqual(res_err["restored_mode"], "paper")
+            self.assertIn("TOTP login failed", str(res_err.get("error") or ""))
+            self.assertIn("TOTP login failed", angel_mode.get_angel_execution_status(eng)["last_error"])
+
     def test_credentials_with_injection_characters_are_refused(self) -> None:
         from niftybot.angel_mode import save_angel_credentials
         from niftybot.worker_service import _has_unexpired_live_confirm_file, write_live_confirm_token
@@ -638,4 +674,83 @@ class TestUnknownEntryExit(Base):
         r2 = adp.on_close(pos)                          # BUY found & adopted -> protected -> safe exit
         self.assertTrue(r2["ok"])
         self.assertEqual(fb.sells(), ["SELL:65"])
+        self.assertEqual(fb.net, 0)
+
+    def test_broker_target_order_oco_safety(self) -> None:
+        fb = FakeNFOBroker()
+        fb.target_reject = False
+
+        def _place_tgt(tradingsymbol: str, token: str, qty: int, limit_price: float,
+                       product: str = "INTRADAY", tag: Any = None) -> Dict[str, Any]:
+            fb.events.append(f"PLACE_TGT:{qty}:{limit_price}")
+            if fb.target_reject:
+                raise RuntimeError("margin shortfall for second sell")
+            return {"order_id": fb._new("TGT", qty, "open", tag=tag), "limit_price": limit_price}
+
+        fb.place_option_target = _place_tgt  # type: ignore[attr-defined]
+        adp = _adapter(fb)
+
+        # 1) Normal open places SL-L AND resting LIMIT target; manual exit cancels BOTH before MARKET SELL
+        p1 = {**_pos(), "target": 25040.0}
+        adp.on_open(p1)
+        self.assertTrue(p1.get("sl_order_id"))
+        self.assertTrue(p1.get("target_order_id"))
+        tgt_id = p1["target_order_id"]
+        sl_id = p1["sl_order_id"]
+        r1 = adp.on_close(p1, reason="manual")
+        self.assertTrue(r1["ok"])
+        self.assertEqual(fb.orders[tgt_id]["status"], "cancelled")
+        self.assertEqual(fb.orders[sl_id]["status"], "cancelled")
+        self.assertEqual(fb.net, 0)
+
+        # 2) If target fills at broker, SL-L is cancelled automatically (no naked short)
+        p2 = {**_pos(), "target": 25040.0}
+        adp.on_open(p2)
+        p2_sl = p2["sl_order_id"]
+        fb.fill(p2["target_order_id"], 140.0)
+        res_t = adp.sync_live_protection(p2)
+        self.assertIsNotNone(res_t)
+        self.assertEqual(res_t["action"], "target_filled")
+        self.assertEqual(fb.orders[p2_sl]["status"], "cancelled")
+        self.assertEqual(fb.net, 0)
+
+        # 3) If broker rejects target (margin shortfall), entry + SL-L stay intact
+        fb.target_reject = True
+        p3 = {**_pos(), "target": 25040.0}
+        adp.on_open(p3)
+        self.assertTrue(p3.get("live_opened"))
+        self.assertTrue(p3.get("sl_order_id"))
+        self.assertIsNone(p3.get("target_order_id"))
+
+    def test_sl_ratchet_keeps_profit_breathing_cushion(self) -> None:
+        # Ratcheting in profit must keep at least max(2.0, 3.5% of LTP) room below live option LTP
+        spec = b.build_option_sl_limit_order(
+            entry_premium=70.60,
+            qty=325,
+            max_loss_rs=2500.0,
+            stop_premium=79.50,
+            current_option_ltp=80.00,
+        )
+        # 3.5% of 80.00 = 2.80 -> trigger must be <= 77.20 (not 79.90!)
+        self.assertLessEqual(spec["trigger_price"], 77.20)
+        self.assertGreater(spec["trigger_price"], 70.60)
+        # Spot-to-option stop conversion also respects the same profit breathing cushion
+        prem = b.spot_stop_to_option_premium({
+            "side": "CALL", "sg": 1, "entry": 25971.65, "stop": 25989.0,
+            "premium": 70.60, "delta": 0.5, "live_opt_bid": 80.00,
+        })
+        self.assertLessEqual(prem, 77.20)
+        self.assertGreater(prem, 70.60)
+
+    def test_volatile_regime_scales_down_live_lots_and_risk(self) -> None:
+        fb = FakeNFOBroker()
+        adp = _adapter(fb)
+        pos = {**_pos(), "lots": 5, "regime": "VOLATILE"}
+        adp.on_open(pos)
+        self.assertTrue(pos.get("live_opened"))
+        self.assertEqual(pos["lots"], 2)
+        self.assertEqual(pos["live_qty"], 130)
+        self.assertLess(adp._max_loss_rs(pos), adp._max_loss_rs({**_pos(), "regime": "UP"}))
+        r = adp.on_close(pos, reason="manual")
+        self.assertTrue(r["ok"])
         self.assertEqual(fb.net, 0)

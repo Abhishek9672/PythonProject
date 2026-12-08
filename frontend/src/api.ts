@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import type { BarPoint, DashState, HealthData, LakehouseData, ScalpState } from "./types";
+import type { BarPoint, DashState, HealthData, LakehouseData, PerformanceAnalytics, ScalpState } from "./types";
 
 export async function fetchDashState(): Promise<DashState> {
   const res = await fetch("/api/state", { cache: "no-store" });
@@ -22,6 +22,12 @@ export async function fetchBars(tf: "1m" | "5m" | "15m", limit = 180): Promise<B
 
 export async function fetchHealth(): Promise<HealthData> {
   const res = await fetch("/health", { cache: "no-store" });
+  return res.json();
+}
+
+export async function fetchPerformanceAnalytics(days = 30): Promise<PerformanceAnalytics> {
+  const res = await fetch(`/api/analytics/performance?days=${days}`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`analytics HTTP ${res.status}`);
   return res.json();
 }
 

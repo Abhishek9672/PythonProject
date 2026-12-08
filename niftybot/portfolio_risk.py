@@ -229,7 +229,7 @@ class SharedRiskBudget:
                 exec_all = t_df[t_df["kind"].isin(["signal", "manual"]) & valid_mask]
                 if len(exec_all):
                     all_time_realised_rs += float(pd.to_numeric(exec_all["rs"], errors="coerce").fillna(0.0).sum())
-                prac_all = t_df[(t_df["kind"] == "practice") & valid_mask]
+                prac_all = t_df[t_df["kind"].isin(["practice", "shadow"]) & valid_mask]
                 if len(prac_all):
                     paper_lab_all_time_rs = float(pd.to_numeric(prac_all["rs"], errors="coerce").fillna(0.0).sum())
             td_df = t_df[t_df["entry_time"].astype(str).str[:10] == str(day)] if len(t_df) else t_df
@@ -256,7 +256,9 @@ class SharedRiskBudget:
                     sub = sub[pd.to_numeric(sub.get("valid", 1), errors="coerce").fillna(1).astype(int) == 1]
                 real_rs = float(pd.to_numeric(sub["rs"], errors="coerce").fillna(0).sum()) if len(sub) else 0.0
                 active = p_open if (is_exec and p_open and p_open.get("kind") == k) else (
-                    pr_open if k == "practice" and pr_open else None
+                    pr_open if k == "practice" and pr_open else (
+                        p_open if k == "shadow" and p_open and p_open.get("kind") == "shadow" else None
+                    )
                 )
                 prem_rs = round(float(active.get("used", 0.0)), 0) if active else 0.0
                 if is_exec and active:
@@ -272,6 +274,8 @@ class SharedRiskBudget:
                         unreal_k = 0.0
                 elif k == "practice" and active and scalp_engine and "entry" in active and scalp_engine.last_px:
                     unreal_k = round(float((scalp_engine.practice.status(scalp_engine.last_px) or {}).get("rs", 0.0)), 0)
+                elif k == "shadow" and active and scalp_engine and "entry" in active and scalp_engine.last_px:
+                    unreal_k = round(float((scalp_engine.paper.status(scalp_engine.last_px) or {}).get("rs", 0.0)), 0)
                 else:
                     unreal_k = 0.0
                 books[f"scalp_{k}"] = {
@@ -320,6 +324,7 @@ class SharedRiskBudget:
             opt_pct_lim = float(PROD_SCALP_CONFIG["portfolio_max_option_prem_pct"])
 
             prac_bk = books.get("scalp_practice") or {}
+            shad_bk = books.get("scalp_shadow") or {}
             return {
                 "capital": cap,
                 "lot_size": lot,
@@ -345,10 +350,10 @@ class SharedRiskBudget:
                 "unrealised_rs": round(unreal_exec, 0),
                 "net_today_rs": round(realised_exec + min(0.0, unreal_exec), 0),
                 "paper_lab_all_time_rs": round(paper_lab_all_time_rs, 0),
-                "paper_lab_today_rs": round(float(prac_bk.get("realised_today_rs") or 0.0), 0),
-                "paper_lab_unrealised_rs": round(float(prac_bk.get("unrealised_rs") or 0.0), 0),
-                "paper_lab_open_risk_rs": round(float(prac_bk.get("open_risk_rs") or 0.0), 0),
-                "paper_lab_option_prem_rs": round(float(prac_bk.get("option_prem_rs") or 0.0), 0),
+                "paper_lab_today_rs": round(float(prac_bk.get("realised_today_rs") or 0.0) + float(shad_bk.get("realised_today_rs") or 0.0), 0),
+                "paper_lab_unrealised_rs": round(float(prac_bk.get("unrealised_rs") or 0.0) + float(shad_bk.get("unrealised_rs") or 0.0), 0),
+                "paper_lab_open_risk_rs": round(float(prac_bk.get("open_risk_rs") or 0.0) + float(shad_bk.get("open_risk_rs") or 0.0), 0),
+                "paper_lab_option_prem_rs": round(float(prac_bk.get("option_prem_rs") or 0.0) + float(shad_bk.get("option_prem_rs") or 0.0), 0),
                 "open_risk_rs": round(open_risk_exec, 0),
                 "used_rs": round(used_exec, 0),
                 "option_prem_rs": round(opt_prem_exec, 0),

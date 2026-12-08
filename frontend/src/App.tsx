@@ -5,6 +5,7 @@ import {
   fetchDashState,
   fetchHealth,
   fetchLakehouse,
+  fetchPerformanceAnalytics,
   fetchReconcile,
   fetchScalpState,
   postJson,
@@ -21,6 +22,7 @@ import {
   shouldIgnoreGlobalShortcut,
 } from "./gates";
 import type { ArmedOrder, WorkspaceTab } from "./types";
+import { AnalyticsWorkspace } from "./workspaces/AnalyticsWorkspace";
 import { OptionsWorkspace } from "./workspaces/OptionsWorkspace";
 import { QuantWorkspace } from "./workspaces/QuantWorkspace";
 import { SwingWorkspace } from "./workspaces/SwingWorkspace";
@@ -42,6 +44,7 @@ function initialBool(key: string, fallback: boolean): boolean {
 export function App() {
   const qc = useQueryClient();
   const [tab, setTab] = useState<WorkspaceTab>("trade");
+  const [analyticsDays, setAnalyticsDays] = useState<number>(30);
   const [chartTf, setChartTf] = useState<"1m" | "5m" | "15m">("5m");
   const [theme, setTheme] = useState<"dark" | "light">(initialTheme);
   const [railCollapsed, setRailCollapsed] = useState<boolean>(() => initialBool("nifty50_rail_collapsed", false));
@@ -89,6 +92,12 @@ export function App() {
   const healthQ = useQuery({ queryKey: ["health"], queryFn: fetchHealth, refetchInterval: 6000 });
   const reconcileQ = useQuery({ queryKey: ["reconcile"], queryFn: fetchReconcile, enabled: tab === "quant", refetchInterval: 15000 });
   const lakeQ = useQuery({ queryKey: ["lakehouse"], queryFn: fetchLakehouse, enabled: tab === "quant", refetchInterval: 15000 });
+  const analyticsQ = useQuery({
+    queryKey: ["analytics-perf", analyticsDays],
+    queryFn: () => fetchPerformanceAnalytics(analyticsDays),
+    enabled: tab === "analytics",
+    refetchInterval: 10000,
+  });
 
   const token = stateQ.data?.token || "";
   const D = scalpQ.data;
@@ -224,6 +233,7 @@ export function App() {
       if (k === "2") setTab("options");
       if (k === "3") setTab("swing");
       if (k === "4") setTab("quant");
+      if (k === "5") setTab("analytics");
       if (tab !== "trade") return;
       if (k === "c" && gates.canArmCall) void armManual("CALL");
       if (k === "p" && gates.canArmPut) void armManual("PUT");
@@ -371,6 +381,10 @@ export function App() {
                 <span>{railCollapsed ? "🛡" : "🛡 Quant & Audit"}</span>
                 {!railCollapsed && <span className="ws-hk mono">4</span>}
               </button>
+              <button className={`ws-btn ${tab === "analytics" ? "on" : ""}`} onClick={() => setTab("analytics")} title="Analytics & Performance [5]">
+                <span>{railCollapsed ? "📊" : "📊 Analytics & PnL"}</span>
+                {!railCollapsed && <span className="ws-hk mono">5</span>}
+              </button>
             </nav>
           </div>
 
@@ -429,6 +443,14 @@ export function App() {
             <QuantWorkspace
               D={D} M={M} H={H} lake={lakeQ.data} reconcile={reconcileQ.data}
               edgeProven={edgeProven} resumeWatchdog={resumeWatchdog} scalpAct={scalpAct}
+            />
+          )}
+          {tab === "analytics" && (
+            <AnalyticsWorkspace
+              data={analyticsQ.data}
+              loading={analyticsQ.isFetching}
+              days={analyticsDays}
+              onDaysChange={setAnalyticsDays}
             />
           )}
         </main>

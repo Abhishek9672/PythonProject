@@ -363,11 +363,11 @@ class ScalpPaper:
 
         paper_std_lots = _live_paper_lots() if not live_k else 0
         lots = self.live_adapter.cap_lots(z["lots"]) if live_k else (paper_std_lots if paper_std_lots > 0 else z["lots"])
-        # When user arms multi-lot pilot (e.g. 3L) on a ₹25k-₹5L account, allow up to `pilot_max_lots`
-        # whenever actual Angel cash covers `premium * lot * lots <= 85%` of cash (leaving >=15% cushion).
+        # When user arms multi-lot pilot (e.g. 5L) on a ₹25k-₹5L account, allow up to `pilot_max_lots`
+        # whenever actual Angel cash covers `premium * lot * lots <= 92%` of cash (leaving >=8% cushion).
         if live_k and self.live_adapter.pilot_max_lots > lots and live_cap_rs is not None and 25_000.0 <= live_cap_rs < 500_000.0:
             lot_sz_live = s1_account()["lot"]
-            affordable = int((live_cap_rs * 0.85) // max(1.0, float(z["premium"]) * lot_sz_live))
+            affordable = int((live_cap_rs * 0.92) // max(1.0, float(z["premium"]) * lot_sz_live))
             if affordable > lots:
                 lots = self.live_adapter.cap_lots(affordable)
         prem_used = z["premium"]
@@ -713,6 +713,8 @@ class ScalpEngine:
         self.prev_day_hl: tuple[float | None, float | None] = (None, None)
         self._base_frames: dict = {"minute": None, "frames": None}
         self._today_cache: tuple = (0.0, None)
+        self._trades_df_cache: tuple = (0.0, None)
+        self._today_fetching: set[str] = set()
         self.lock = threading.Lock()
 
     def reconcile_live_startup(self, now: datetime | None = None) -> dict | None:
@@ -875,14 +877,26 @@ class ScalpEngine:
 
     def _today(self, k: str, sym: str) -> pd.DataFrame | None:
         hit = self.today.get(k)
-        if hit is None or time.time() - hit[0] > 55:
+        if hit is None:
             try:
                 y = s1_clean(self.feed.intraday(sym, "1m", "1d"), min_bars=1)
                 y = y[y.index.date == today_ist()] if y is not None else None
                 hit = (time.time(), y)
             except Exception:
-                hit = (time.time(), hit[1] if hit else None)
+                hit = (time.time(), None)
             self.today[k] = hit
+        elif time.time() - hit[0] > 55 and k not in self._today_fetching:
+            self._today_fetching.add(k)
+            def _bg_refresh(_k: str = k, _sym: str = sym, _prev: pd.DataFrame | None = hit[1]) -> None:
+                try:
+                    y = s1_clean(self.feed.intraday(_sym, "1m", "1d"), min_bars=1)
+                    y = y[y.index.date == today_ist()] if y is not None else None
+                    self.today[_k] = (time.time(), y if y is not None else _prev)
+                except Exception:
+                    self.today[_k] = (time.time(), _prev)
+                finally:
+                    self._today_fetching.discard(_k)
+            threading.Thread(target=_bg_refresh, daemon=True, name=f"scalp-bg-{k}").start()
         return hit[1]
 
     def frames(self, now: datetime, forming: bool) -> dict:
@@ -969,6 +983,12 @@ class ScalpEngine:
 
     def invalidate_today(self):
         self._today_cache = (0.0, None)
+        self._trades_df_cache = (0.0, None)
+
+    def _trades_df_cached(self) -> pd.DataFrame:
+        if time.time() - self._trades_df_cache[0] > 2.0 or self._trades_df_cache[1] is None:
+            self._trades_df_cache = (time.time(), ScalpPaper.trades())
+        return self._trades_df_cache[1]
 
     def _apply_live_gates(self, R: dict, now: datetime, log_blocks: bool = False) -> dict:
         """Apply stale-feed, executable-quote, drift-shadow, quality-score, and cross-book portfolio risk gates."""
@@ -1267,7 +1287,7 @@ class ScalpEngine:
         bar_key = f"{now.date()}:{R.get('bar', '')}"
         st_nm = str(chk.get("strategy") or "")
         fast_strats = ("momentum_impulse", "day_hl_breakout", "orb_breakout", "pdh_pdl_break")
-        min_el_s = 25.0 if st_nm in fast_strats else 90.0
+        min_el_s = 10.0 if st_nm in fast_strats else 30.0
         can_open_now = not intra_bar or (
             S1_PRACTICE.get("mode") == "discovery" and bar_elapsed_s >= min_el_s
             and bar_key != getattr(self, "_last_prac_bar", "") and bool(st_nm)
@@ -1293,7 +1313,7 @@ class ScalpEngine:
                     adj_score=chk.get("adj_score"), flow_confirmed=bool(fl and fl != "MIXED"),
                 )
                 chk["live_learning"] = {k: v for k, v in learn.items() if k != "summary"}
-                if not learn["ok"]:
+                if PROD_SCALP_CONFIG.get("enable_live_playbook_filter", False) and not learn["ok"]:
                     R_open = {**R_open, "_live_skip_by_learner": True, "_live_skip_reason": learn["reason"]}
             defer_lv = self.practice.live_adapter is not None and self.lock.locked()
             opened_pr = self.practice.open(R_open, now, prem, kind="practice", side=chk["side"], chain_pub=oc_pub, defer_side_effects=defer_lv)
@@ -1322,7 +1342,7 @@ class ScalpEngine:
         vw_now = (self.live_R or self.conf_R or {}).get("vwap")
         pos_ui = self.paper.status(self.last_px, (self.M or {}).get("delta", 0.5), now, oc, flow_pub=fl, vwap=vw_now)
         bundle = build_engine_pipeline_bundle(
-            self, now, is_open_sess, active_R, pos_ui, ticket_gates, oc, ScalpPaper.trades()
+            self, now, is_open_sess, active_R, pos_ui, ticket_gates, oc, self._trades_df_cached()
         )
         from .angel_mode import get_angel_execution_status
         last_tick_iso = datetime.fromtimestamp(self.last_tick_ts, IST).strftime("%a %H:%M") if self.last_tick_ts > 0 else None

@@ -425,6 +425,13 @@ def create_app(
     ) -> List[Dict[str, Any]]:
         return LAKEHOUSE.query_bars(tf=tf, limit=limit)
 
+    @app.get("/api/analytics/performance")
+    def get_performance_analytics(days: int = Query(default=30, ge=0, le=365)) -> JSONResponse:
+        from .analytics import build_performance_analytics
+
+        rep = build_performance_analytics(days=days)
+        return JSONResponse(content=json.loads(json.dumps(rep, default=str)))
+
     @app.post("/api/scalp/action")
     def post_scalp_action(
         request: Request,

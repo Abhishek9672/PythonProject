@@ -147,8 +147,11 @@ def verify_live_worker_authorization(
     allowed_ips = [x.strip() for x in expected_ip.split(",") if x.strip()]
     if not allowed_ips:
         raise PermissionError(
-            "Live worker refused: ANGEL_STATIC_IP must be set to your registered Angel One static IP."
+            "Live worker refused: ANGEL_STATIC_IP must be set to your registered Angel One static IP (or 'any')."
         )
+    if any(x.lower() in ("any", "*", "0.0.0.0") for x in allowed_ips):
+        log.info("[LIVE] Local static IP lock skipped (ANGEL_STATIC_IP=%s)", expected_ip)
+        return
     try:
         for ip_item in allowed_ips:
             ipaddress.ip_address(ip_item)

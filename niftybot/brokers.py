@@ -317,8 +317,10 @@ class AngelOneBroker(LiveOrders):
             sys.exit(msg)
 
         if not allowed_ips:
-            _refuse("ANGEL_STATIC_IP is not set. Angel One rejects API orders unless they come from the static IP "
-                    "registered in your SmartAPI app - set it before live trading.")
+            _refuse("ANGEL_STATIC_IP is not set. Set your SmartAPI static IP (or 'any' to skip local IP lock).")
+        if any(x.lower() in ("any", "*", "0.0.0.0") for x in allowed_ips):
+            log.info("[LIVE] Local static IP lock disabled (ANGEL_STATIC_IP=%s) — Angel One still checks app IP.", want)
+            return
         try:
             ip = requests.get("https://api.ipify.org", timeout=10).text.strip()
         except Exception as e:
@@ -384,6 +386,8 @@ class AngelOneBroker(LiveOrders):
     def _api(self, fn, *a):
         """Call SmartAPI. On a session error log in again; retry read-only calls once, but re-raise for
         order-changing calls so the caller verifies the order book instead of sending a duplicate."""
+        if hasattr(self, "_throttle") and callable(self._throttle):
+            self._throttle()
         try:
             return fn(*a)
         except Exception as e:
@@ -722,6 +726,20 @@ class AngelOneBroker(LiveOrders):
         log.info("[LIVE] Placed NFO INTRADAY SELL %s for %s x%d (%s)", oid, tradingsymbol, int(qty), otype)
         return {"order_id": str(oid), "tradingsymbol": tradingsymbol, "token": str(token), "qty": int(qty), "product": "INTRADAY"}
 
+    def place_option_target(
+        self,
+        tradingsymbol: str,
+        token: str,
+        qty: int,
+        limit_price: float,
+        product: str = "INTRADAY",
+        tag: str | None = None,
+    ) -> dict:
+        """Place a resting NFO INTRADAY LIMIT SELL target order at Angel One."""
+        return self.place_option_exit(
+            tradingsymbol=tradingsymbol, token=token, qty=qty, limit_price=limit_price, product=product, tag=tag,
+        )
+
     # ---- real-time order updates (WebSocket) with REST fallback ------------------------------------------------
     def _stream_headers(self) -> dict:
         tok = str(getattr(self.api, "access_token", "") or "")
@@ -982,8 +1000,24 @@ def spot_stop_to_option_premium(pos: dict, tick: float = 0.05) -> float:
     raw_prem = entry_prem + delta * stop_move_pts
     live_bid = pos.get("live_opt_bid")
     if live_bid is not None and float(live_bid) > tick * 3:
-        raw_prem = min(raw_prem, float(live_bid) - tick * 2)
+        bid_f = float(live_bid)
+        cushion = max(2.0, round(bid_f * 0.035, 2)) if raw_prem > entry_prem else tick * 2
+        raw_prem = min(raw_prem, max(tick * 2, bid_f - cushion))
     return round(round(max(tick * 2, raw_prem) / tick) * tick, 2)
+
+
+def spot_target_to_option_premium(pos: dict, tick: float = 0.05) -> float:
+    """Convert `pos['target']` (Nifty spot target) into an NFO option LIMIT SELL target premium."""
+    raw_entry = float(pos.get("premium") or 0.0)
+    if raw_entry <= 0:
+        raise ValueError("position has no entry premium - refusing to invent a target")
+    entry_spot = float(pos.get("entry") or 0.0)
+    target_spot = float(pos.get("target") or entry_spot)
+    sg = int(pos.get("sg") or (1 if str(pos.get("side") or "CALL").upper() == "CALL" else -1))
+    delta = max(0.15, min(0.90, float(pos.get("delta") or 0.5)))
+    tgt_move_pts = max(tick * 2, sg * (target_spot - entry_spot))
+    raw_prem = raw_entry + delta * tgt_move_pts
+    return round(round(max(raw_entry + tick * 4, raw_prem) / tick) * tick, 2)
 
 
 def build_option_sl_limit_order(
@@ -1014,7 +1048,9 @@ def build_option_sl_limit_order(
     else:
         raw_trigger = base_stop_prem
     if current_option_ltp is not None and float(current_option_ltp) > tick * 3:
-        raw_trigger = min(raw_trigger, float(current_option_ltp) - tick * 2)
+        ltp_f = float(current_option_ltp)
+        cushion = max(2.0, round(ltp_f * 0.035, 2)) if raw_trigger > entry_premium else tick * 2
+        raw_trigger = min(raw_trigger, max(tick * 2, ltp_f - cushion))
     trigger = max(tick * 2, round(round(raw_trigger / tick) * tick, 2))
     raw_limit = trigger * (1.0 - collar_pct / 100.0)
     limit = max(tick, round(round(min(trigger - tick, raw_limit) / tick) * tick, 2))
@@ -1312,6 +1348,20 @@ class ZerodhaBroker(LiveOrders):
         )
         log.info("[LIVE] Placed Kite NFO MIS SELL %s for %s x%d (%s)", oid, tradingsymbol, int(qty), otype)
         return {"order_id": str(oid), "tradingsymbol": tradingsymbol, "token": str(token), "qty": int(qty), "product": "MIS"}
+
+    def place_option_target(
+        self,
+        tradingsymbol: str,
+        token: str = "",
+        qty: int = 0,
+        limit_price: float = 0.0,
+        product: str = "MIS",
+        tag: str | None = None,
+    ) -> dict:
+        """Place a resting Kite NFO MIS LIMIT SELL target order."""
+        return self.place_option_exit(
+            tradingsymbol=tradingsymbol, token=token, qty=qty, limit_price=limit_price, product=product, tag=tag,
+        )
 
     def flatten_nfo_intraday_position(
         self,

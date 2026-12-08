@@ -33,12 +33,13 @@ export function AngelModeSwitch({
   const [pin, setPin] = useState("");
   const [totpSecret, setTotpSecret] = useState("");
   const [staticIp, setStaticIp] = useState(execStatus?.static_ip || "");
-  const [liveLots, setLiveLots] = useState<number>(execStatus?.live_lots || 3);
+  const [liveLots, setLiveLots] = useState<number>(execStatus?.live_lots || 5);
   const [mirrorPractice, setMirrorPractice] = useState<boolean>(execStatus?.mirror_practice ?? true);
   const [confirmReal, setConfirmReal] = useState<boolean>(false);
   const evidence = execStatus?.live_evidence;
   const learner = execStatus?.playbook_learning;
   const [showCreds, setShowCreds] = useState<boolean>(!execStatus?.configured);
+  const [seenAutoErr, setSeenAutoErr] = useState<string>("");
 
   useEffect(() => {
     if (execStatus?.live_lots) setLiveLots(execStatus.live_lots);
@@ -46,6 +47,15 @@ export function AngelModeSwitch({
     if (execStatus?.static_ip && !staticIp) setStaticIp(execStatus.static_ip);
     if (!execStatus?.configured) setShowCreds(true);
   }, [execStatus?.configured, execStatus?.live_lots, execStatus?.mirror_practice, execStatus?.static_ip, staticIp]);
+
+  useEffect(() => {
+    const err = execStatus?.last_error || "";
+    if (err && activeMode !== "angel_live" && err !== seenAutoErr) {
+      setSeenAutoErr(err);
+      setMsg({ ok: false, text: err });
+      setModalOpen(true);
+    }
+  }, [execStatus?.last_error, activeMode, seenAutoErr]);
 
   const switchSimpleMode = async (target: "shadow" | "paper") => {
     if (!token || busy || activeMode === target) return;
@@ -285,10 +295,10 @@ export function AngelModeSwitch({
                     />
                   </label>
                   <label style={{ gridColumn: "1 / -1" }}>
-                    <span>Registered Static IP (<code>ANGEL_STATIC_IP</code> · required for live)</span>
+                    <span>Registered Static IP (<code>ANGEL_STATIC_IP</code> · enter <code>any</code> for any location)</span>
                     <input
                       type="text"
-                      placeholder="Static IP registered on your SmartAPI app (comma-separate several)"
+                      placeholder="Static IP(s) comma-separated, or 'any' to open from anywhere"
                       value={staticIp}
                       onChange={(e) => setStaticIp(e.target.value)}
                     />

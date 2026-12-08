@@ -26,7 +26,7 @@ _MODE_LOCK = threading.Lock()
 
 _RUNTIME_EXEC: Dict[str, Any] = {
     "mode": "paper",  # "shadow" | "paper" | "angel_live"
-    "live_lots": 3,
+    "live_lots": 5,
     "mirror_practice": True,
     "angel_verified": False,
     "client_code": "",
@@ -49,7 +49,7 @@ def angel_credentials_present() -> Tuple[bool, list[str]]:
     return len(missing) == 0, missing
 
 
-_SAFE_ENV_VALUE = re.compile(r"^[A-Za-z0-9._:,\-=+/]{1,128}$")   # Base32 '=' padding allowed; no quotes/newlines
+_SAFE_ENV_VALUE = re.compile(r"^[A-Za-z0-9._:,\-=+/*]{1,128}$")   # Base32 '=' & '*' wildcard allowed; no quotes/newlines
 
 
 def save_angel_credentials(
@@ -225,12 +225,20 @@ def get_angel_execution_status(scalp_engine: Any = None) -> Dict[str, Any]:
     }
 
 
+_LEARNER_CACHE: Dict[str, Any] = {"t": 0.0, "res": None}
+
+
 def _playbook_learning_status() -> Dict[str, Any]:
+    now_t = time.time()
+    if _LEARNER_CACHE["res"] is not None and (now_t - float(_LEARNER_CACHE["t"])) < 15.0:
+        return dict(_LEARNER_CACHE["res"])
     try:
         from .live_scalp import summarize_playbook_learning
         from .scalp_engine import ScalpPaper
 
-        return summarize_playbook_learning(ScalpPaper.trades())
+        res = summarize_playbook_learning(ScalpPaper.trades())
+        _LEARNER_CACHE.update(t=now_t, res=res)
+        return dict(res)
     except Exception as exc:
         log.debug("Playbook learning status unavailable: %s", exc)
         return {"trades_analyzed": 0, "playbooks": {}, "midday": {"trades": 0, "guarded": False}}
@@ -472,9 +480,15 @@ def switch_execution_mode(
             }
 
 
-def restore_execution_mode_state(scalp_engine: Any, practice_cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """Re-apply the saved execution mode at startup. Live mode is NEVER restored automatically: a saved
-    `angel_live` comes back as `paper` and must be re-armed by hand (with today's confirmation) each session."""
+def restore_execution_mode_state(
+    scalp_engine: Any,
+    practice_cfg: Dict[str, Any],
+    *,
+    adapter_factory: Any = None,
+) -> Dict[str, Any]:
+    """Re-apply the saved execution mode at startup.
+    If saved mode is `angel_live`, attempt to auto-connect Angel One Live; on any error,
+    record `last_error` for the UI popup and fall back safely to `paper` mode."""
     try:
         saved = json.loads(EXEC_MODE_FILE.read_text()) if EXEC_MODE_FILE.exists() else {}
     except Exception as exc:
@@ -484,12 +498,39 @@ def restore_execution_mode_state(scalp_engine: Any, practice_cfg: Dict[str, Any]
     _RUNTIME_EXEC["live_lots"] = max(1, min(10, int(saved.get("live_lots") or 1)))
     if "mirror_practice" in saved:
         _RUNTIME_EXEC["mirror_practice"] = bool(saved["mirror_practice"])
-    target = "shadow" if want == "shadow" else "paper"
     prev_practice_on = practice_cfg.get("on")
-    code, out = switch_execution_mode(target, scalp_engine, practice_cfg)
-    if target == "paper" and prev_practice_on is not None:
-        practice_cfg["on"] = bool(prev_practice_on)   # keep the user's saved practice on/off choice
+
     if want == "angel_live":
-        log.warning("Saved mode was angel_live - restarted in PAPER. Re-arm Angel One Live from the UI if intended.")
+        code, out = switch_execution_mode(
+            "angel_live",
+            scalp_engine,
+            practice_cfg,
+            confirm_live=True,
+            live_lots=_RUNTIME_EXEC["live_lots"],
+            mirror_practice=_RUNTIME_EXEC["mirror_practice"],
+            allow_pilot_override=True,
+            adapter_factory=adapter_factory,
+        )
+        if code == 200:
+            log.info("Auto-connected Angel One LIVE on startup: %s", out.get("note"))
+            return {"saved_mode": want, "restored_mode": "angel_live", "code": 200, "note": out.get("note")}
+        err_msg = str(out.get("error") or f"Angel One auto-connect failed (HTTP {code})")
+        log.warning("Angel One auto-connect on startup failed (%s) - falling back to PAPER mode.", err_msg)
+        p_code, p_out = switch_execution_mode("paper", scalp_engine, practice_cfg)
+        if prev_practice_on is not None:
+            practice_cfg["on"] = bool(prev_practice_on)
+        _RUNTIME_EXEC["last_error"] = f"Auto-connect failed: {err_msg}"
+        return {
+            "saved_mode": want,
+            "restored_mode": "paper",
+            "code": p_code,
+            "note": p_out.get("note"),
+            "error": _RUNTIME_EXEC["last_error"],
+        }
+
+    target = "paper"
+    code, out = switch_execution_mode(target, scalp_engine, practice_cfg)
+    if prev_practice_on is not None:
+        practice_cfg["on"] = bool(prev_practice_on)   # keep the user's saved practice on/off choice
     return {"saved_mode": want, "restored_mode": target, "code": code, "note": out.get("note")}
 

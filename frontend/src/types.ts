@@ -1,4 +1,4 @@
-export type WorkspaceTab = "trade" | "options" | "swing" | "quant";
+export type WorkspaceTab = "trade" | "options" | "swing" | "quant" | "analytics";
 
 export interface BarPoint {
   time: number;
@@ -591,4 +591,96 @@ export interface LakehouseData {
   tables: Array<{ name: string; parquet_file: string; rows: number; size_kb: number; updated_at?: string }>;
   regime_attribution: Array<{ regime: string; trades: number; win_pct: number; net_rs: number; avg_opt_pts: number }>;
   book_rollup: Array<{ book: string; trades: number; total_rs: number; win_pct: number }>;
+}
+
+export interface AnalyticsBucket {
+  trades: number;
+  wins: number;
+  losses: number;
+  win_rate: number;
+  net_rs: number;
+  gross_profit: number;
+  gross_loss: number;
+  profit_factor: number;
+  avg_win: number;
+  avg_loss: number;
+  avg_opt_pts: number;
+  avg_capture_pct: number;
+  avg_peak_rs: number;
+  max_drawdown: number;
+  total_lots: number;
+}
+
+export interface AnalyticsEquityPoint {
+  idx: number;
+  ts: string;
+  kind: string;
+  is_live: boolean;
+  side: string;
+  strategy: string;
+  rs: number;
+  cum_real: number;
+  cum_paper: number;
+  cum_practice: number;
+  cum_shadow: number;
+}
+
+export interface AnalyticsDailyPoint {
+  date: string;
+  real_rs: number;
+  paper_rs: number;
+  practice_rs: number;
+  shadow_rs: number;
+  trades: number;
+}
+
+export interface AnalyticsTradeRow {
+  entry_time: string;
+  exit_time: string;
+  kind: string;
+  is_live: boolean;
+  side: string;
+  strategy: string;
+  regime: string;
+  lots: number;
+  option_pts: number;
+  peak_rs: number;
+  capture_pct: number;
+  reason: string;
+  rs: number;
+}
+
+export interface PerformanceAnalytics {
+  days: number;
+  today: string;
+  summary: {
+    real: AnalyticsBucket;
+    paper: AnalyticsBucket;
+    practice: AnalyticsBucket;
+    shadow: AnalyticsBucket;
+    all: AnalyticsBucket;
+  };
+  today_summary: {
+    real: AnalyticsBucket;
+    paper: AnalyticsBucket;
+    practice: AnalyticsBucket;
+    shadow: AnalyticsBucket;
+  };
+  equity_curve: AnalyticsEquityPoint[];
+  daily_pnl: AnalyticsDailyPoint[];
+  by_regime: Array<AnalyticsBucket & { regime: string }>;
+  by_exit_reason: Array<AnalyticsBucket & { reason: string }>;
+  by_strategy: Array<AnalyticsBucket & { strategy: string }>;
+  protection_telemetry: {
+    live_entries: number;
+    sl_placed: number;
+    sl_ratcheted: number;
+    sl_filled: number;
+    target_placed: number;
+    target_filled: number;
+    target_rejected: number;
+    live_exits: number;
+    volatile_trades: number;
+  };
+  recent_trades: AnalyticsTradeRow[];
 }

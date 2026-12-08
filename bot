@@ -152,8 +152,12 @@ case "$CMD" in
       defaults write org.python.python NSAppSleepDisabled -bool YES 2>/dev/null || true
       defaults write com.apple.Terminal NSAppSleepDisabled -bool YES 2>/dev/null || true
       export NIFTYBOT_UNDER_CAFFEINATE=1
-      # Point 14: Prevent idle, disk, and system sleep cleanly in background/non-GUI shells (-ims avoids macOS -d display assertion failure)
-      nohup /usr/bin/caffeinate -ims "$PY" -m niftybot.api_server --host 127.0.0.1 --port "$PORT" --no-browser >"$LOG_FILE" 2>&1 &
+      # Point 14: Prevent idle, disk, system, and (when GUI allows) display sleep so Mac never drops live mode mid-trend
+      CAFF_FLAGS="-ims"
+      if /usr/bin/caffeinate -d -t 1 true >/dev/null 2>&1; then
+        CAFF_FLAGS="-dims"
+      fi
+      nohup /usr/bin/caffeinate "$CAFF_FLAGS" "$PY" -m niftybot.api_server --host 127.0.0.1 --port "$PORT" --no-browser >"$LOG_FILE" 2>&1 &
     else
       nohup "$PY" -m niftybot.api_server --host 127.0.0.1 --port "$PORT" --no-browser >"$LOG_FILE" 2>&1 &
     fi

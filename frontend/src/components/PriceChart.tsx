@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ColorType,
   CrosshairMode,
@@ -40,6 +40,8 @@ export function PriceChart({
   const linesRef = useRef<IPriceLine[]>([]);
   const refLinesRef = useRef<IPriceLine[]>([]);
   const fittedKeyRef = useRef<string>("");
+  const barsByTimeRef = useRef<Map<number, BarPoint>>(new Map());
+  const [hoverBar, setHoverBar] = useState<BarPoint | null>(null);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -48,7 +50,7 @@ export function PriceChart({
     const isDark = theme === "dark";
     const chart = createChart(el, {
       width: el.clientWidth,
-      height: 336,
+      height: 368,
       layout: {
         background: { type: ColorType.Solid, color: isDark ? "#1b1e26" : "#e9eef4" },
         textColor: isDark ? "#98a1b3" : "#526075",
@@ -56,24 +58,41 @@ export function PriceChart({
         fontSize: 11,
       },
       grid: {
-        vertLines: { color: isDark ? "rgba(255,255,255,0.045)" : "rgba(15,23,42,0.06)" },
-        horzLines: { color: isDark ? "rgba(255,255,255,0.045)" : "rgba(15,23,42,0.06)" },
+        vertLines: { color: isDark ? "rgba(255,255,255,0.038)" : "rgba(15,23,42,0.05)" },
+        horzLines: { color: isDark ? "rgba(255,255,255,0.038)" : "rgba(15,23,42,0.05)" },
       },
-      crosshair: { mode: CrosshairMode.Normal },
+      crosshair: {
+        mode: CrosshairMode.Normal,
+        vertLine: {
+          color: isDark ? "rgba(148, 163, 184, 0.35)" : "rgba(51, 65, 85, 0.3)",
+          width: 1,
+          style: LineStyle.Dashed,
+          labelBackgroundColor: isDark ? "#2d3240" : "#334155",
+        },
+        horzLine: {
+          color: isDark ? "rgba(148, 163, 184, 0.35)" : "rgba(51, 65, 85, 0.3)",
+          width: 1,
+          style: LineStyle.Dashed,
+          labelBackgroundColor: isDark ? "#2d3240" : "#334155",
+        },
+      },
       rightPriceScale: {
         borderColor: isDark ? "#2d3240" : "#cbd5e1",
         minimumWidth: 84,
-        scaleMargins: { top: 0.16, bottom: 0.14 },
+        scaleMargins: { top: 0.14, bottom: 0.10 },
       },
       timeScale: {
         borderColor: isDark ? "#2d3240" : "#cbd5e1",
         timeVisible: true,
         secondsVisible: false,
-        rightOffset: 1,
-        fixLeftEdge: true,
+        rightOffset: 3,
+        barSpacing: 11,
+        minBarSpacing: 4,
+        fixLeftEdge: false,
         fixRightEdge: true,
         lockVisibleTimeRangeOnResize: false,
       },
+      watermark: { visible: false },
     });
 
     // Subtle full-height regime background shading (Green = UP, Red = DOWN, transparent = RANGE)
@@ -102,6 +121,7 @@ export function PriceChart({
     const vwapLine = chart.addLineSeries({
       color: isDark ? "#f59e0b" : "#d97706",
       lineWidth: 2,
+      crosshairMarkerRadius: 4,
       priceLineVisible: true,
       lastValueVisible: true,
       title: "VWAP",
@@ -109,8 +129,9 @@ export function PriceChart({
 
     const emaLine = chart.addLineSeries({
       color: isDark ? "#60a5fa" : "#2563eb",
-      lineWidth: 1,
+      lineWidth: 2,
       lineStyle: LineStyle.Solid,
+      crosshairMarkerRadius: 3,
       priceLineVisible: false,
       lastValueVisible: false,
     });
@@ -122,11 +143,25 @@ export function PriceChart({
     emaRef.current = emaLine;
     fittedKeyRef.current = "";
 
+    chart.subscribeCrosshairMove((param) => {
+      if (!param.time) {
+        setHoverBar(null);
+        return;
+      }
+      const b = barsByTimeRef.current.get(Number(param.time));
+      setHoverBar(b || null);
+    });
+
     const ro = new ResizeObserver((entries) => {
       const w = entries[0]?.contentRect.width;
       if (w && w > 0) {
         chart.applyOptions({ width: Math.floor(w) });
-        chart.timeScale().fitContent();
+        const nBars = barsByTimeRef.current.size;
+        if (nBars > 0 && nBars < 36) {
+          chart.timeScale().setVisibleLogicalRange({ from: -1, to: Math.max(36, nBars + 3) });
+        } else {
+          chart.timeScale().fitContent();
+        }
       }
     });
     ro.observe(el);
@@ -156,6 +191,7 @@ export function PriceChart({
     for (const b of bars) {
       dedup.set(b.time, b);
     }
+    barsByTimeRef.current = dedup;
     const sorted = Array.from(dedup.values()).sort((a, b) => a.time - b.time);
     const isDark = theme === "dark";
 
@@ -175,12 +211,12 @@ export function PriceChart({
         color:
           b.regime === "UP"
             ? isDark
-              ? "rgba(16, 185, 129, 0.065)"
-              : "rgba(5, 150, 105, 0.06)"
+              ? "rgba(16, 185, 129, 0.045)"
+              : "rgba(5, 150, 105, 0.045)"
             : b.regime === "DOWN"
               ? isDark
-                ? "rgba(244, 63, 94, 0.065)"
-                : "rgba(225, 29, 72, 0.06)"
+                ? "rgba(244, 63, 94, 0.045)"
+                : "rgba(225, 29, 72, 0.045)"
               : "rgba(0, 0, 0, 0)",
       })),
     );
@@ -227,7 +263,7 @@ export function PriceChart({
           }),
         );
       }
-      if (openPx && openPx > 0 && (!prevPx || Math.abs(openPx - prevPx) >= 6)) {
+      if (openPx && openPx > 0 && (!prevPx || Math.abs(openPx - prevPx) >= 12)) {
         refLinesRef.current.push(
           candles.createPriceLine({
             price: openPx,
@@ -288,11 +324,15 @@ export function PriceChart({
     markers.sort((a, b) => Number(a.time) - Number(b.time));
     candles.setMarkers(markers);
 
-    // Point 27: Fit content whenever timeframe or bar count changes so there is never an empty right half
+    // Keep candles a crisp, readable width even with only 1-15 bars at market open
     const fitKey = `${tf}:${sorted[0]?.time || 0}:${sorted.length}`;
     if (sorted.length > 0 && fittedKeyRef.current !== fitKey) {
       fittedKeyRef.current = fitKey;
-      chart.timeScale().fitContent();
+      if (sorted.length < 36) {
+        chart.timeScale().setVisibleLogicalRange({ from: -1, to: Math.max(36, sorted.length + 3) });
+      } else {
+        chart.timeScale().fitContent();
+      }
     }
   }, [bars, livePrice, openPosition, recentTrades, tf, theme]);
 
@@ -334,12 +374,13 @@ export function PriceChart({
   }, [openPosition, theme]);
 
   const lastRegime = bars.length > 0 ? bars[bars.length - 1]?.regime || "RANGE" : null;
+  const activeHudBar = hoverBar || (bars.length > 0 ? bars[bars.length - 1] : null);
   const tfTag = tf === "15m" ? "15m Decision" : tf === "5m" ? "5m Session" : "1m Micro";
   const emaSpan = tf === "15m" ? 8 : tf === "5m" ? 12 : 20;
 
   return (
     <div className="chart-wrap" style={{ position: "relative", width: "100%" }}>
-      <div className="chart-overlay-tag">
+      <div className="chart-overlay-tag" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
         <span>{tfTag}</span>
         {" · "}
         <span style={{ color: "var(--warn)", fontWeight: 700 }}>— VWAP</span>
@@ -355,8 +396,16 @@ export function PriceChart({
             </span>
           </>
         )}
+        {activeHudBar && (
+          <span className="mono" style={{ marginLeft: 4, fontSize: 10.5, opacity: 0.9 }}>
+            O {activeHudBar.open.toFixed(1)} · H {activeHudBar.high.toFixed(1)} · L {activeHudBar.low.toFixed(1)} · C{" "}
+            <strong className={activeHudBar.close >= activeHudBar.open ? "up" : "down"}>
+              {activeHudBar.close.toFixed(1)}
+            </strong>
+          </span>
+        )}
       </div>
-      <div ref={containerRef} style={{ width: "100%", height: 336 }} />
+      <div ref={containerRef} style={{ width: "100%", height: 368 }} />
       {bars.length === 0 && (
         <div className="chart-empty">
           Waiting for {tf} Nifty candles (09:15–15:30 IST) or Parquet history…

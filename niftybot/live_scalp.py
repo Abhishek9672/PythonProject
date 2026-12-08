@@ -19,6 +19,7 @@ from .brokers import (
     ZerodhaBroker,
     build_option_sl_limit_order,
     spot_stop_to_option_premium,
+    spot_target_to_option_premium,
 )
 from .config import IST, trade_costs
 from .execdb import ExecDB, HoldingsUnavailable
@@ -128,14 +129,14 @@ class LiveScalpProtectionAdapter:
         auth_check_fn: Any = None,
         db_factory: Any = None,
         retry_cooldown_s: float = 5.0,
-        min_ratchet_pts: float = 0.50,
+        min_ratchet_pts: float = 1.50,
         sl_breach_grace_s: float = 3.0,
         confirm_attempts: int = 12,
         confirm_poll_s: float = 0.5,
         clock_fn: Any = None,
         sleep_fn: Any = None,
         max_exit_failures: int = 3,
-        quote_poll_s: float = 1.0,
+        quote_poll_s: float = 2.0,
         mirror_practice: bool = False,
     ) -> None:
         if not getattr(broker, "live", False):
@@ -200,21 +201,26 @@ class LiveScalpProtectionAdapter:
         return max(0, min(int(requested_lots), self.pilot_max_lots))
 
     def live_capital(self) -> float | None:
-        """Real capital for live sizing = broker's available cash (cached 30 s).
-        Returns 0.0 when a real broker cannot answer (fail closed -> no new entries);
-        None only for test doubles that have no funds call at all."""
+        """Real capital for live sizing = broker's available cash (cached 60 s).
+        Keeps the last known good cash up to 5 min on transient rate-limit/network errors;
+        returns 0.0 when no recent good funds reading exists (fail closed)."""
         if not hasattr(self.broker, "available_funds"):
             return None
         now_m = self._clock()
-        if now_m - self._cash_cache[0] < 30.0 and self._cash_cache[1] is not None:
-            return self._cash_cache[1]
+        prev_t, prev_cash = self._cash_cache
+        if now_m - prev_t < 60.0 and prev_cash is not None:
+            return prev_cash
         try:
             cash = max(0.0, float(self.broker.available_funds()))
+            self._cash_cache = (now_m, cash)
+            return cash
         except Exception as exc:
+            if prev_cash is not None and prev_cash > 0.0 and (now_m - prev_t) < 300.0:
+                log.warning("[LIVE] Broker funds transient error (%s) - reusing cached Rs %.0f", exc, prev_cash)
+                return prev_cash
             log.warning("[LIVE] Broker funds unavailable (%s) - new live entries blocked", exc)
-            cash = 0.0
-        self._cash_cache = (now_m, cash)
-        return cash
+            self._cash_cache = (now_m, 0.0)
+            return 0.0
 
     @staticmethod
     def entry_block_reason(now: datetime) -> str | None:
@@ -243,7 +249,10 @@ class LiveScalpProtectionAdapter:
         from .governance import PROD_SCALP_CONFIG
 
         key = "tf5m_max_position_loss_rs" if int(pos.get("tf_min") or 1) >= 5 else "max_position_loss_rs"
-        return float(PROD_SCALP_CONFIG[key])
+        cap = float(PROD_SCALP_CONFIG[key])
+        if str(pos.get("regime") or "").upper() == "VOLATILE":
+            return max(1000.0, round(cap * 0.60, 2))
+        return cap
 
     @staticmethod
     def _new_tag() -> str:
@@ -456,6 +465,30 @@ class LiveScalpProtectionAdapter:
         log.warning("[LIVE] Re-arming broker SL-L for %s x%d after an exit did not complete", tsym, q)
         return self._place_sl(pos, tsym, tok, q, float(pos.get("premium") or 0.0))
 
+    def _place_target(self, pos: dict, tsym: str, tok: str, qty: int) -> dict | None:
+        """Optionally place a resting LIMIT SELL target order at the broker (never fails entry if margin-blocked)."""
+        if pos.get("target_order_id") or not hasattr(self.broker, "place_option_target"):
+            return None
+        try:
+            tgt_prem = spot_target_to_option_premium(pos)
+        except ValueError:
+            return None
+        try:
+            res = self.broker.place_option_target(
+                tradingsymbol=tsym, token=tok, qty=int(qty), limit_price=tgt_prem,
+                product=self._product_type(), tag=self._new_tag(),
+            )
+            oid = str((res or {}).get("order_id") or "")
+            if oid:
+                pos["target_order_id"] = oid
+                pos["target_limit"] = tgt_prem
+                self._audit("LIVE_SCALP_TARGET_PLACED", {"order_id": oid, "tradingsymbol": tsym, "qty": qty, "limit_price": tgt_prem})
+            return res
+        except Exception as exc:
+            log.warning("[LIVE] Broker target LIMIT order not placed for %s (using bot tick target): %s", tsym, exc)
+            self._audit("LIVE_SCALP_TARGET_SKIPPED", {"tradingsymbol": tsym, "limit_price": tgt_prem, "error": str(exc)[:160]})
+            return None
+
     # ---- entry ----------------------------------------------------------------------------------------------
     def on_open(self, pos: dict) -> dict | None:
         with self._lock:
@@ -519,6 +552,8 @@ class LiveScalpProtectionAdapter:
             pos["lot_size"] = int(contract["lot_size"])
         lot_sz = self._lot(pos)
         already_open = bool(pos.get("live_opened") or pos.get("reconciled_from_broker"))
+        if not already_open and str(pos.get("regime") or "").upper() == "VOLATILE" and int(pos.get("lots") or 1) > 1:
+            pos["lots"] = max(1, int(pos["lots"]) // 2)
         qty = self._live_qty(pos) if already_open else int(pos["lots"]) * lot_sz
         entry_prem = float(pos["premium"])
         prod = self._product_type()
@@ -570,7 +605,10 @@ class LiveScalpProtectionAdapter:
             qty = filled_q
             entry_prem = float(pos["premium"])
 
-        return self._place_sl(pos, tsym, tok, qty, entry_prem)
+        sl_res = self._place_sl(pos, tsym, tok, qty, entry_prem)
+        if sl_res is not None:
+            self._place_target(pos, tsym, tok, qty)
+        return sl_res
 
     def _resolve_unknown_entry(self, pos: dict) -> dict | None:
         """Settle an entry whose outcome was unknown: adopt it if the broker shows the fill, drop it if not."""
@@ -691,17 +729,33 @@ class LiveScalpProtectionAdapter:
             sl_lim = float(pos.get("sl_limit") or (sl_trig * 0.97 if sl_trig > 0 else 0.0))
             near_trig = live_bid is not None and sl_trig > 0 and live_bid <= sl_trig
             last_poll = float(pos.get("_sl_last_poll_t") or 0.0)
-            if not near_trig and not pos.get("sl_triggered_at") and (now_m - last_poll) < 1.0:
+            if not near_trig and not pos.get("sl_triggered_at") and (now_m - last_poll) < 3.0:
                 return None
             pos["_sl_last_poll_t"] = now_m
+            total_q = self._live_qty(pos)
+            tgt_oid = pos.get("target_order_id")
+            if tgt_oid:
+                t_info = self._order_status(str(tgt_oid))
+                if t_info is not None:
+                    t_st = str(t_info.get("status") or "").lower()
+                    t_fill = int(t_info.get("filled_qty") or 0)
+                    if t_st == "complete" or (total_q > 0 and t_fill >= total_q):
+                        avg_t = float(t_info.get("avg_price") or pos.get("target_limit") or 0.0)
+                        self._cancel_sl_confirmed(pos, total_q)
+                        self._mark_closed(pos, "target_filled_at_broker", avg_t)
+                        self._audit("LIVE_SCALP_TARGET_FILLED_AT_BROKER", {"order_id": str(tgt_oid), "avg_price": avg_t, "qty": total_q})
+                        return {"action": "target_filled", "avg_price": avg_t, "qty": total_q}
+                    if t_st in ("cancelled", "rejected"):
+                        pos.pop("target_order_id", None)
             info = self._order_status(str(oid))
             if info is None:
                 return None
             st = str(info.get("status") or "").lower()
             filled_q = int(info.get("filled_qty") or 0)
-            total_q = self._live_qty(pos)
             if st == "complete" or (total_q > 0 and filled_q >= total_q):
                 avg = float(info.get("avg_price") or 0.0) or sl_trig
+                if pos.get("target_order_id"):
+                    self._cancel_order_confirmed(pos, "target_order_id", total_q, variety_sl=False)
                 self._mark_closed(pos, "sl_filled_at_broker", avg)
                 self._audit("LIVE_SCALP_SL_FILLED_AT_BROKER", {"order_id": str(oid), "avg_price": avg, "qty": total_q})
                 return {"action": "sl_filled", "avg_price": avg, "qty": total_q}
@@ -756,6 +810,7 @@ class LiveScalpProtectionAdapter:
         pos.pop("exit_pending_order_id", None)
         pos.pop("exit_pending_tag", None)
         pos.pop("sl_order_id", None)
+        pos.pop("target_order_id", None)
         if self._active_live_pos is pos:
             self._active_live_pos = None
         if how == "sl_filled_at_broker":
@@ -765,9 +820,9 @@ class LiveScalpProtectionAdapter:
         pos["sl_fill_price"] = avg if avg else pos.get("sl_fill_price")
         pos["live_exit_avg"] = pos["sl_fill_price"]
 
-    def _cancel_sl_confirmed(self, pos: dict, total_qty: int) -> tuple[str, dict | None]:
-        """Cancel the resting SL-L and CONFIRM the cancel. Returns ('none'|'filled'|'cancelled'|'pending', info)."""
-        oid = pos.get("sl_order_id")
+    def _cancel_order_confirmed(self, pos: dict, key: str, total_qty: int, variety_sl: bool = True) -> tuple[str, dict | None]:
+        """Cancel a resting broker order (`sl_order_id` or `target_order_id`) and CONFIRM the cancel."""
+        oid = pos.get(key)
         if not oid:
             return "none", None
         info = self._order_status(str(oid))
@@ -776,17 +831,17 @@ class LiveScalpProtectionAdapter:
             if st == "complete" or (total_qty > 0 and int(info.get("filled_qty") or 0) >= total_qty):
                 return "filled", info
             if st in ("cancelled", "rejected"):
-                pos.pop("sl_order_id", None)
+                pos.pop(key, None)
                 return "cancelled", info
         try:
-            if hasattr(self.broker, "cancel_option_sl_limit"):
+            if variety_sl and hasattr(self.broker, "cancel_option_sl_limit"):
                 self.broker.cancel_option_sl_limit(str(oid))
             elif hasattr(self.broker, "_cancel"):
                 self.broker._cancel(str(oid))
         except Exception as exc:
-            log.warning("[LIVE] Cancel of SL-L %s raised (%s) - reading its status", oid, exc)
+            log.warning("[LIVE] Cancel of %s %s raised (%s) - reading its status", key, oid, exc)
         if not hasattr(self.broker, "nfo_order_status"):
-            pos.pop("sl_order_id", None)   # test double: cannot read status, accept the cancel
+            pos.pop(key, None)   # test double: cannot read status, accept the cancel
             return "cancelled", None
         for i in range(self.confirm_attempts):
             info = self._order_status(str(oid))
@@ -795,12 +850,17 @@ class LiveScalpProtectionAdapter:
                 if st == "complete" or (total_qty > 0 and int(info.get("filled_qty") or 0) >= total_qty):
                     return "filled", info
                 if st in ("cancelled", "rejected"):
-                    pos.pop("sl_order_id", None)
-                    self._audit("LIVE_SCALP_SL_CANCELLED", {"order_id": str(oid), "filled_qty": info.get("filled_qty")})
+                    pos.pop(key, None)
+                    ev = "LIVE_SCALP_SL_CANCELLED" if variety_sl else "LIVE_SCALP_TARGET_CANCELLED"
+                    self._audit(ev, {"order_id": str(oid), "filled_qty": info.get("filled_qty")})
                     return "cancelled", info
             if i + 1 < self.confirm_attempts:
                 self._wait_for(str(oid))
         return "pending", info
+
+    def _cancel_sl_confirmed(self, pos: dict, total_qty: int) -> tuple[str, dict | None]:
+        """Cancel the resting SL-L and CONFIRM the cancel. Returns ('none'|'filled'|'cancelled'|'pending', info)."""
+        return self._cancel_order_confirmed(pos, "sl_order_id", total_qty, variety_sl=True)
 
     def _safe_sell_qty(self, tsym: str, wanted: int) -> int:
         """Never sell more than the broker says we hold (raises if a real broker cannot answer)."""
@@ -871,7 +931,17 @@ class LiveScalpProtectionAdapter:
             return {"ok": False, "action": "exit_blocked", "error": "repeated exit failures - manual action needed"}
 
         total_qty = self._live_qty(pos)
-        # 2) Cancel the resting SL-L first and confirm it. If it already filled, we are flat - no SELL.
+        # 2) Cancel resting SL-L AND resting Target LIMIT first and confirm both. If either filled, we are flat - no SELL.
+        tgt_state, tgt_info = self._cancel_order_confirmed(pos, "target_order_id", total_qty, variety_sl=False)
+        if tgt_state == "filled":
+            avg_t = float((tgt_info or {}).get("avg_price") or pos.get("target_limit") or 0.0)
+            self._cancel_sl_confirmed(pos, total_qty)
+            self._mark_closed(pos, "target_filled_at_broker", avg_t)
+            self._audit("LIVE_SCALP_EXIT_ALREADY_FILLED_BY_TARGET", {"avg_price": avg_t, "reason": reason})
+            return {"ok": True, "action": "already_filled_by_target", "avg_price": avg_t}
+        if tgt_state == "pending":
+            return {"ok": False, "action": "target_cancel_unconfirmed",
+                    "error": "broker target LIMIT cancel not confirmed - no SELL sent"}
         sl_state, sl_info = self._cancel_sl_confirmed(pos, total_qty)
         if sl_state == "filled":
             avg = float((sl_info or {}).get("avg_price") or pos.get("sl_trigger") or 0.0)
@@ -882,7 +952,8 @@ class LiveScalpProtectionAdapter:
             return {"ok": False, "action": "sl_cancel_unconfirmed",
                     "error": "broker SL-L cancel not confirmed - no SELL sent (stop still protects the position)"}
         sl_filled = int((sl_info or {}).get("filled_qty") or 0) if sl_state == "cancelled" else 0
-        wanted = max(0, total_qty - sl_filled)
+        tgt_filled = int((tgt_info or {}).get("filled_qty") or 0) if tgt_state == "cancelled" else 0
+        wanted = max(0, total_qty - sl_filled - tgt_filled)
 
         # 3) Cap the SELL at the broker's real net quantity.
         try:
@@ -988,6 +1059,10 @@ class LiveScalpProtectionAdapter:
                     log.warning("Could not resize SL-L %s to %d: %s", oid, q, exc_m)
                     return False
 
+            if pos.get("target_order_id"):
+                t_st, _ = self._cancel_order_confirmed(pos, "target_order_id", total, variety_sl=False)
+                if t_st in ("filled", "pending"):
+                    return {"ok": False, "error": f"target order {t_st} - partial SELL skipped"}
             if not _resize_sl(rem_qty):
                 pos["live_partial_skipped"] = True
                 self._audit("LIVE_SCALP_PARTIAL_SKIPPED", {"tradingsymbol": tsym, "why": "SL-L resize failed"})
@@ -1021,6 +1096,8 @@ class LiveScalpProtectionAdapter:
             pos["live_qty"] = left
             if sold < sell_qty:
                 _resize_sl(left)
+            if left > 0:
+                self._place_target(pos, tsym, tok, left)
             self._audit("LIVE_SCALP_PARTIAL_EXIT", {"order_id": ex_ord["order_id"], "sold_qty": sold, "rem_qty": left})
             return {"ok": sold > 0, "avg_price": conf.get("avg_price"), "sold_qty": sold, "rem_qty": left}
 
