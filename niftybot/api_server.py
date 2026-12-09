@@ -126,8 +126,10 @@ def _start_live_runtime(spawn_worker: bool = True, live: bool = False, broker: s
         if pm_file.exists():
             try:
                 pm_js = json.loads(pm_file.read_text())
-                if pm_js.get("mode") in ("discovery", "sniper", "model", "trend"):
+                if pm_js.get("mode") in ("discovery", "trend"):
                     nb.S1_PRACTICE["mode"] = str(pm_js["mode"])
+                else:
+                    nb.S1_PRACTICE["mode"] = "discovery"
                 if "on" in pm_js:
                     nb.S1_PRACTICE["on"] = bool(pm_js["on"])
                 if int(pm_js.get("paper_lots") or 0) > 0:

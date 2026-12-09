@@ -1287,7 +1287,7 @@ class ScalpEngine:
         bar_key = f"{now.date()}:{R.get('bar', '')}"
         st_nm = str(chk.get("strategy") or "")
         fast_strats = ("momentum_impulse", "day_hl_breakout", "orb_breakout", "pdh_pdl_break")
-        min_el_s = 10.0 if st_nm in fast_strats else 30.0
+        min_el_s = 10.0 if st_nm in fast_strats else 15.0
         can_open_now = not intra_bar or (
             S1_PRACTICE.get("mode") == "discovery" and bar_elapsed_s >= min_el_s
             and bar_key != getattr(self, "_last_prac_bar", "") and bool(st_nm)

@@ -1286,7 +1286,7 @@ def summarize_playbook_learning(
                 today_consec_l += 1
             if n_tr >= 4 and avg_1 >= 100.0 and win_p >= 45.0 and consec_l < 3:
                 st_lbl = "hot"
-            elif (n_tr >= 5 and avg_1 < -75.0 and win_p < 40.0) or consec_l >= 3:
+            elif (n_tr >= 5 and (avg_1 < -75.0 or (avg_1 < 0.0 and win_p < 36.0))) or consec_l >= 3:
                 st_lbl = "guarded"
             else:
                 st_lbl = "neutral"
@@ -1371,6 +1371,43 @@ def evaluate_live_playbook_learning(
                 ),
                 "summary": summary,
             }
+
+    # 4) Overextended VWAP chasing shield (Dec 8 lesson: chasing > 1.10 ATR past VWAP lost -Rs 1,297/tr across 7 trades)
+    sg = 1 if str(side).upper() == "CALL" else -1
+    raw_vdist = R.get("vwap_dist_atr")
+    if raw_vdist is None and R.get("price") and R.get("vwap"):
+        atr_est = max(1.0, float(R.get("atr_pts") or 15.0))
+        raw_vdist = (float(R["price"]) - float(R["vwap"])) / atr_est
+    ext_atr = sg * float(raw_vdist) if raw_vdist is not None else 0.0
+    if ext_atr > 1.10 and not (pb_state == "hot" and flow_confirmed and score >= 1.15):
+        return {
+            "ok": False,
+            "trigger": trig,
+            "state": pb_state,
+            "reason": (
+                f"VWAP extension guard: {side} is +{ext_atr:.2f} ATR extended past VWAP (> 1.10 ATR) "
+                "— simulated in Paper Mode to avoid late-chase reversal"
+            ),
+            "summary": summary,
+        }
+
+    # 5) Regime mismatch shield: ema12_pullback in RANGE chop (-Rs 3,978) & unconfirmed momentum_impulse in VOLATILE
+    if trig == "ema12_pullback" and regime == "RANGE" and not (pb_state == "hot" and flow_confirmed):
+        return {
+            "ok": False,
+            "trigger": trig,
+            "state": pb_state,
+            "reason": "Regime learner guard: ema12_pullback in RANGE chop kept Paper-only unless hot + flow confirmed",
+            "summary": summary,
+        }
+    if trig == "momentum_impulse" and regime == "VOLATILE" and not (flow_confirmed or score >= 0.85):
+        return {
+            "ok": False,
+            "trigger": trig,
+            "state": pb_state,
+            "reason": "Volatile whipsaw guard: momentum_impulse in VOLATILE needs flow confirmation or score >= 0.85",
+            "summary": summary,
+        }
 
     return {"ok": True, "trigger": trig, "state": pb_state, "reason": "", "summary": summary}
 

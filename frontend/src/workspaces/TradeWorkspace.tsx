@@ -379,8 +379,25 @@ export function TradeWorkspace({
               </div>
             </div>
             <div className="card-body">
-              {["signal", "manual", "shadow", "practice"].map((bk) => {
-                const t = D?.today?.[bk];
+              {(["signal", "manual", "paper_lab"] as const).map((bk) => {
+                const t =
+                  bk === "paper_lab"
+                    ? (() => {
+                        const pr = D?.today?.practice;
+                        const sh = D?.today?.shadow;
+                        const trades = Number(pr?.trades || 0) + Number(sh?.trades || 0);
+                        if (!trades) return null;
+                        const wins = Number(pr?.wins || 0) + Number(sh?.wins || 0);
+                        const rs = Number(pr?.rs || 0) + Number(sh?.rs || 0);
+                        const last = [...((pr?.last as ScalpClosedTradeRow[]) || []), ...((sh?.last as ScalpClosedTradeRow[]) || [])].sort(
+                          (a, b) => String(b.entry_time || "").localeCompare(String(a.entry_time || "")),
+                        );
+                        const gp = last.filter((x) => x.rs > 0).reduce((s, x) => s + x.rs, 0);
+                        const gl = Math.abs(last.filter((x) => x.rs <= 0).reduce((s, x) => s + x.rs, 0));
+                        const pf = gl > 0 ? Number((gp / gl).toFixed(2)) : gp > 0 ? 99 : 0;
+                        return { trades, wins, rs, profit_factor: pf, last };
+                      })()
+                    : D?.today?.[bk];
                 if (!t || !t.trades) return null;
                 const isExec = bk === "signal" || bk === "manual";
                 const title =
@@ -388,9 +405,7 @@ export function TradeWorkspace({
                     ? "Verified Signals (Execution)"
                     : bk === "manual"
                       ? "Confirmed Manual (Execution)"
-                      : bk === "practice"
-                        ? "Multi-Strategy Paper Lab (Practice · 8 Playbooks)"
-                        : "Shadow Telemetry (Zero Capital · Hypothetical)";
+                      : "Paper Mode · Hit & Try Lab (8 Playbooks + Discovery)";
                 return (
                   <div key={bk} className="book-ledger-panel">
                     <div className="book-ledger-head">

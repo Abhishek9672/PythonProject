@@ -406,7 +406,7 @@ export function App() {
               </div>
               <div className="rail-health-row">
                 <span className="mut">Model Gate</span>
-                <span className={edgeProven ? "up" : "warn"}>{edgeProven ? "Live-Ready" : "Shadow"}</span>
+                <span className={edgeProven ? "up" : "warn"}>{edgeProven ? "Live-Ready" : "Paper"}</span>
               </div>
             </div>
           )}
@@ -451,6 +451,7 @@ export function App() {
               loading={analyticsQ.isFetching}
               days={analyticsDays}
               onDaysChange={setAnalyticsDays}
+              defaultMode={isLiveMoney ? "real" : "paper"}
             />
           )}
         </main>

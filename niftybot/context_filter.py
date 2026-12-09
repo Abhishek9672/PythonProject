@@ -221,14 +221,21 @@ def manage_scalp_tick(
         pos["trailed"] = True
         pos["rupee_trailed"] = True
 
-    # Live Angel One option profit shield (1L, 2L, 3L+): once net option profit reaches +8.5 pts,
-    # lock at least +2.5 net option pts (after brokerage/STT) and ratchet spot stop so green scalps
-    # never round-trip into full stops; once peak reaches +14.0 pts, protect 55% of peak option gain.
+    # 3-Tier Option Profit-Lock Shield (Live + Practice playbooks):
+    # - Tier 1 (+6.0 net opt pts, ~+Rs 1,950 on 5L): lock +1.25 net opt pts so green scalps never turn red
+    # - Tier 2 (+8.5 net opt pts): lock max(2.5, 42% of peak_opt)
+    # - Tier 3 (+14.0 net opt pts): lock max(2.5, 58% of peak_opt)
     live_1lot_opt_floor: Optional[float] = None
-    if trail and is_live_pos and peak_opt >= 8.5:
+    is_shield_book = is_live_pos or str(pos.get("kind") or "") == "practice"
+    if trail and is_shield_book and peak_opt >= 6.0:
         pos["trailed"] = True
         pos["one_lot_shield_armed"] = True
-        live_1lot_opt_floor = round(max(2.5, 0.55 * peak_opt) if peak_opt >= 14.0 else 2.5, 2)
+        if peak_opt >= 14.0:
+            live_1lot_opt_floor = round(max(2.5, 0.58 * peak_opt), 2)
+        elif peak_opt >= 8.5:
+            live_1lot_opt_floor = round(max(2.5, 0.42 * peak_opt), 2)
+        else:
+            live_1lot_opt_floor = 1.25
         shield_spot = round(float(pos["entry"]) + sg * (be_buf + live_1lot_opt_floor / max(use_d_eff, 0.30)), 2)
         if sg * (shield_spot - float(pos["stop"])) > 0:
             pos["stop"] = shield_spot

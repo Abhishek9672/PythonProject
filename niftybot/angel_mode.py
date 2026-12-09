@@ -372,8 +372,14 @@ def switch_execution_mode(
                     scalp_engine.paper.live_adapter = None
                     scalp_engine.practice.live_adapter = None
             practice_cfg["on"] = True
-            if practice_cfg.get("mode") not in ("discovery", "sniper", "model", "trend"):
-                practice_cfg["mode"] = "discovery"
+            practice_cfg["mode"] = "discovery"
+            if not _cfg.is_test_runner():
+                try:
+                    (_cfg.BASE_DIR / "practice_mode.json").write_text(
+                        json.dumps({"on": True, "mode": "discovery", "paper_lots": int(practice_cfg.get("paper_lots") or 5)})
+                    )
+                except OSError as exc_pm:
+                    log.warning("Could not persist practice_mode.json: %s", exc_pm)
             _RUNTIME_EXEC.update(mode="paper")
             _persist_exec_mode_state()
             return 200, {
@@ -453,6 +459,15 @@ def switch_execution_mode(
                     scalp_engine.paper.live_adapter = adapter
                     scalp_engine.practice.live_adapter = adapter if mirror_practice else None
             practice_cfg["on"] = True
+            if mirror_practice:
+                practice_cfg["mode"] = "discovery"
+                if not _cfg.is_test_runner():
+                    try:
+                        (_cfg.BASE_DIR / "practice_mode.json").write_text(
+                            json.dumps({"on": True, "mode": "discovery", "paper_lots": int(practice_cfg.get("paper_lots") or 5)})
+                        )
+                    except OSError as exc_pm:
+                        log.warning("Could not persist practice_mode.json: %s", exc_pm)
             c_code = str(os.getenv("ANGEL_CLIENT_CODE") or "").strip()
             _RUNTIME_EXEC.update(
                 mode="angel_live",

@@ -599,7 +599,7 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
     expect(quantHtml).toContain("2.01");
   });
 
-  it("renders AngelModeSwitch 3-way Shadow, Paper, and Angel One Real header control", () => {
+  it("renders AngelModeSwitch 2-way Paper and Angel One Real header control", () => {
     const paperHtml = renderToStaticMarkup(
       <AngelModeSwitch
         execStatus={{
@@ -615,7 +615,7 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
         onUpdated={() => {}}
       />,
     );
-    expect(paperHtml).toContain("Shadow");
+    expect(paperHtml).not.toContain("Shadow");
     expect(paperHtml).toContain("Paper (5L)");
     expect(paperHtml).toContain("Angel One Real");
 

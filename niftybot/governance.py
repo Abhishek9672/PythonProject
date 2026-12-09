@@ -104,6 +104,7 @@ class ProdScalpConfig(_FrozenConfigMapping):
     trail_step_rs: float = 2000.0             # exit when net P&L pulls back ₹2,000 from peak_net_rs
     dead_money_sec: int = 180                 # scratch stalling scalps after 180s if impulse failed
     dead_money_min_atr_frac: float = 0.35     # minimum MFE fraction of 1m ATR within dead_money_sec
+    enable_live_playbook_filter: bool = True  # enforce rolling 1-lot expectancy & VWAP-chasing learner on live orders
     require_llm_context: bool = False         # when True (or ANTHROPIC_API_KEY set + enforced), gates auto-signals on context filter
     # Drift thresholds that automatically demote model to SHADOW mode
     drift_max_abs_z: float = 1.35

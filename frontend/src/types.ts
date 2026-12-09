@@ -602,36 +602,48 @@ export interface AnalyticsBucket {
   gross_profit: number;
   gross_loss: number;
   profit_factor: number;
+  expectancy_rs: number;
+  payoff_ratio: number;
+  best_trade_rs: number;
+  worst_trade_rs: number;
   avg_win: number;
   avg_loss: number;
   avg_opt_pts: number;
   avg_capture_pct: number;
   avg_peak_rs: number;
+  avg_giveback_rs: number;
   max_drawdown: number;
   total_lots: number;
+  call_trades: number;
+  put_trades: number;
+  call_net_rs: number;
+  put_net_rs: number;
 }
 
 export interface AnalyticsEquityPoint {
   idx: number;
   ts: string;
-  kind: string;
-  is_live: boolean;
   side: string;
   strategy: string;
+  regime: string;
+  lots: number;
+  option_pts: number;
+  peak_rs: number;
+  capture_pct: number;
+  reason: string;
   rs: number;
-  cum_real: number;
-  cum_paper: number;
-  cum_practice: number;
-  cum_shadow: number;
+  cum_rs: number;
+  drawdown_rs: number;
 }
 
 export interface AnalyticsDailyPoint {
   date: string;
-  real_rs: number;
-  paper_rs: number;
-  practice_rs: number;
-  shadow_rs: number;
+  net_rs: number;
+  gross_profit: number;
+  gross_loss: number;
   trades: number;
+  wins: number;
+  win_rate: number;
 }
 
 export interface AnalyticsTradeRow {
@@ -650,9 +662,24 @@ export interface AnalyticsTradeRow {
   rs: number;
 }
 
+export interface AnalyticsModeView {
+  summary: AnalyticsBucket;
+  today: AnalyticsBucket;
+  equity_curve: AnalyticsEquityPoint[];
+  daily_pnl: AnalyticsDailyPoint[];
+  by_regime: Array<AnalyticsBucket & { regime: string }>;
+  by_exit_reason: Array<AnalyticsBucket & { reason: string }>;
+  by_strategy: Array<AnalyticsBucket & { strategy: string }>;
+  recent_trades: AnalyticsTradeRow[];
+}
+
 export interface PerformanceAnalytics {
   days: number;
   today: string;
+  modes: {
+    real: AnalyticsModeView;
+    paper: AnalyticsModeView;
+  };
   summary: {
     real: AnalyticsBucket;
     paper: AnalyticsBucket;

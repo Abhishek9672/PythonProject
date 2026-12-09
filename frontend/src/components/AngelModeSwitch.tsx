@@ -18,11 +18,8 @@ export function AngelModeSwitch({
   token,
   onUpdated,
 }: AngelModeSwitchProps) {
-  const activeMode: "shadow" | "paper" | "angel_live" = execStatus?.mode
-    ? execStatus.mode
-    : isLiveBackend
-      ? "angel_live"
-      : "paper";
+  const activeMode: "paper" | "angel_live" =
+    execStatus?.mode === "angel_live" || (!execStatus?.mode && isLiveBackend) ? "angel_live" : "paper";
 
   const [modalOpen, setModalOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -57,8 +54,8 @@ export function AngelModeSwitch({
     }
   }, [execStatus?.last_error, activeMode, seenAutoErr]);
 
-  const switchSimpleMode = async (target: "shadow" | "paper") => {
-    if (!token || busy || activeMode === target) return;
+  const switchSimpleMode = async (target: "paper") => {
+    if (!token || busy || execStatus?.mode === target) return;
     setBusy(true);
     setMsg(null);
     try {
@@ -170,19 +167,10 @@ export function AngelModeSwitch({
       <div className="exec-mode-seg" data-testid="execution-mode-badge" role="group" aria-label="Execution Mode Switch">
         <button
           type="button"
-          className={`exec-seg-btn shadow ${activeMode === "shadow" ? "on" : ""}`}
-          disabled={busy}
-          onClick={() => void switchSimpleMode("shadow")}
-          title="Shadow Mode: Zero orders — hypothetical signal telemetry only"
-        >
-          👁 Shadow
-        </button>
-        <button
-          type="button"
           className={`exec-seg-btn paper ${activeMode === "paper" ? "on" : ""}`}
           disabled={busy}
           onClick={() => void switchSimpleMode("paper")}
-          title={`Paper Mode: Simulated ${paperLots}-lot Paper Lab & Signals (no real money)`}
+          title={`Paper Mode: Unified ${paperLots}-lot Paper Money + Hit & Try Playbooks (no real money)`}
         >
           🧪 Paper ({paperLots}L)
         </button>
@@ -194,7 +182,7 @@ export function AngelModeSwitch({
             setMsg(null);
             setModalOpen(true);
           }}
-          title="Paper + Real NFO INTRADAY orders on Angel One via SmartAPI"
+          title="Real NFO INTRADAY orders on Angel One via SmartAPI"
         >
           ⚡ Angel One {activeMode === "angel_live" ? `LIVE (${execStatus?.live_lots || 1}L)` : "Real"}
         </button>
@@ -415,7 +403,7 @@ export function AngelModeSwitch({
                   </button>
                 ) : (
                   <button type="button" className="btn" disabled={busy} onClick={() => setModalOpen(false)}>
-                    Keep {activeMode === "shadow" ? "Shadow" : "Paper"} Mode
+                    Keep Paper Mode
                   </button>
                 )}
                 <button

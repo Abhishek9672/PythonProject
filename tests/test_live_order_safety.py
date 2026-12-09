@@ -618,13 +618,14 @@ class TestModeCredentialsAndPaperRealism(Base):
         f = self.tmp / "execution_mode.json"
         f.write_text(json.dumps({"mode": "angel_live", "live_lots": 5, "mirror_practice": True}))
         eng = b.ScalpEngine(types.SimpleNamespace(intraday=lambda *a, **k: None), enforce_prod=False)
-        prac = {"on": True, "mode": "discovery"}
+        prac = {"on": True, "mode": "model"}
         fb = FakeNFOBroker()
         with mock.patch.object(angel_mode, "EXEC_MODE_FILE", f), \
              mock.patch.object(angel_mode, "angel_credentials_present", return_value=(True, [])):
-            # 1) Auto-connect succeeds when broker factory succeeds
+            # 1) Auto-connect succeeds when broker factory succeeds & upgrades stuck 'model' to 'discovery'
             res_ok = angel_mode.restore_execution_mode_state(eng, prac, adapter_factory=lambda: _adapter(fb))
             self.assertEqual(res_ok["restored_mode"], "angel_live")
+            self.assertEqual(prac["mode"], "discovery")
             self.assertIsNotNone(eng.paper.live_adapter)
             # 2) Auto-connect failure falls back to paper and populates last_error for UI popup
             def _boom() -> Any:
@@ -754,3 +755,50 @@ class TestUnknownEntryExit(Base):
         r = adp.on_close(pos, reason="manual")
         self.assertTrue(r["ok"])
         self.assertEqual(fb.net, 0)
+
+    def test_dec8_market_learnings_vwap_extension_and_profit_shield(self) -> None:
+        import pandas as pd
+        from niftybot.context_filter import manage_scalp_tick
+        from niftybot.governance import PROD_SCALP_CONFIG
+        from niftybot.live_scalp import evaluate_live_playbook_learning
+
+        self.assertTrue(PROD_SCALP_CONFIG.get("enable_live_playbook_filter"))
+        t_chk = dt.datetime(2026, 12, 8, 9, 35, tzinfo=IST)
+
+        # 1) Overextended VWAP chase (+1.13 ATR past VWAP, like Dec 8 09:35) is blocked for live, kept in Paper Mode
+        blk_ext = evaluate_live_playbook_learning(
+            {"trigger": "orb_breakout", "regime": "UP", "vwap_dist_atr": 1.13},
+            "CALL", t_chk, trades_df=pd.DataFrame(), adj_score=0.90,
+        )
+        self.assertFalse(blk_ext["ok"])
+        self.assertIn("VWAP extension guard", blk_ext["reason"])
+
+        # 2) Healthy VWAP distance (+0.94 ATR, like Dec 8 09:57 winner) is allowed
+        ok_near = evaluate_live_playbook_learning(
+            {"trigger": "orb_breakout", "regime": "UP", "vwap_dist_atr": 0.94},
+            "CALL", t_chk, trades_df=pd.DataFrame(), adj_score=0.90,
+        )
+        self.assertTrue(ok_near["ok"])
+
+        # 3) ema12_pullback in RANGE chop is guarded for live unless hot + flow confirmed
+        blk_rng = evaluate_live_playbook_learning(
+            {"trigger": "ema12_pullback", "regime": "RANGE", "vwap_dist_atr": 0.20},
+            "CALL", t_chk, trades_df=pd.DataFrame(), adj_score=0.85,
+        )
+        self.assertFalse(blk_rng["ok"])
+
+        # 4) Tier-1 Option Profit Shield (+6.5p peak ~ +₹2,112 on 5L) locks +1.25p so a winner never turns red
+        pos_t1 = {
+            "kind": "practice", "side": "CALL", "sg": 1, "entry": 25970.0, "target": 26020.0,
+            "stop": 25945.0, "init_stop": 25945.0, "target_pts": 50.0, "stop_pts": 25.0,
+            "atr_pts": 18.0, "tf_min": 5, "exit_by": "2026-12-08 10:15:00",
+            "cost": 1.5, "delta": 0.5, "lots": 5, "premium": 71.0, "risk_rs": 2500.0,
+            "entry_time": "2026-12-08 09:45:00", "live_opened": True,
+            "peak_opt_pts": 6.5, "peak_net_rs": 2112.0, "mfe_pts": 16.0,
+        }
+        why_t1, net_t1, opt_t1 = manage_scalp_tick(
+            pos_t1, 25975.0, dt.datetime(2026, 12, 8, 9, 50, tzinfo=IST), trail=True, realistic=False,
+        )
+        self.assertEqual(why_t1, "profit_trail")
+        self.assertGreater(net_t1, 0.0)
+        self.assertGreater(opt_t1, 0.0)
