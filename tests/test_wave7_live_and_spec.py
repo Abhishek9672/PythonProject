@@ -184,12 +184,23 @@ class TestWave7LiveSafetyAndSpecHash(Base):
         }
         t0 = dt.datetime(2026, 11, 26, 10, 5, 0, tzinfo=IST)
 
-        # a) Entry failure aborts opening position and never places an orphan SL-L
+        # a) Angel entry failure: the SAME trade continues in the paper book (1:1 with what live attempted),
+        #    but never places an orphan SL-L, never retries the BUY and never sends a SELL at exit
         fb.fail_entry = True
-        self.assertIsNone(eng_live.paper.open(R_sig, t0, premium=120.0, kind="signal", side="CALL"))
-        self.assertIsNone(eng_live.paper.pos)
-        self.assertNotIn("PLACE_SL", ",".join(fb.events))
+        kept = eng_live.paper.open(R_sig, t0, premium=120.0, kind="signal", side="CALL")
+        self.assertIsNotNone(kept)
+        self.assertIs(eng_live.paper.pos, kept)
+        self.assertTrue(kept["live_closed"])
+        self.assertIn("paper only", kept["live_skipped_reason"])
         fb.fail_entry = False
+        eng_live.paper.on_tick(25004.0, t0 + dt.timedelta(seconds=20))       # live upkeep must ignore it
+        paper_row = eng_live.paper.close_now(25006.0, t0 + dt.timedelta(seconds=40))
+        self.assertIsNotNone(paper_row)
+        self.assertFalse(paper_row.get("live_exit_pending"))
+        self.assertIsNone(eng_live.paper.pos)
+        self.assertEqual([e for e in fb.events if not e.startswith("BUY:")], [])   # no SL, no SELL
+        self.assertEqual(len([e for e in fb.events if e.startswith("BUY:")]), 1)    # BUY attempted once only
+        eng_live.paper.last_exit_time = None
         fb.events.clear()
 
         # b) Normal open -> BUY confirmed -> SL-L placed -> +25p Nifty move (~₹715 < old ₹2,150 arm) ratchets broker SL above entry

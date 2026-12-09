@@ -399,10 +399,15 @@ def manage_scalp_tick(
         elif float(pos.get("reversal_prob", 0.0)) < 0.45:
             pos["_rev_since_ts"] = None
 
-    # 1-bar failed-impulse fast scratch on 5m+: if first 5m bar moved >=0.32x ATR against entry with near-zero MFE, cut early (~-5p vs -15p)
-    if realistic and pos_tf_m >= 5 and atr_pts > 0 and held_sec >= float(pos_tf_m * 60):
+    # Failed-impulse fast scratch on 5m+: a trade that never went our way and is already well against us is cut early.
+    # From half a bar (>= 2 min) a stricter 0.40x ATR adverse move is required; from one full bar the 0.32x ATR rule.
+    # (Previously checked only after the full bar: 9-Dec 15:00 PUT was already -14.65 pts when it was cut.)
+    fi_full_sec = float(pos_tf_m * 60)
+    fi_early_sec = max(120.0, 0.5 * fi_full_sec)
+    if realistic and pos_tf_m >= 5 and atr_pts > 0 and held_sec >= fi_early_sec:
+        fi_adverse = 0.32 if held_sec >= fi_full_sec else 0.40
         if (
-            pts <= -0.32 * atr_pts
+            pts <= -fi_adverse * atr_pts
             and float(pos.get("mfe_pts", 0.0)) < 0.22 * atr_pts
             and float(pos.get("peak_opt_pts", 0.0)) <= 1.8
             and net_rs < 0

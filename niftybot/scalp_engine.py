@@ -471,13 +471,28 @@ class ScalpPaper:
         if self.live_adapter and can_live:
             self.live_adapter.on_open(pos)
             if pos.get("live_entry_rejected"):
+                why_rej = str(pos.get("live_entry_error") or "live NFO BUY order did not fill")
                 self.last_skip = {
                     "time": str(pos.get("entry_time") or "")[11:16], "side": pos.get("side"), "kind": pos.get("kind"),
-                    "why": str(pos.get("live_entry_error") or "live NFO BUY order did not fill"), "risk_1lot": 0,
+                    "why": why_rej, "risk_1lot": 0,
                 }
-                if self.pos is pos:
-                    self.pos = None
+                if pos.get("kind") == "manual":
+                    if self.pos is pos:
+                        self.pos = None   # manual ticket asked for a REAL order: report the failure, open nothing
+                else:
+                    self._keep_as_paper_after_live_reject(pos, why_rej)
         self._sync_open_disk(0.0)
+
+    @staticmethod
+    def _keep_as_paper_after_live_reject(pos: dict, why: str) -> None:
+        """Auto trade whose Angel entry was rejected / unfilled: keep the SAME trade running in the paper book, so
+        Paper Lab records every signal 1:1 with what live attempted. `live_closed` makes the live adapter ignore it
+        (no retry BUY, no stop order, no SELL); it then follows normal paper exits."""
+        pos["live_closed"] = True
+        pos["live_skipped_reason"] = f"Angel entry failed - paper only: {why}"
+        for k in ("sl_unprotected", "sl_emergency_exit_required", "sl_next_retry_at", "sl_fail_count"):
+            pos.pop(k, None)
+        log.warning("[LIVE] %s %s entry not filled at Angel (%s) - kept as PAPER trade", pos.get("kind"), pos.get("side"), why)
 
     def status(self, price: float | None, delta: float = 0.5, now: datetime | None = None,
                chain_pub: dict | None = None, persist_disk: bool = True,
@@ -1260,6 +1275,54 @@ class ScalpEngine:
             self.status = f"reading failed: {str(e)[:100]}"
         return self.state(now)
 
+    # No-chase rule for the practice playbooks: in a RANGE market, do not take a second same-side momentum entry
+    # soon after the last exit when the trigger bar has ALREADY travelled >= 1x ATR in the trade direction.
+    # (9-Dec 15:00 PUT entered at the low of a 25-pt drop, 3 min after a winning PUT, and bounced back 14.65 pts.)
+    CHASE_STRATEGIES = ("momentum_impulse",)
+    CHASE_ATR_MULT = 1.0
+    CHASE_LOOKBACK_MIN = 15.0
+
+    def _trigger_bar_move(self, R: dict) -> float | None:
+        """Signed points the trigger bar (`R['bar']`, `R['tf_min']` minutes) has moved so far, from 1-minute bars."""
+        try:
+            hh, mm = (int(x) for x in str(R.get("bar") or "").split(":"))
+        except ValueError:
+            return None
+        start, tf = hh * 60 + mm, max(1, int(R.get("tf_min") or 5))
+        rows = []
+        for b1 in self.bars_1m or []:
+            try:
+                bh, bm = (int(x) for x in str(b1.get("t") or "").split(":"))
+            except ValueError:
+                continue
+            if start <= bh * 60 + bm < start + tf:
+                rows.append(b1)
+        if not rows:
+            return None
+        return float(rows[-1]["c"]) - float(rows[0]["o"])
+
+    def _range_chase_guard(self, chk: dict, R: dict, now: datetime) -> dict:
+        if not chk.get("ok") or str(chk.get("strategy") or "") not in self.CHASE_STRATEGIES:
+            return chk
+        if str(R.get("regime") or "").upper() != "RANGE":
+            return chk
+        last_t, last_side = self.practice.last_exit_time, str(self.practice.last_exit_side or "")
+        side = str(chk.get("side") or "")
+        if last_t is None or last_side != side or last_t.date() != now.date():
+            return chk
+        if (now - last_t).total_seconds() > self.CHASE_LOOKBACK_MIN * 60.0:
+            return chk
+        atr = float(R.get("atr_pts") or 0.0)
+        move = self._trigger_bar_move(R)
+        if atr <= 0 or move is None:
+            return chk
+        travelled = move if side == "CALL" else -move
+        if travelled < self.CHASE_ATR_MULT * atr:
+            return chk
+        detail = (f"RANGE market: {side} trigger bar already moved {travelled:.1f} pts (>= {self.CHASE_ATR_MULT:g}x ATR "
+                  f"{atr:.1f}) right after a {last_side} exit - not chasing")
+        return {**chk, "ok": False, "checks": [*chk.get("checks", []), {"name": "no chase", "ok": False, "detail": detail}]}
+
     def try_practice(self, R: dict, now: datetime, oc: dict | None = None, intra_bar: bool = False, bar_elapsed_s: float = 60.0):
         """Practice scalp check on every bar & live tick (fast intra-bar discovery breakouts + post-stop cooldown)."""
         if getattr(self, "shadow_only", False):
@@ -1283,6 +1346,7 @@ class ScalpEngine:
             last_exit_bar=self.practice.last_exit_bar or None,
             oi_lean=oi_ln if oi_ln in ("CALL", "PUT") else None,
         )
+        chk = self._range_chase_guard(chk, R, now)
         self.practice_check = chk
         bar_key = f"{now.date()}:{R.get('bar', '')}"
         st_nm = str(chk.get("strategy") or "")
