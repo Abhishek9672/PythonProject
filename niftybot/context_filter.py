@@ -844,8 +844,10 @@ def settle_live_scalp_close(live_adapter: Any, row: Dict[str, Any], closed_pos: 
         return {**row, "live_exit_pending": True, "error": close_res.get("error")}
     avg_fill = close_res.get("avg_price")
     if avg_fill is not None and float(avg_fill) > 0:
-        lots_c = max(1, int(closed_pos.get("lots") or 1))
+        live_lots_c = int(closed_pos.get("live_lots") or 0)
+        lots_c = max(1, live_lots_c or int(closed_pos.get("lots") or 1))
         qty_c = lots_c * max(1, int(lot_sz))
+        paper_qty_c = max(1, int(closed_pos.get("lots") or 1)) * max(1, int(lot_sz)) if live_lots_c else qty_c
         ent_p = float(closed_pos.get("premium") or avg_fill)
         rt_cost_pts = _cfg.trade_costs("option", ent_p * qty_c, float(avg_fill) * qty_c) / max(1, qty_c)
         real_opt = round(float(avg_fill) - ent_p - rt_cost_pts, 2)
@@ -854,10 +856,12 @@ def settle_live_scalp_close(live_adapter: Any, row: Dict[str, Any], closed_pos: 
         pk_rs = round(max(float(real_rs), float(closed_pos.get("peak_net_rs", real_rs)), pk_opt * qty_c), 0)
         row["option_pts"] = real_opt
         row["rs_lot"] = round(real_opt * lot_sz, 0)
-        row["rs"] = real_rs
+        # Mirrored practice: the paper row keeps its own lots, priced at Angel's real fills (real_opt per unit).
+        row["rs"] = real_rs if paper_qty_c == qty_c else round(real_opt * paper_qty_c, 0)
         row["peak_opt_pts"] = pk_opt
-        row["peak_rs"] = pk_rs
-        row["capture_pct"] = round(max(0.0, min(100.0, real_rs / pk_rs * 100.0)), 1) if pk_rs > 0 and real_rs > 0 else 0.0
+        row["peak_rs"] = pk_rs if paper_qty_c == qty_c else round(max(float(row["rs"]), pk_opt * paper_qty_c), 0)
+        rs_r, pk_r = float(row["rs"]), float(row["peak_rs"])
+        row["capture_pct"] = round(max(0.0, min(100.0, rs_r / pk_r * 100.0)), 1) if pk_r > 0 and rs_r > 0 else 0.0
     return None
 
 

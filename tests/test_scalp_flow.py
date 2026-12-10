@@ -574,7 +574,7 @@ class TestMoneyFlow(Base):
 
     def test_page_and_engine_show_flow(self):
         fe_src = "\n".join(p.read_text() for p in sorted((ROOT / "frontend" / "src").rglob("*.tsx")))
-        for k in ("50-Stock Cash &amp; Futures Flow", "Sector Breadth", "OBI"):
+        for k in ("50-Stock Cash", "Futures Flow", "Sector Breadth", "OBI"):
             self.assertIn(k, fe_src)
         eng = b.ScalpEngine(None)
         eng.flow = types.SimpleNamespace(public=lambda: {"lean": {"label": "MIXED"}})

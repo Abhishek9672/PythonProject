@@ -1,4 +1,5 @@
 import { InfoTip } from "../components/InfoTip";
+import { PageHeader, StatStrip } from "../components/PageHeader";
 import { fmtRs, fmtSgn, pnlCls } from "../gates";
 import type { HealthData, LakehouseData, ScalpState } from "../types";
 
@@ -13,16 +14,15 @@ interface QuantWorkspaceProps {
   scalpAct: (payload: Record<string, unknown>, okMsg?: string) => Promise<void>;
 }
 
-export function QuantWorkspace({
-  D,
-  M,
-  H,
-  lake,
-  reconcile,
-  edgeProven,
-  resumeWatchdog,
-  scalpAct,
-}: QuantWorkspaceProps) {
+const PRACTICE_MODES: Array<{ id: string; label: string; desc: string; tip?: string }> = [
+  { id: "discovery", label: "Discovery", desc: "All 8 setups, 10+ a day", tip: "10-14 paper trades/day testing all 8 setups side-by-side to see what works" },
+  { id: "sniper", label: "Sniper", desc: "High-conviction only" },
+  { id: "model", label: "Model", desc: "ML EV calibrated" },
+  { id: "trend", label: "Trend ⚠", desc: "High-frequency stream", tip: "High-frequency trend stream (−1.65p/tr historical — keep off or use Discovery/Sniper)" },
+  { id: "off", label: "Off", desc: "Paused" },
+];
+
+export function QuantWorkspace({ D, M, H, lake, reconcile, edgeProven, resumeWatchdog, scalpAct }: QuantWorkspaceProps) {
   const inf = H?.latency_ms?.inference || {};
   const t2s = H?.latency_ms?.tick_to_server || {};
   const sse = H?.latency_ms?.sse_delivery || {};
@@ -68,327 +68,337 @@ export function QuantWorkspace({
         : "0 blocked today";
 
   const curPracticeMode = D?.practice ? (D.practice.on ? D.practice.mode || "sniper" : "off") : "sniper";
+  const bias = M?.report?.bias_audit;
+  const maxTableKb = Math.max(1, ...(lake?.tables || []).map((t) => Number(t.size_kb || 0)));
+  const sf = D?.spec_freeze;
+  const curve = Array.isArray(M?.report?.ev_threshold_curve) ? M.report.ev_threshold_curve : [];
+  const maxCurveTr = Math.max(0, ...curve.map((r: any) => Number(r.trades || 0)));
+  const isAnecdotal = maxCurveTr < 50;
+  const sideOff = M?.ok && (M?.tradable_sides?.CALL === false || M?.tradable_sides?.PUT === false);
 
   return (
-    <div className="grid-3">
-      <section className="card">
-        <div className="sec-bar">
-          <div>
-            <div className="sec-title">Walk-Forward &amp; DSR Audit</div>
-            <div className="sec-sub">Purged out-of-sample selection proof</div>
-          </div>
-          <span className={`chip ${edgeProven ? "ok" : "warn"}`}>
-            {edgeProven ? "Edge proven" : "Shadow mode"}
-          </span>
-        </div>
-        <div className="card-body tabular">
-          {D?.spec_freeze && (
-            <div className="pos-box" style={{ marginBottom: 12 }} data-testid="spec-freeze-card">
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                <strong style={{ fontSize: 12.5 }}>
-                  Forward-Test Target ({D.spec_freeze.forward_trades} / {D.spec_freeze.review_min_trades || 50}–{D.spec_freeze.review_target_trades || 100} tr · {D.spec_freeze.days_elapsed}d)
-                </strong>
-                <span className={`chip ${D.spec_freeze.frozen ? "ok" : "warn"}`}>
-                  {D.spec_freeze.frozen
-                    ? `Frozen since ${D.spec_freeze.frozen_date}`
-                    : "Spec modified"}
-                </span>
-              </div>
-              <div className="meter-track" style={{ marginTop: 8 }}>
-                <div
-                  className="meter-fill"
-                  style={{
-                    width: `${Math.max(3, D.spec_freeze.progress_pct)}%`,
-                    background: D.spec_freeze.ready_for_review ? "var(--up)" : "var(--accent)",
-                  }}
-                />
-              </div>
-              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, marginTop: 5 }} className="mut">
-                <span>
-                  {D.spec_freeze.tf || M?.tf || "15m"} · #{D.spec_freeze.spec_id.slice(0, 8)} · {D.spec_freeze.forward_calls}C / {D.spec_freeze.forward_puts}P
-                  {D.spec_freeze.stability_audit?.stable ? ` · 3x Stable (${D.spec_freeze.stability_audit.sel_trades ?? "—"}tr)` : ""}
-                </span>
-                <span>
-                  Capture {D.spec_freeze.forward_capture_pct != null ? `${D.spec_freeze.forward_capture_pct}%` : "—"} · Net {fmtRs(D.spec_freeze.forward_net_rs)}
-                </span>
-              </div>
-              {D.spec_freeze.forward_gate && (
-                <div className="mut" style={{ fontSize: 11, marginTop: 4 }}>
-                  <strong>Go-Live Gate:</strong> {D.spec_freeze.forward_gate.why}
-                </div>
-              )}
-              {D.spec_freeze.forward_breakdown?.by_side && D.spec_freeze.forward_trades > 0 && (
-                <div className="mut" style={{ fontSize: 11, marginTop: 5 }}>
-                  <strong>Forward Review (Side / Regime / Exit):</strong>{" "}
-                  {Object.entries(D.spec_freeze.forward_breakdown.by_side)
-                    .map(([k, v]) => `${k} ${v.trades}tr (${fmtSgn(v.avg_pts, 1)}p)`)
-                    .join(" · ")}
-                  {D.spec_freeze.forward_breakdown.by_exit_reason &&
-                    Object.keys(D.spec_freeze.forward_breakdown.by_exit_reason).length > 0 &&
-                    ` | Exits: ${Object.entries(D.spec_freeze.forward_breakdown.by_exit_reason)
-                      .map(([k, v]) => `${k}:${v.trades}`)
-                      .join(", ")}`}
-                </div>
-              )}
-            </div>
-          )}
+    <div className="nx-shell">
+      <PageHeader
+        title="Quant & audit"
+        status={edgeProven ? "Edge proven" : "Shadow mode · no proven edge yet"}
+        tone={watchdogHalted ? "bad" : edgeProven ? "ok" : "warn"}
+        stats={[
+          {
+            label: "Forward trades",
+            value: sf ? `${sf.forward_trades} / ${sf.review_target_trades || 100}` : "—",
+          },
+          {
+            label: "Deflated Sharpe",
+            value: bias?.dsr_prob ?? "—",
+            cls: bias && Number(bias.dsr_prob) >= 0.95 ? "up" : "warn",
+            tip: "Chance the edge is genuine skill rather than luck across tested setups — needs ≥ 0.95 to unlock live auto-trading.",
+          },
+          {
+            label: "Overfit (PBO)",
+            value: bias?.pbo_pct != null ? `${bias.pbo_pct}%` : "—",
+            cls: bias && Number(bias.pbo_pct) < 25 ? "up" : "warn",
+            tip: "Probability of Backtest Overfitting. Lower (< 25%) is better.",
+          },
+          { label: "Holdout PF", value: M?.report?.holdout?.profit_factor ?? "—" },
+        ]}
+      />
 
-          {M?.ok && (M?.tradable_sides?.CALL === false || M?.tradable_sides?.PUT === false) && (
-            <div className="why-note" style={{ marginBottom: 10, borderColor: "var(--warn)" }} data-testid="quant-side-disabled">
-              <strong className="warn">
+      <div className="dk-grid">
+        <section className="nx-card dk-span-8">
+          <div className="nx-card-hdr">
+            <div className="nx-card-title">Forward test</div>
+            {sf && (
+              <span className={`chip ${sf.frozen ? "ok" : "warn"}`}>
+                {sf.frozen ? `Frozen since ${sf.frozen_date}` : "Spec modified"}
+              </span>
+            )}
+          </div>
+          <div className="nx-card-body dk-stack tabular">
+            {sf && (
+              <div data-testid="spec-freeze-card">
+                <div className="dk-progress-head">
+                  <span className="dk-big">
+                    {sf.forward_trades}
+                    <span className="mut"> / {sf.review_min_trades || 50}–{sf.review_target_trades || 100} trades</span>
+                  </span>
+                  <span className="mut dk-small">{sf.days_elapsed} days · {sf.forward_calls} CALL / {sf.forward_puts} PUT</span>
+                </div>
+                <div className="meter-track" style={{ marginTop: 8 }}>
+                  <div className="meter-fill" style={{ width: `${Math.max(3, sf.progress_pct)}%`, background: sf.ready_for_review ? "var(--up)" : "var(--accent)" }} />
+                </div>
+                <div className="dk-row-between mut dk-small" style={{ marginTop: 6 }}>
+                  <span>
+                    {sf.tf || M?.tf || "15m"} · #{sf.spec_id.slice(0, 8)}
+                    {sf.stability_audit?.stable ? ` · 3x Stable (${sf.stability_audit.sel_trades ?? "—"}tr)` : ""}
+                  </span>
+                  <span>
+                    Capture {sf.forward_capture_pct != null ? `${sf.forward_capture_pct}%` : "—"} · Net{" "}
+                    <strong className={pnlCls(sf.forward_net_rs)}>{fmtRs(sf.forward_net_rs)}</strong>
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {sideOff && (
+              <div className="dk-alert warn" data-testid="quant-side-disabled">
                 {M?.tradable_sides?.CALL === false && M?.tradable_sides?.PUT === false
                   ? "CALL & PUT disabled – no proven edge"
                   : M?.tradable_sides?.CALL === false
                     ? "CALL disabled – no proven edge"
                     : "PUT disabled – no proven edge"}
-              </strong>
-            </div>
-          )}
-          <div className="why-note" style={{ marginBottom: 12 }}>{M?.gate?.why || "Model not trained"}</div>
-          {M?.report?.bias_audit && (
-            <table className="wrap-table">
-              <tbody>
-                <tr>
-                  <td>
-                    Trials Audited{" "}
-                    <InfoTip text="Total setup × threshold combinations + retrain peeks penalized for multiple testing." />
-                  </td>
-                  <td className="r">{M.report.bias_audit.n_trials}</td>
-                </tr>
-                <tr>
-                  <td>
-                    Deflated Sharpe (DSR){" "}
-                    <InfoTip text="Chance the edge is genuine skill rather than luck across tested setups — needs ≥ 0.95 (95%) to unlock live auto-trading." />
-                  </td>
-                  <td className="r" style={{ fontWeight: 700 }}>
-                    {M.report.bias_audit.dsr_prob}{" "}
-                    <span className="mut" style={{ fontSize: 11 }}>(needs 0.95)</span>
-                  </td>
-                </tr>
-                <tr>
-                  <td>
-                    PBO Overfitting{" "}
-                    <InfoTip text="Probability of Backtest Overfitting: how often the best in-sample setup loses out-of-sample. Lower (< 25%) is better." />
-                  </td>
-                  <td className="r">{M.report.bias_audit.pbo_pct}%</td>
-                </tr>
-                <tr>
-                  <td>
-                    Holdout 95% CI{" "}
-                    <InfoTip text="95% range of average option points per trade on untouched holdout days — both numbers must be > 0." />
-                  </td>
-                  <td className="r mono">
-                    [{fmtSgn(M.report.bias_audit.holdout_ci95_pts?.[0], 2)}p, {fmtSgn(M.report.bias_audit.holdout_ci95_pts?.[1], 2)}p]
-                  </td>
-                </tr>
-                <tr>
-                  <td>Holdout Profit Factor</td>
-                  <td className="r">{M.report.holdout?.profit_factor ?? "—"}</td>
-                </tr>
-              </tbody>
-            </table>
-          )}
-
-          {Array.isArray(M?.report?.ev_threshold_curve) && M.report.ev_threshold_curve.length > 0 && (() => {
-            const maxCurveTr = Math.max(0, ...M.report.ev_threshold_curve.map((r: any) => Number(r.trades || 0)));
-            const isAnecdotal = maxCurveTr < 50;
-            return (
-              <div style={{ marginTop: 14 }}>
-                <div className="sec-title" style={{ marginBottom: 6 }}>
-                  EV Threshold Sensitivity (0–2 pts · {isAnecdotal ? `Anecdotal on ${maxCurveTr} trades` : "Unproven until forward trades"})
-                </div>
-                <div className="table-scroll">
-                  <table className="wrap-table">
-                    <thead>
-                      <tr>
-                        <th>EV ≥</th>
-                        <th className="r">Trades (C/P)</th>
-                        <th className="r">Win %</th>
-                        <th className="r">PF</th>
-                        <th className="r">Avg pts</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {M.report.ev_threshold_curve.map((r: any) => (
-                        <tr key={String(r.thr)}>
-                          <td className="mono">{fmtSgn(r.thr, 2)}p</td>
-                          <td className="r">
-                            {r.trades} ({r.calls}C/{r.puts}P)
-                          </td>
-                          <td className="r">{r.win_pct != null ? `${r.win_pct}%` : "—"}</td>
-                          <td className="r">{r.profit_factor != null ? r.profit_factor : "—"}</td>
-                          <td className={`r ${pnlCls(r.avg_pts || 0)}`}>{r.avg_pts != null ? `${fmtSgn(r.avg_pts, 2)}p` : "—"}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-                {isAnecdotal && (
-                  <div className="mut" style={{ fontSize: 11, marginTop: 4 }}>
-                    ⚠ Small sample ({maxCurveTr} trades) — treat EV curve as anecdotal until forward trades accumulate.
-                  </div>
-                )}
-                {M?.report?.put_diagnostics?.note && (
-                  <div className="mut" style={{ fontSize: 11, marginTop: 4 }}>
-                    ⚠ {M.report.put_diagnostics.note}
-                  </div>
-                )}
               </div>
-            );
-          })()}
+            )}
 
-          {D?.context_audit && D.context_audit.trades > 0 && (
-            <div style={{ marginTop: 14 }}>
-              <div className="sec-title" style={{ marginBottom: 6 }}>Context Filter A/B Lift</div>
-              <table className="wrap-table">
-                <tbody>
-                  <tr><td>Approved Trades ({D.context_audit.approved_trades})</td><td className={`r ${pnlCls(D.context_audit.approved_net_rs)}`}>{fmtRs(D.context_audit.approved_net_rs)}</td></tr>
-                  <tr><td>Blocked Trades ({D.context_audit.blocked_trades})</td><td className={`r ${pnlCls(D.context_audit.blocked_net_rs)}`}>{fmtRs(D.context_audit.blocked_net_rs)}</td></tr>
-                  <tr><td>Net Filter Lift</td><td className={`r ${pnlCls(D.context_audit.net_lift_rs)}`} style={{ fontWeight: 700 }}>{fmtRs(D.context_audit.net_lift_rs)}</td></tr>
-                </tbody>
-              </table>
-            </div>
-          )}
+            <dl className="dk-defs">
+              <dt>Go-live gate</dt>
+              <dd>{sf?.forward_gate?.why || M?.gate?.why || "Model not trained"}</dd>
+              {sf?.forward_breakdown?.by_side && sf.forward_trades > 0 && (
+                <>
+                  <dt>By side</dt>
+                  <dd>
+                    {Object.entries(sf.forward_breakdown.by_side)
+                      .map(([k, v]) => `${k} ${v.trades}tr (${fmtSgn(v.avg_pts, 1)}p)`)
+                      .join(" · ")}
+                  </dd>
+                </>
+              )}
+              {sf?.forward_breakdown?.by_exit_reason && Object.keys(sf.forward_breakdown.by_exit_reason).length > 0 && (
+                <>
+                  <dt>Exits</dt>
+                  <dd>
+                    {Object.entries(sf.forward_breakdown.by_exit_reason)
+                      .map(([k, v]) => `${k} ${v.trades}`)
+                      .join(" · ")}
+                  </dd>
+                </>
+              )}
+              {sf?.forward_gate && M?.gate?.why && M.gate.why !== sf.forward_gate.why && (
+                <>
+                  <dt>Model</dt>
+                  <dd>{M.gate.why}</dd>
+                </>
+              )}
+            </dl>
 
-          <div style={{ marginTop: 16 }}>
-            <div className="sec-title" style={{ marginBottom: 6 }}>Practice Stream (Research Only · Multi-Strategy Lab)</div>
-            <div className="seg" style={{ marginBottom: 8, flexWrap: "wrap" }}>
-              {["discovery", "sniper", "model", "trend", "off"].map((pm) => {
-                const active = curPracticeMode === pm;
-                return (
-                  <button
-                    key={pm}
-                    className={active ? "on" : ""}
-                    title={
-                      pm === "discovery"
-                        ? "10-14 paper trades/day testing all 8 setups side-by-side to see what works"
-                        : pm === "trend"
-                        ? "High-frequency trend stream (−1.65p/tr historical — keep off or use Discovery/Sniper)"
-                        : undefined
-                    }
-                    onClick={() => void scalpAct({ action: "practice_mode", mode: pm }, `Practice: ${pm}`)}
-                  >
-                    {pm === "discovery" ? "Discovery (10+/d)" : pm === "trend" ? "Trend ⚠" : pm.charAt(0).toUpperCase() + pm.slice(1)}
-                  </button>
-                );
-              })}
-            </div>
-            <div className="mut" style={{ fontSize: 11.5 }}>
-              {D?.practice?.tested || "Positive-EV calibrated setups with realistic bid/ask/slippage parity (zero capital impact)."}
-            </div>
+            {D?.context_audit && D.context_audit.trades > 0 && (
+              <div>
+                <div className="dk-sub-title">Context Filter A/B Lift</div>
+                <table className="dk-table tabular">
+                  <tbody>
+                    <tr>
+                      <td>Approved Trades ({D.context_audit.approved_trades})</td>
+                      <td className={`r ${pnlCls(D.context_audit.approved_net_rs)}`}>{fmtRs(D.context_audit.approved_net_rs)}</td>
+                    </tr>
+                    <tr>
+                      <td>Blocked Trades ({D.context_audit.blocked_trades})</td>
+                      <td className={`r ${pnlCls(D.context_audit.blocked_net_rs)}`}>{fmtRs(D.context_audit.blocked_net_rs)}</td>
+                    </tr>
+                    <tr className="dk-total">
+                      <td>Net filter lift</td>
+                      <td className={`r ${pnlCls(D.context_audit.net_lift_rs)}`}>{fmtRs(D.context_audit.net_lift_rs)}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
-        </div>
-      </section>
+        </section>
 
-      <section className="card">
-        <div className="sec-bar">
-          <div>
-            <div className="sec-title">DuckDB + Parquet Lakehouse</div>
-            <div className="sec-sub">Analytical columnar store &amp; SQL rollups</div>
+        <section className="nx-card dk-span-4">
+          <div className="nx-card-hdr">
+            <div className="nx-card-title">System health</div>
+            <button
+              type="button"
+              className={`btn ${watchdogHalted ? "warn-btn" : ""}`}
+              onClick={() => void resumeWatchdog()}
+              title={watchdogHalted ? "Watchdog halted after 3 crashes — click to reset and resume" : "Watchdog is healthy (click only to clear restart counter)"}
+            >
+              {watchdogHalted ? "↻ Resume watchdog" : "✓ Healthy"}
+            </button>
           </div>
-          <span className="chip mono">{lake?.engine || "duckdb"}</span>
-        </div>
-        <div className="card-body tabular">
-          <div className="table-scroll">
-            <table>
+          <dl className="dk-kv tabular">
+            <div>
+              <dt>Watchdog</dt>
+              <dd className={watchdogHalted ? "down" : "up"}>{watchdogLabel}</dd>
+            </div>
+            <div>
+              <dt>Scheduler jobs</dt>
+              <dd>{H?.scheduler?.job_count ?? 0} active</dd>
+            </div>
+            <div>
+              <dt>Tick → server</dt>
+              <dd className="mono">{t2s.p50_ms ?? "—"} / {t2s.p99_ms ?? "—"} ms</dd>
+            </div>
+            <div>
+              <dt>Model</dt>
+              <dd className="mono">{inf.p50_ms ?? "—"} / {inf.p99_ms ?? "—"} ms</dd>
+            </div>
+            <div>
+              <dt>Browser stream</dt>
+              <dd className="mono">{sse.p50_ms ?? "—"} / {sse.p99_ms ?? "—"} ms</dd>
+            </div>
+            <div>
+              <dt>Paper vs holdout win %</dt>
+              <dd>{paperVsHoldText}</dd>
+            </div>
+            <div>
+              <dt>Blocked signals</dt>
+              <dd>{blockedText}</dd>
+            </div>
+          </dl>
+          <div className="dk-foot mut">Latency shown as p50 / p99 · FastAPI + DuckDB</div>
+        </section>
+
+        {bias && (
+          <section className="nx-card dk-span-5">
+            <div className="nx-card-hdr">
+              <div className="nx-card-title">Selection-bias audit</div>
+              <InfoTip text="Penalises the edge for every setup and threshold that was tried, so luck is not mistaken for skill." />
+            </div>
+            <StatStrip
+              items={[
+                { label: "Trials audited", value: bias.n_trials, foot: "Multiple-test penalty" },
+                { label: "Deflated Sharpe", value: bias.dsr_prob, cls: Number(bias.dsr_prob) >= 0.95 ? "up" : "warn", foot: "Needs ≥ 0.95" },
+              ]}
+            />
+            <StatStrip
+              items={[
+                { label: "PBO overfitting", value: `${bias.pbo_pct}%`, cls: Number(bias.pbo_pct) < 25 ? "up" : "warn", foot: "Target < 25%" },
+                {
+                  label: "Holdout 95% CI",
+                  value: `[${fmtSgn(bias.holdout_ci95_pts?.[0], 2)}p, ${fmtSgn(bias.holdout_ci95_pts?.[1], 2)}p]`,
+                  foot: `PF ${M?.report?.holdout?.profit_factor ?? "—"} · both ends must be > 0`,
+                },
+              ]}
+            />
+          </section>
+        )}
+
+        {curve.length > 0 && (
+          <section className={`nx-card ${bias ? "dk-span-7" : "dk-span-12"}`}>
+            <div className="nx-card-hdr">
+              <div className="nx-card-title">EV threshold sensitivity</div>
+              <span className="chip warn dk-small">{isAnecdotal ? `Anecdotal on ${maxCurveTr} trades` : "Unproven until forward trades"}</span>
+            </div>
+            <table className="dk-table tabular">
               <thead>
                 <tr>
-                  <th>Parquet Table</th>
-                  <th className="r">Rows</th>
-                  <th className="r">Size KB</th>
+                  <th>EV ≥</th>
+                  <th className="r">Trades (C/P)</th>
+                  <th className="r">Win %</th>
+                  <th className="r">PF</th>
+                  <th className="r">Avg pts</th>
                 </tr>
               </thead>
               <tbody>
-                {(lake?.tables || []).map((t) => (
-                  <tr key={t.name}>
-                    <td className="mono">{t.parquet_file}</td>
-                    <td className="r">{t.rows.toLocaleString("en-IN")}</td>
-                    <td className="r">{t.size_kb}</td>
+                {curve.map((r: any) => (
+                  <tr key={String(r.thr)}>
+                    <td className="mono">{fmtSgn(r.thr, 2)}p</td>
+                    <td className="r">{r.trades} <span className="mut">({r.calls}C/{r.puts}P)</span></td>
+                    <td className="r">{r.win_pct != null ? `${r.win_pct}%` : "—"}</td>
+                    <td className="r">{r.profit_factor != null ? r.profit_factor : "—"}</td>
+                    <td className={`r strong ${pnlCls(r.avg_pts || 0)}`}>{r.avg_pts != null ? `${fmtSgn(r.avg_pts, 2)}p` : "—"}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
-          </div>
-          {(lake?.book_rollup || []).length > 0 && (
-            <div style={{ marginTop: 16 }}>
-              <div className="sec-title" style={{ marginBottom: 8 }}>SQL Book Rollup (Valid Rows)</div>
-              <div className="table-scroll">
-                <table>
-                  <thead>
-                    <tr><th>Book</th><th className="r">Trades</th><th className="r">Win %</th><th className="r">Total ₹</th></tr>
-                  </thead>
-                  <tbody>
-                    {lake?.book_rollup.map((r) => (
-                      <tr key={r.book}>
-                        <td style={{ fontWeight: 600 }}>{r.book}</td>
-                        <td className="r">{r.trades}</td>
-                        <td className="r">{r.win_pct}%</td>
-                        <td className={`r ${pnlCls(r.total_rs)}`} style={{ fontWeight: 700 }}>{fmtRs(r.total_rs)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+            {(isAnecdotal || M?.report?.put_diagnostics?.note) && (
+              <div className="dk-foot mut">
+                {isAnecdotal && `⚠ Small sample (${maxCurveTr} trades) — treat EV curve as anecdotal until forward trades accumulate. `}
+                {M?.report?.put_diagnostics?.note && `⚠ ${M.report.put_diagnostics.note}`}
               </div>
-            </div>
-          )}
-        </div>
-      </section>
+            )}
+          </section>
+        )}
 
-      <section className="card">
-        <div className="sec-bar">
-          <div>
-            <div className="sec-title">Watchdog, Latency &amp; Reconcile</div>
-            <div className="sec-sub">Supervisor status &amp; paper-vs-holdout audit</div>
+        <section className="nx-card dk-span-12">
+          <div className="nx-card-hdr">
+            <div>
+              <div className="nx-card-title">Practice stream</div>
+              <div className="nx-card-sub">Paper-only strategy lab — what the bot tries, and mirrors to Angel when live</div>
+            </div>
           </div>
-          <button
-            className={`btn ${watchdogHalted ? "warn-btn" : ""}`}
-            onClick={() => void resumeWatchdog()}
-            title={watchdogHalted ? "Watchdog halted after 3 crashes — click to reset and resume" : "Watchdog is healthy (click only to clear restart counter)"}
-          >
-            {watchdogHalted ? "↻ Resume Watchdog" : "✓ Watchdog Healthy"}
-          </button>
-        </div>
-        <div className="card-body tabular">
-          <table className="wrap-table">
+          <div className="nx-card-body">
+            <div className="dk-modes" role="radiogroup" aria-label="Practice mode">
+              {PRACTICE_MODES.map((pm) => {
+                const active = curPracticeMode === pm.id;
+                return (
+                  <button
+                    key={pm.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    className={`dk-mode ${active ? "on" : ""}`}
+                    title={pm.tip}
+                    onClick={() => void scalpAct({ action: "practice_mode", mode: pm.id }, `Practice: ${pm.id}`)}
+                  >
+                    <span className="dk-mode-title">{pm.label}</span>
+                    <span className="dk-mode-desc">{pm.desc}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="mut dk-small" style={{ marginTop: 10 }}>
+              {D?.practice?.tested || "Positive-EV calibrated setups with realistic bid/ask/slippage parity (zero capital impact)."}
+            </div>
+          </div>
+        </section>
+
+        <section className="nx-card dk-span-6">
+          <div className="nx-card-hdr">
+            <div className="nx-card-title">Data lake</div>
+            <span className="chip mono dk-small">{lake?.engine || "duckdb"}</span>
+          </div>
+          <table className="dk-table tabular">
             <tbody>
-              <tr>
-                <td>Watchdog Status</td>
-                <td className={`r ${watchdogHalted ? "down" : "up"}`} style={{ fontWeight: 700 }}>
-                  {watchdogLabel}
-                </td>
-              </tr>
-              <tr>
-                <td>Runtime Stack</td>
-                <td className="r mono">FastAPI + DuckDB</td>
-              </tr>
-              <tr>
-                <td>APScheduler Jobs</td>
-                <td className="r">{H?.scheduler?.job_count ?? 0} active</td>
-              </tr>
-              <tr>
-                <td>Tick → Server p50/p99</td>
-                <td className="r mono">{t2s.p50_ms ?? "—"} / {t2s.p99_ms ?? "—"} ms</td>
-              </tr>
-              <tr>
-                <td>Model p50/p99</td>
-                <td className="r mono">{inf.p50_ms ?? "—"} / {inf.p99_ms ?? "—"} ms</td>
-              </tr>
-              <tr>
-                <td>SSE Wire p50/p99</td>
-                <td className="r mono">{sse.p50_ms ?? "—"} / {sse.p99_ms ?? "—"} ms</td>
-              </tr>
-              <tr>
-                <td>Paper vs Holdout Win%</td>
-                <td className="r">{paperVsHoldText}</td>
-              </tr>
-              <tr>
-                <td>Blocked Signals Today</td>
-                <td className="r">{blockedText}</td>
-              </tr>
+              {(lake?.tables || []).map((t) => {
+                const pct = Math.max(4, Math.round((Number(t.size_kb || 0) / maxTableKb) * 100));
+                return (
+                  <tr key={t.name}>
+                    <td className="mono strong">{t.parquet_file}</td>
+                    <td className="r">{t.rows.toLocaleString("en-IN")} rows</td>
+                    <td className="dk-risk-cell">
+                      <span>{t.size_kb} KB</span>
+                      <div className="nx-bar-track">
+                        <div className="nx-bar-fill" style={{ width: `${pct}%` }} />
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
-        </div>
-      </section>
+        </section>
+
+        {(lake?.book_rollup || []).length > 0 && (
+          <section className="nx-card dk-span-6">
+            <div className="nx-card-hdr">
+              <div className="nx-card-title">Results by book</div>
+              <span className="mut dk-small">valid rows only</span>
+            </div>
+            <table className="dk-table tabular">
+              <thead>
+                <tr>
+                  <th>Book</th>
+                  <th className="r">Trades</th>
+                  <th className="r">Win %</th>
+                  <th className="r">Total</th>
+                </tr>
+              </thead>
+              <tbody>
+                {lake?.book_rollup.map((r) => (
+                  <tr key={r.book}>
+                    <td className="strong">{r.book}</td>
+                    <td className="r">{r.trades}</td>
+                    <td className="r">{r.win_pct}%</td>
+                    <td className={`r strong ${pnlCls(r.total_rs)}`}>{fmtRs(r.total_rs)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </section>
+        )}
+      </div>
     </div>
   );
 }

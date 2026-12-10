@@ -336,7 +336,7 @@ export function AngelModeSwitch({
                       fontSize: 11.2,
                       padding: "7px 10px",
                       borderRadius: 8,
-                      border: "1px solid var(--line, #2b3548)",
+                      border: "1px solid var(--border)",
                     }}
                   >
                     <strong>1-Lot Expectancy Learner ({learner.trades_analyzed} tr):</strong>{" "}
@@ -361,7 +361,7 @@ export function AngelModeSwitch({
                       fontSize: 11.5,
                       padding: "8px 10px",
                       borderRadius: 8,
-                      border: `1px solid ${evidence.ok ? "var(--line, #ccc)" : "#d9822b"}`,
+                      border: `1px solid ${evidence.ok ? "var(--border)" : "var(--warn)"}`,
                     }}
                   >
                     <strong>{evidence.ok ? "Forward edge check passed" : "Pilot Advisory (s1-v11 forward test)"}</strong>

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   fetchBars,
@@ -41,6 +42,30 @@ function initialBool(key: string, fallback: boolean): boolean {
   return v === null ? fallback : v === "1";
 }
 
+type NavIcon = "trade" | "options" | "swing" | "quant" | "analytics";
+
+/** 18px stroke icons for the workspace rail (replaces emoji, which render inconsistently and ignore theme colour). */
+function WsIcon({ name }: { name: NavIcon }) {
+  const paths: Record<NavIcon, JSX.Element> = {
+    trade: <path d="M3 17l5-6 4 3 7-9M15 5h4v4" />,
+    options: (
+      <>
+        <path d="M4 7h10M4 12h16M4 17h7" />
+        <circle cx="18" cy="7" r="2" />
+        <circle cx="15" cy="17" r="2" />
+      </>
+    ),
+    swing: <path d="M3 15c3-7 6-7 9 0s6 7 9 0" />,
+    quant: <path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6l7-3zM9 12l2 2 4-4" />,
+    analytics: <path d="M4 20V10M10 20V4M16 20v-7M22 20H2" />,
+  };
+  return (
+    <svg className="ws-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {paths[name]}
+    </svg>
+  );
+}
+
 export function App() {
   const qc = useQueryClient();
   const [tab, setTab] = useState<WorkspaceTab>("trade");
@@ -57,6 +82,26 @@ export function App() {
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     window.setTimeout(() => setToast((cur) => (cur === msg ? "" : cur)), 3400);
+  }, []);
+
+  // Theme change: circular reveal from the pressed control via the View Transitions API (falls back to instant).
+  const switchTheme = useCallback((next: "dark" | "light", origin?: { x: number; y: number }) => {
+    const doc = document as Document & { startViewTransition?: (cb: () => void) => unknown };
+    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    if (!doc.startViewTransition || reduce) {
+      setTheme(next);
+      return;
+    }
+    const root = document.documentElement;
+    const x = origin?.x ?? window.innerWidth - 80;
+    const y = origin?.y ?? 32;
+    root.style.setProperty("--vt-x", `${x}px`);
+    root.style.setProperty("--vt-y", `${y}px`);
+    root.style.setProperty("--vt-r", `${Math.hypot(Math.max(x, window.innerWidth - x), Math.max(y, window.innerHeight - y))}px`);
+    doc.startViewTransition(() => {
+      flushSync(() => setTheme(next));
+      root.setAttribute("data-theme", next);
+    });
   }, []);
 
   useEffect(() => {
@@ -140,6 +185,28 @@ export function App() {
   useTradeAlerts(P, alertsOn, showToast);
 
   const spotPrice = liveTick.price ?? R?.price ?? S?.close ?? null;
+  // Change since today's market open (9:15 open carried on every 1-min bar), not tick-to-tick
+  const dayOpen = useMemo(() => {
+    const b1 = D?.bars_1m;
+    const bl = b1 && b1.length ? b1[b1.length - 1] : null;
+    if (bl?.day_open && bl.day_open > 0) return bl.day_open;
+    const bs = barsQ.data;
+    const last = bs && bs.length ? bs[bs.length - 1] : null;
+    return last?.day_open ?? last?.open ?? null;
+  }, [D?.bars_1m, barsQ.data]);
+  const dayChg = spotPrice != null && dayOpen ? spotPrice - dayOpen : null;
+  const dayChgPct = dayChg != null && dayOpen ? (dayChg / dayOpen) * 100 : null;
+
+  // Brief green/red flash on the hero price whenever a new tick changes it (keyed remount restarts the animation)
+  const prevPxRef = useRef<number | null>(null);
+  const [tick, setTick] = useState<{ dir: "" | "tick-up" | "tick-down"; n: number }>({ dir: "", n: 0 });
+  useEffect(() => {
+    if (spotPrice == null) return;
+    const prev = prevPxRef.current;
+    prevPxRef.current = spotPrice;
+    if (prev == null || Math.abs(spotPrice - prev) < 0.005) return;
+    setTick((t) => ({ dir: spotPrice > prev ? "tick-up" : "tick-down", n: t.n + 1 }));
+  }, [spotPrice]);
   const gates = useMemo(() => evaluateTicketGates(D), [D]);
 
   const armManual = useCallback(
@@ -228,7 +295,7 @@ export function App() {
     const onKey = (ev: KeyboardEvent) => {
       if (shouldIgnoreGlobalShortcut(ev)) return;
       const k = ev.key.toLowerCase();
-      if (k === "t") setTheme((cur) => (cur === "dark" ? "light" : "dark"));
+      if (k === "t") switchTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark");
       if (k === "1") setTab("trade");
       if (k === "2") setTab("options");
       if (k === "3") setTab("swing");
@@ -290,13 +357,14 @@ export function App() {
             <span>N50</span>
           </div>
           <div className="brand-spot-block">
-            <div className="brand-eyebrow">NIFTY 50 · SCALP DESK</div>
+            <div className="brand-eyebrow">Nifty 50 scalp desk</div>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <span className="spot-px mono">{spotPrice ? spotPrice.toFixed(1) : "—"}</span>
-              {liveTick.chg !== 0 && isLiveFresh && (
-                <span className={`spot-chg mono ${pnlCls(liveTick.chg)}`}>
-                  {liveTick.chg > 0 ? "▲ " : "▼ "}
-                  {fmtSgn(liveTick.chg, 2)}
+              <span key={tick.n} className={`spot-px ${tick.dir}`}>{spotPrice ? spotPrice.toFixed(1) : "—"}</span>
+              {dayChg != null && (
+                <span className={`spot-chg mono ${pnlCls(dayChg)}`} title={`Since today's open ${dayOpen?.toFixed(1)}`}>
+                  {dayChg > 0 ? "▲ " : dayChg < 0 ? "▼ " : ""}
+                  {fmtSgn(dayChg, 1)}
+                  {dayChgPct != null && ` (${dayChgPct >= 0 ? "+" : ""}${dayChgPct.toFixed(2)}%)`}
                 </span>
               )}
             </div>
@@ -309,16 +377,16 @@ export function App() {
               <span className={`v ${R?.regime === "UP" ? "up" : R?.regime === "DOWN" ? "down" : ""}`}>{R?.regime || "—"}</span>
             </div>
             <div className="hdr-metric-pill">
-              <span className="k">VWAP Δ</span>
+              <span className="k">vs VWAP</span>
               <span className={`v ${R?.vwap ? pnlCls(R.price - R.vwap) : ""}`}>{R?.vwap ? `${fmtSgn(R.price - R.vwap, 1)}p` : "—"}</span>
             </div>
             <div className="hdr-metric-pill">
-              <span className="k">{activeTf} ATR / Cost</span>
+              <span className="k">{activeTf} ATR / cost</span>
               <span className="v">{R ? `${R.atr_pts}p / ${R.live_cost_pts ?? R.cost_pts}p` : "—"}</span>
             </div>
             {D?.chain?.pcr != null && (
               <div className="hdr-metric-pill">
-                <span className="k">PCR · OI Bias</span>
+                <span className="k">PCR / OI bias</span>
                 <span className={`v ${D.chain.oi_lean === "CALL" ? "up" : D.chain.oi_lean === "PUT" ? "down" : ""}`}>
                   {D.chain.pcr} · {D.chain.oi_lean || "BAL"}
                 </span>
@@ -344,11 +412,11 @@ export function App() {
             <span className="status-beacon" /><span>{statusPillText}</span>
           </span>
           <button className={`btn alert-toggle ${alertsOn ? "on" : ""}`} onClick={toggleAlerts} title="Sound + browser notification alerts on entry, exit, trail arm, and 2-of-3 reversal">
-            {alertsOn ? "🔔 Alerts" : "🔕 Muted"}
+            {alertsOn ? "Alerts on" : "Alerts muted"}
           </button>
           <div className="theme-switch" role="group" aria-label="Color theme">
-            <button className={theme === "light" ? "on" : ""} onClick={() => setTheme("light")} title="Light Mode [T]">☀ Light</button>
-            <button className={theme === "dark" ? "on" : ""} onClick={() => setTheme("dark")} title="Dark Mode [T]">☾ Dark</button>
+            <button className={theme === "light" ? "on" : ""} onClick={(e) => switchTheme("light", { x: e.clientX, y: e.clientY })} title="Light mode [T]">Light</button>
+            <button className={theme === "dark" ? "on" : ""} onClick={(e) => switchTheme("dark", { x: e.clientX, y: e.clientY })} title="Dark mode [T]">Dark</button>
           </div>
         </div>
       </header>
@@ -362,27 +430,27 @@ export function App() {
               onClick={() => setRailCollapsed((c) => !c)}
               title={railCollapsed ? "Expand sidebar" : "Collapse sidebar for wider chart & position panel"}
             >
-              {railCollapsed ? "▶" : "◀ Collapse"}
+              {railCollapsed ? "›" : "‹ Collapse"}
             </button>
             <nav className="ws-nav" aria-label="4 Primary Workspaces">
               <button className={`ws-btn ${tab === "trade" ? "on" : ""}`} onClick={() => setTab("trade")} title="Scalp & Chart [1]">
-                <span>{railCollapsed ? "⚡" : `⚡ Scalp & Chart ${P ? "•" : ""}`}</span>
+                <span><WsIcon name="trade" />{!railCollapsed && <span>{`Scalp & chart${P ? " •" : ""}`}</span>}</span>
                 {!railCollapsed && <span className="ws-hk mono">1</span>}
               </button>
               <button className={`ws-btn ${tab === "options" ? "on" : ""}`} onClick={() => setTab("options")} title="Options & Flow [2]">
-                <span>{railCollapsed ? "⛓" : "⛓ Options & Flow"}</span>
+                <span><WsIcon name="options" />{!railCollapsed && <span>Options & flow</span>}</span>
                 {!railCollapsed && <span className="ws-hk mono">2</span>}
               </button>
               <button className={`ws-btn ${tab === "swing" ? "on" : ""}`} onClick={() => setTab("swing")} title="Swing Portfolio [3]">
-                <span>{railCollapsed ? "◈" : "◈ Swing Portfolio"}</span>
+                <span><WsIcon name="swing" />{!railCollapsed && <span>Swing portfolio</span>}</span>
                 {!railCollapsed && <span className="ws-hk mono">3</span>}
               </button>
               <button className={`ws-btn ${tab === "quant" ? "on" : ""}`} onClick={() => setTab("quant")} title="Quant & Audit [4]">
-                <span>{railCollapsed ? "🛡" : "🛡 Quant & Audit"}</span>
+                <span><WsIcon name="quant" />{!railCollapsed && <span>Quant & audit</span>}</span>
                 {!railCollapsed && <span className="ws-hk mono">4</span>}
               </button>
               <button className={`ws-btn ${tab === "analytics" ? "on" : ""}`} onClick={() => setTab("analytics")} title="Analytics & Performance [5]">
-                <span>{railCollapsed ? "📊" : "📊 Analytics & PnL"}</span>
+                <span><WsIcon name="analytics" />{!railCollapsed && <span>Analytics & P&L</span>}</span>
                 {!railCollapsed && <span className="ws-hk mono">5</span>}
               </button>
             </nav>
@@ -412,7 +480,7 @@ export function App() {
           )}
         </aside>
 
-        <main className="nordic-stage">
+        <main className="nordic-stage tab-enter" key={tab}>
           <RiskStrip port={port} sharedEq={sharedEq} cap={cap} />
 
           {degradedReasons.length > 0 && D?.open && (

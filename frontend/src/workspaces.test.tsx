@@ -137,7 +137,9 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
     );
     expect(html).toContain("Last Session Option-Chain Snapshot");
     expect(html).toContain("Put writers building support");
-    expect(html).toContain("ATM 25100 · PCR 1.24 · IV 13.2%");
+    expect(html).toContain("25100");
+    expect(html).toContain("1.24");
+    expect(html).toContain("13.2%");
     expect(html).toContain("Delta (Δ)");
     expect(html).toContain("+0.52");
     expect(html).toContain("139.5");

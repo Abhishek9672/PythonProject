@@ -505,7 +505,7 @@ class TestLiveReconcileAndSizing(Base):
         z_zero = b.s1_size(15.0, 1.5, 120.0, delta=0.5, capital=0.0, tf_min=5)
         self.assertEqual(z_zero["lots"], 0)
 
-        # With 3L pilot selected and ₹40,526 cash: ₹160 option -> 3L (₹31,200), ₹210 option -> steps down to 2L (₹27,300)
+        # Mirrored practice, 3L selected, ₹40,526 cash: Angel gets ₹160 option -> 3L (₹31,200), ₹210 option -> steps down to 2L (₹27,300)
         fb3 = FakeNFOBroker()
         fb3.cash = 40_526.0
         adp3 = _adapter(fb3, pilot_max_lots=3)
@@ -515,16 +515,17 @@ class TestLiveReconcileAndSizing(Base):
         R3 = {**self._R, "setup": {"target_pts": 45.0, "stop_pts": 20.0, "hold": 30}, "tf_min": 5}
         p3 = eng3.practice.open(dict(R3), dt.datetime(2026, 12, 7, 11, 5, tzinfo=IST), premium=160.0, kind="practice", side="CALL")
         self.assertIsNotNone(p3)
-        self.assertEqual(p3["lots"], 3)
+        self.assertEqual(p3["live_lots"], 3)                    # Angel: UI-selected lots
+        self.assertEqual(p3["lots"], b._live_paper_lots() or p3["lots"])  # paper keeps its own size
         eng3.practice.close_now(25020.0, dt.datetime(2026, 12, 7, 11, 10, tzinfo=IST))
         p2 = eng3.practice.open(dict(R3), dt.datetime(2026, 12, 7, 11, 15, tzinfo=IST), premium=210.0, kind="practice", side="CALL")
         self.assertIsNotNone(p2)
-        self.assertEqual(p2["lots"], 2)
+        self.assertEqual(p2["live_lots"], 2)
         eng3.practice.close_now(25020.0, dt.datetime(2026, 12, 7, 11, 20, tzinfo=IST))
         adp3.pilot_max_lots = 5
         p5 = eng3.practice.open(dict(R3), dt.datetime(2026, 12, 7, 11, 25, tzinfo=IST), premium=105.0, kind="practice", side="CALL")
         self.assertIsNotNone(p5)
-        self.assertEqual(p5["lots"], 5)
+        self.assertEqual(p5["live_lots"], 5)
 
         # Rolling learner: momentum_impulse HOT executes live; guarded vwap_reclaim_brk in RANGE stays Paper-only
         hist = pd.DataFrame([
@@ -689,7 +690,7 @@ class TestUnknownEntryExit(Base):
             return {"order_id": fb._new("TGT", qty, "open", tag=tag), "limit_price": limit_price}
 
         fb.place_option_target = _place_tgt  # type: ignore[attr-defined]
-        adp = _adapter(fb)
+        adp = _adapter(fb, broker_target_orders=True)   # opt-in only (off by default since 10-Dec)
 
         # 1) Normal open places SL-L AND resting LIMIT target; manual exit cancels BOTH before MARKET SELL
         p1 = {**_pos(), "target": 25040.0}

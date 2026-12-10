@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { PageHeader } from "../components/PageHeader";
 import type {
   AnalyticsBucket,
   AnalyticsDailyPoint,
@@ -241,6 +242,35 @@ function ExecutionFlowDiagram({
   );
 }
 
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** "12-07 14:35" -> "7 Dec" */
+function dayLabel(ts: string): string {
+  const m = Number(ts.slice(0, 2));
+  const d = Number(ts.slice(3, 5));
+  return m >= 1 && m <= 12 && d > 0 ? `${d} ${MONTHS[m - 1]}` : ts.slice(0, 5);
+}
+
+/** Round axis step: 1, 2, 2.5 or 5 x 10^n, aiming for about `target` intervals. */
+function niceStep(span: number, target: number): number {
+  const raw = Math.max(1, span) / Math.max(1, target);
+  const p = 10 ** Math.floor(Math.log10(raw));
+  const m = raw / p;
+  return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p;
+}
+
+function fmtAxisRs(v: number): string {
+  if (v === 0) return "₹0";
+  const a = Math.abs(v);
+  const body = a >= 100000 ? `${(a / 100000).toFixed(a % 100000 === 0 ? 0 : 1)}L` : a >= 1000 ? `${(a / 1000).toFixed(a % 1000 === 0 ? 0 : 1)}k` : `${a}`;
+  return `${v < 0 ? "−" : "+"}₹${body}`;
+}
+
+/**
+ * Equity curve + underwater (drawdown-from-peak) strip sharing one x-axis.
+ * The curve starts at ₹0 before the first trade; only the latest value and the peak are marked,
+ * every trade is inspectable on hover.
+ */
 function EquityAreaChart({
   points,
   accent,
@@ -253,114 +283,122 @@ function EquityAreaChart({
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [hoverPctX, setHoverPctX] = useState<number>(50);
 
-  const W = 860;
-  const H = 282;
-  const PAD = { l: 74, r: 22, t: 22, b: 36 };
+  const W = 880;
+  const H = 346;
+  const PAD = { l: 58, r: 86, t: 18 };
+  const EQ_H = 196; // equity panel height
+  const GAP = 32;
+  const DD_H = 62; // underwater panel height
+  const eqTop = PAD.t;
+  const eqBot = eqTop + EQ_H;
+  const ddTop = eqBot + GAP;
+  const ddBot = ddTop + DD_H;
   const plotW = W - PAD.l - PAD.r;
-  const plotH = H - PAD.t - PAD.b;
 
-  const { minY, maxY, peakEq, maxDd } = useMemo(() => {
-    let mn = 0;
-    let mx = 0;
-    let pk = 0;
-    let dd = 0;
-    for (const p of points) {
-      if (p.cum_rs < mn) mn = p.cum_rs;
-      if (p.cum_rs > mx) mx = p.cum_rs;
-      if (p.cum_rs > pk) pk = p.cum_rs;
-      if (p.drawdown_rs > dd) dd = p.drawdown_rs;
-    }
-    const span = Math.max(1000, mx - mn);
-    const pad = span * 0.14;
-    return { minY: mn - pad, maxY: mx + pad, peakEq: pk, maxDd: dd };
+  // Series with an origin at ₹0 so the first trade shows as a move, not a starting level
+  const series = useMemo(() => [0, ...points.map((p) => p.cum_rs)], [points]);
+  const ddSeries = useMemo(() => [0, ...points.map((p) => -Math.max(0, p.drawdown_rs))], [points]);
+
+  const stats = useMemo(() => {
+    let peak = 0;
+    let peakAt = 0;
+    let maxDd = 0;
+    series.forEach((v, i) => {
+      if (v > peak) {
+        peak = v;
+        peakAt = i;
+      }
+    });
+    for (const p of points) maxDd = Math.max(maxDd, p.drawdown_rs);
+    const net = series[series.length - 1] ?? 0;
+    const lo = Math.min(0, ...series);
+    const hi = Math.max(0, ...series);
+    const step = niceStep(Math.max(1000, hi - lo), 3);
+    const yLo = Math.floor(lo / step) * step;
+    const yHi = Math.ceil(hi / step) * step;
+    const ddStep = niceStep(Math.max(500, maxDd), 2);
+    const ddLo = -Math.max(ddStep, Math.ceil(maxDd / ddStep) * ddStep);
+    return { peak, peakAt, maxDd, net, step, yLo, yHi: Math.max(yHi, step), ddStep, ddLo };
+  }, [series, points]);
+
+  const n = series.length;
+  const toX = (i: number) => (n <= 1 ? PAD.l + plotW / 2 : PAD.l + (i / (n - 1)) * plotW);
+  const toY = (v: number) => eqTop + (1 - (v - stats.yLo) / Math.max(1, stats.yHi - stats.yLo)) * EQ_H;
+  const toDdY = (v: number) => ddTop + (v / Math.min(-1, stats.ddLo)) * DD_H;
+  const zeroY = toY(0);
+  const zeroPct = Math.max(0, Math.min(100, ((zeroY - eqTop) / EQ_H) * 100));
+
+  const yTicks = useMemo(() => {
+    const out: number[] = [];
+    for (let v = stats.yHi; v >= stats.yLo - 1e-6; v -= stats.step) out.push(Math.round(v));
+    return out;
+  }, [stats]);
+
+  // Day markers: one label where the trading day changes
+  const dayTicks = useMemo(() => {
+    const out: { i: number; label: string }[] = [];
+    let prev = "";
+    points.forEach((p, k) => {
+      const d = p.ts.slice(0, 5);
+      if (d !== prev) {
+        out.push({ i: k + 1, label: dayLabel(p.ts) });
+        prev = d;
+      }
+    });
+    return out;
   }, [points]);
 
-  const toX = (i: number) =>
-    points.length <= 1 ? PAD.l + plotW / 2 : PAD.l + (i / (points.length - 1)) * plotW;
-  const toY = (v: number) => PAD.t + (1 - (v - minY) / Math.max(1, maxY - minY)) * plotH;
-
-  const zeroY = toY(0);
-  const zeroPct = Math.max(0, Math.min(100, ((zeroY - PAD.t) / Math.max(1, plotH)) * 100));
-  const hoverPt = hoverIdx !== null && points[hoverIdx] ? points[hoverIdx] : null;
-
-  // Non-overlapping Y-axis ticks (always keep 0, drop anything within 24px of an existing tick)
-  const yTicks = useMemo(() => {
-    const candidates = [0, maxY, minY, maxY * 0.5, minY * 0.5];
-    const kept: number[] = [];
-    for (const v of candidates) {
-      const y = toY(v);
-      if (y < PAD.t - 2 || y > H - PAD.b + 2) continue;
-      if (kept.some((k) => Math.abs(toY(k) - y) < 26)) continue;
-      kept.push(v);
-    }
-    return kept.sort((a, b) => b - a);
-  }, [minY, maxY]);
-
-  // Evenly spaced X-axis labels
-  const xTicks = useMemo(() => {
-    if (points.length === 0) return [];
-    if (points.length === 1) return [0];
-    const idxs = new Set<number>([
-      0,
-      Math.round((points.length - 1) * 0.25),
-      Math.round((points.length - 1) * 0.5),
-      Math.round((points.length - 1) * 0.75),
-      points.length - 1,
-    ]);
-    return Array.from(idxs).sort((a, b) => a - b);
-  }, [points.length]);
-
   const lineD = useMemo(
-    () => points.map((p, i) => `${i === 0 ? "M" : "L"}${toX(i).toFixed(1)},${toY(p.cum_rs).toFixed(1)}`).join(" "),
-    [points, minY, maxY],
+    () => series.map((v, i) => `${i === 0 ? "M" : "L"}${toX(i).toFixed(1)},${toY(v).toFixed(1)}`).join(" "),
+    [series, stats],
   );
-  const areaD = useMemo(() => {
-    if (!points.length) return "";
-    const firstX = toX(0).toFixed(1);
-    const lastX = toX(points.length - 1).toFixed(1);
-    return `${lineD} L${lastX},${zeroY.toFixed(1)} L${firstX},${zeroY.toFixed(1)} Z`;
-  }, [lineD, points.length, zeroY]);
+  const areaD = `${lineD} L${toX(n - 1).toFixed(1)},${zeroY.toFixed(1)} L${toX(0).toFixed(1)},${zeroY.toFixed(1)} Z`;
+  const ddLineD = ddSeries.map((v, i) => `${i === 0 ? "M" : "L"}${toX(i).toFixed(1)},${toDdY(v).toFixed(1)}`).join(" ");
+  const ddAreaD = `${ddLineD} L${toX(n - 1).toFixed(1)},${ddTop} L${toX(0).toFixed(1)},${ddTop} Z`;
+
+  const hoverPt = hoverIdx !== null && points[hoverIdx] ? points[hoverIdx] : null;
+  const hx = hoverIdx !== null ? toX(hoverIdx + 1) : 0;
+  const netCls = stats.net > 0 ? "pos" : stats.net < 0 ? "neg" : "";
+  const lastY = toY(stats.net);
+  const lastLbl = fmtRs(stats.net);
+  const lblW = lastLbl.length * 7.2 + 14;
 
   return (
     <div className="an-card an-eq-card an-fade-up" style={{ animationDelay: "120ms" }}>
-      <div className="an-card-hdr">
+      <div className="an-eq-head">
         <div>
-          <div className="an-card-title">{modeLabel} — Cumulative Equity &amp; Drawdown Curve</div>
-          <div className="an-card-sub">
-            Emerald zone above ₹0 · Rose drawdown zone below ₹0 · Hover anywhere to inspect each scalp
-          </div>
+          <div className="an-card-title">Equity curve</div>
+          <div className="an-card-sub">{modeLabel} · cumulative P&amp;L after each closed trade</div>
         </div>
         {points.length > 0 && (
-          <div className="an-curve-stats tabular">
-            <div className="an-cstat">
-              <span>Trades</span>
-              <strong>{points.length}</strong>
+          <div className="an-eq-figures tabular">
+            <div className="an-eq-net">
+              <strong className={netCls}>{fmtRs(stats.net)}</strong>
+              <span>net over {points.length} trade{points.length === 1 ? "" : "s"}</span>
             </div>
-            <div className="an-cstat">
-              <span>Peak Equity</span>
-              <strong className="pos">{fmtRs(peakEq)}</strong>
-            </div>
-            <div className="an-cstat">
-              <span>Max DD</span>
-              <strong className={maxDd > 0 ? "neg" : ""}>{maxDd > 0 ? `-${fmtPlainRs(maxDd)}` : "₹0"}</strong>
-            </div>
-            <div className="an-cstat">
-              <span>Latest</span>
-              <strong className={points[points.length - 1].cum_rs >= 0 ? "pos" : "neg"}>
-                {fmtRs(points[points.length - 1].cum_rs)}
-              </strong>
-            </div>
+            <dl className="an-eq-meta">
+              <div>
+                <dt>Peak</dt>
+                <dd className={stats.peak > 0 ? "pos" : ""}>{fmtRs(stats.peak)}</dd>
+              </div>
+              <div>
+                <dt>Max drawdown</dt>
+                <dd className={stats.maxDd > 0 ? "neg" : ""}>{stats.maxDd > 0 ? `−${fmtPlainRs(stats.maxDd)}` : "₹0"}</dd>
+              </div>
+            </dl>
           </div>
         )}
       </div>
 
       {points.length === 0 ? (
-        <div className="an-empty">No closed trades recorded in {modeLabel} for this window yet.</div>
+        <div className="an-empty">No closed trades in {modeLabel} for this period yet.</div>
       ) : (
         <div className="an-svg-wrap">
           <svg
             viewBox={`0 0 ${W} ${H}`}
-            className="an-svg"
+            className="an-svg an-eq-svg"
+            role="img"
+            aria-label={`Equity curve: net ${fmtRs(stats.net)}, peak ${fmtRs(stats.peak)}, max drawdown ${fmtPlainRs(stats.maxDd)}`}
             onMouseLeave={() => setHoverIdx(null)}
             onMouseMove={(e) => {
               const rect = e.currentTarget.getBoundingClientRect();
@@ -368,148 +406,124 @@ function EquityAreaChart({
               setHoverPctX(Math.max(18, Math.min(82, pct)));
               const rx = (pct / 100) * W;
               const rel = Math.max(0, Math.min(1, (rx - PAD.l) / Math.max(1, plotW)));
-              setHoverIdx(Math.round(rel * (points.length - 1)));
+              const si = Math.round(rel * (n - 1));
+              setHoverIdx(si >= 1 ? si - 1 : null);
             }}
           >
             <defs>
-              <linearGradient id="anEqDualFill" x1="0" y1={PAD.t} x2="0" y2={H - PAD.b} gradientUnits="userSpaceOnUse">
-                <stop offset="0%" stopColor="#10b981" stopOpacity="0.34" />
-                <stop offset={`${zeroPct.toFixed(2)}%`} stopColor="#10b981" stopOpacity="0.04" />
-                <stop offset={`${zeroPct.toFixed(2)}%`} stopColor="#f43f5e" stopOpacity="0.05" />
-                <stop offset="100%" stopColor="#f43f5e" stopOpacity="0.30" />
+              <linearGradient id="anEqFill" x1="0" y1={eqTop} x2="0" y2={eqBot} gradientUnits="userSpaceOnUse">
+                <stop offset="0%" style={{ stopColor: "var(--up)", stopOpacity: 0.22 }} />
+                <stop offset={`${zeroPct.toFixed(2)}%`} style={{ stopColor: "var(--up)", stopOpacity: 0.02 }} />
+                <stop offset={`${zeroPct.toFixed(2)}%`} style={{ stopColor: "var(--down)", stopOpacity: 0.02 }} />
+                <stop offset="100%" style={{ stopColor: "var(--down)", stopOpacity: 0.2 }} />
               </linearGradient>
-              <linearGradient id="anEqDualStroke" x1="0" y1={PAD.t} x2="0" y2={H - PAD.b} gradientUnits="userSpaceOnUse">
-                <stop offset="0%" stopColor="#10b981" />
-                <stop offset={`${zeroPct.toFixed(2)}%`} stopColor="#10b981" />
-                <stop offset={`${zeroPct.toFixed(2)}%`} stopColor="#f43f5e" />
-                <stop offset="100%" stopColor="#f43f5e" />
+              <linearGradient id="anEqStroke" x1="0" y1={eqTop} x2="0" y2={eqBot} gradientUnits="userSpaceOnUse">
+                <stop offset={`${zeroPct.toFixed(2)}%`} style={{ stopColor: "var(--up)" }} />
+                <stop offset={`${zeroPct.toFixed(2)}%`} style={{ stopColor: "var(--down)" }} />
+              </linearGradient>
+              <linearGradient id="anDdFill" x1="0" y1={ddTop} x2="0" y2={ddBot} gradientUnits="userSpaceOnUse">
+                <stop offset="0%" style={{ stopColor: "var(--down)", stopOpacity: 0.08 }} />
+                <stop offset="100%" style={{ stopColor: "var(--down)", stopOpacity: 0.32 }} />
               </linearGradient>
             </defs>
 
-            {/* Subtle vertical gridlines & X-axis labels */}
-            {xTicks.map((ti) => (
-              <g key={`x-${ti}`}>
-                <line
-                  x1={toX(ti)}
-                  x2={toX(ti)}
-                  y1={PAD.t}
-                  y2={H - PAD.b}
-                  stroke="var(--border)"
-                  strokeDasharray="2 4"
-                  opacity="0.55"
-                />
-                <text
-                  x={toX(ti)}
-                  y={H - 10}
-                  textAnchor={ti === 0 ? "start" : ti === points.length - 1 ? "end" : "middle"}
-                  fontSize="10"
-                  fontWeight="600"
-                  fill="var(--muted)"
-                >
-                  #{points[ti].idx} ({points[ti].ts.slice(0, 5)})
-                </text>
-              </g>
-            ))}
-
-            {/* Clean non-overlapping horizontal gridlines */}
-            {yTicks.map((gv, gi) => (
-              <g key={`y-${gi}`}>
+            {/* Equity grid: round values, zero as a solid baseline */}
+            {yTicks.map((gv) => (
+              <g key={`y-${gv}`}>
                 <line
                   x1={PAD.l}
                   x2={W - PAD.r}
                   y1={toY(gv)}
                   y2={toY(gv)}
                   stroke={gv === 0 ? "var(--border-hi)" : "var(--border)"}
-                  strokeWidth={gv === 0 ? 1.3 : 1}
-                  strokeDasharray={gv === 0 ? "5 4" : "2 4"}
+                  strokeDasharray={gv === 0 ? undefined : "1 5"}
+                  strokeLinecap="round"
                 />
-                <text
-                  x={PAD.l - 10}
-                  y={toY(gv) + 3.5}
-                  textAnchor="end"
-                  fontSize="10.5"
-                  fontWeight={gv === 0 ? "800" : "600"}
-                  fill={gv === 0 ? "var(--ink)" : "var(--muted)"}
-                >
-                  {fmtRs(gv)}
+                <text x={PAD.l - 10} y={toY(gv) + 4} textAnchor="end" className={`an-eq-axis ${gv === 0 ? "zero" : ""}`}>
+                  {fmtAxisRs(gv)}
                 </text>
               </g>
             ))}
 
-            {/* Peak Equity High-Water-Mark line */}
-            {peakEq > 0 && (
-              <line
-                x1={PAD.l}
-                x2={W - PAD.r}
-                y1={toY(peakEq)}
-                y2={toY(peakEq)}
-                stroke="#10b981"
-                strokeWidth="1"
-                strokeDasharray="3 5"
-                opacity="0.45"
-              />
+            {/* Peak high-water mark */}
+            {stats.peak > 0 && (
+              <g className="an-eq-peak">
+                <line x1={toX(stats.peakAt)} x2={W - PAD.r} y1={toY(stats.peak)} y2={toY(stats.peak)} />
+                <circle cx={toX(stats.peakAt)} cy={toY(stats.peak)} r="3.5" />
+                <text x={toX(stats.peakAt)} y={toY(stats.peak) - 9} textAnchor="middle">
+                  Peak
+                </text>
+              </g>
             )}
 
-            <path d={areaD} fill="url(#anEqDualFill)" className="an-fade-area" />
+            <path d={areaD} fill="url(#anEqFill)" className="an-fade-area" />
             <path
               key={modeLabel + points.length}
               d={lineD}
               fill="none"
-              stroke="url(#anEqDualStroke)"
-              strokeWidth="2.8"
+              stroke="url(#anEqStroke)"
+              strokeWidth="2.25"
               strokeLinecap="round"
               strokeLinejoin="round"
               className="an-draw-line"
             />
 
-            {points.length <= 45 &&
-              points.map((pt, i) => (
-                <circle
-                  key={pt.idx}
-                  cx={toX(i)}
-                  cy={toY(pt.cum_rs)}
-                  r={hoverIdx === i ? 5.5 : 3.2}
-                  fill={pt.rs >= 0 ? "var(--up)" : "var(--down)"}
-                  stroke="var(--bg-1)"
-                  strokeWidth="1.5"
-                  style={{ transition: "r 120ms ease" }}
-                />
-              ))}
+            {/* Latest value, labelled at the end of the line */}
+            <circle cx={toX(n - 1)} cy={lastY} r="4" className={`an-eq-last-dot ${netCls}`} />
+            <g transform={`translate(${toX(n - 1) + 10}, ${lastY - 11})`}>
+              <rect width={lblW} height="22" rx="6" className={`an-eq-last-pill ${netCls}`} />
+              <text x={lblW / 2} y="15" textAnchor="middle" className="an-eq-last-txt">
+                {lastLbl}
+              </text>
+            </g>
+
+            {/* Underwater strip: how far below the running peak equity has been */}
+            <text x={PAD.l - 10} y={ddTop + 4} textAnchor="end" className="an-eq-axis">
+              ₹0
+            </text>
+            <text x={PAD.l - 10} y={ddBot + 3} textAnchor="end" className="an-eq-axis">
+              {fmtAxisRs(stats.ddLo)}
+            </text>
+            <line x1={PAD.l} x2={W - PAD.r} y1={ddTop} y2={ddTop} stroke="var(--border-hi)" />
+            <line x1={PAD.l} x2={W - PAD.r} y1={ddBot} y2={ddBot} stroke="var(--border)" strokeDasharray="1 5" strokeLinecap="round" />
+            <path d={ddAreaD} fill="url(#anDdFill)" className="an-fade-area" />
+            <path d={ddLineD} fill="none" stroke="var(--down)" strokeWidth="1.4" strokeLinejoin="round" opacity="0.85" />
+            <text x={W - PAD.r + 10} y={ddTop + DD_H / 2 + 4} className="an-eq-strip-lbl">
+              Drawdown
+            </text>
+
+            {/* Day markers on the shared x-axis */}
+            {dayTicks.map((t) => (
+              <g key={`d-${t.i}`}>
+                <line x1={toX(t.i)} x2={toX(t.i)} y1={eqTop} y2={ddBot} stroke="var(--border)" strokeDasharray="1 5" strokeLinecap="round" />
+                <text x={toX(t.i)} y={ddBot + 20} textAnchor="middle" className="an-eq-axis day">
+                  {t.label}
+                </text>
+              </g>
+            ))}
 
             {hoverPt && hoverIdx !== null && (
-              <>
-                <line
-                  x1={toX(hoverIdx)}
-                  x2={toX(hoverIdx)}
-                  y1={PAD.t}
-                  y2={H - PAD.b}
-                  stroke={accent}
-                  strokeWidth="1.3"
-                  strokeDasharray="3 3"
-                />
-                <circle
-                  cx={toX(hoverIdx)}
-                  cy={toY(hoverPt.cum_rs)}
-                  r="6"
-                  fill={accent}
-                  stroke="var(--bg-1)"
-                  strokeWidth="2"
-                />
-              </>
+              <g className="an-eq-hover">
+                <line x1={hx} x2={hx} y1={eqTop} y2={ddBot} stroke={accent} />
+                <circle cx={hx} cy={toY(hoverPt.cum_rs)} r="5" fill={accent} stroke="var(--bg-1)" strokeWidth="2" />
+                {hoverPt.drawdown_rs > 0 && (
+                  <circle cx={hx} cy={toDdY(-hoverPt.drawdown_rs)} r="3.5" fill="var(--down)" stroke="var(--bg-1)" strokeWidth="1.5" />
+                )}
+              </g>
             )}
           </svg>
 
           {hoverPt && (
             <div className="an-float-tip tabular" style={{ left: `${hoverPctX}%` }}>
               <div className="an-tip-head">
-                <span className="an-tip-idx">Trade #{hoverPt.idx} · {hoverPt.ts}</span>
+                <span className="an-tip-idx">Trade {hoverPt.idx} · {hoverPt.ts}</span>
                 <span className={`an-side-pill ${hoverPt.side === "CALL" ? "call" : "put"}`}>
-                  {hoverPt.side === "CALL" ? "▲ CALL" : "▼ PUT"} × {hoverPt.lots}L
+                  {hoverPt.side === "CALL" ? "▲ Call" : "▼ Put"} × {hoverPt.lots}L
                 </span>
               </div>
               <div className="an-tip-grid">
                 <div><span>Strategy</span><strong>{hoverPt.strategy}</strong></div>
-                <div><span>Regime / Exit</span><strong>{hoverPt.regime} · {hoverPt.reason}</strong></div>
+                <div><span>Regime / exit</span><strong>{hoverPt.regime} · {hoverPt.reason}</strong></div>
                 <div>
                   <span>Trade P&amp;L</span>
                   <strong className={hoverPt.rs >= 0 ? "pos" : "neg"}>
@@ -517,17 +531,17 @@ function EquityAreaChart({
                   </strong>
                 </div>
                 <div>
-                  <span>Peak / Capture</span>
+                  <span>Peak / capture</span>
                   <strong>{fmtPlainRs(hoverPt.peak_rs)} · {hoverPt.capture_pct.toFixed(0)}%</strong>
                 </div>
                 <div>
-                  <span>Cumulative Equity</span>
+                  <span>Equity after trade</span>
                   <strong className={hoverPt.cum_rs >= 0 ? "pos" : "neg"}>{fmtRs(hoverPt.cum_rs)}</strong>
                 </div>
                 <div>
-                  <span>Drawdown from Peak</span>
+                  <span>Below peak</span>
                   <strong className={hoverPt.drawdown_rs > 0 ? "neg" : ""}>
-                    {hoverPt.drawdown_rs > 0 ? `-${fmtPlainRs(hoverPt.drawdown_rs)}` : "₹0 (At Peak)"}
+                    {hoverPt.drawdown_rs > 0 ? `−${fmtPlainRs(hoverPt.drawdown_rs)}` : "At peak"}
                   </strong>
                 </div>
               </div>
@@ -601,56 +615,37 @@ export function AnalyticsWorkspace({ data, loading, days, onDaysChange, defaultM
   }, [modeView?.recent_trades, sideFilter]);
 
   return (
-    <div className="an-wrap">
-      {/* Top Bar with Mode Dropdown & Period Selector */}
-      <div className="an-top an-fade-up">
-        <div>
-          <div className="an-title-row">
-            <h2 className="an-h2">Performance &amp; Execution Analytics</h2>
-            <span className={`an-mode-chip ${selectedMode}`}>
-              {selectedMode === "real" ? "⚡ REAL BROKER LEDGER" : "🧪 UNIFIED PAPER & HIT-AND-TRY"}
-            </span>
-          </div>
-          <div className="an-sub">
-            Viewing {modeLabel} ({bucket.trades} tr · {fmtRs(bucket.net_rs)}) ·{" "}
-            {selectedMode === "real" ? "Paper" : "Real"} has {otherBucket.trades} tr ({fmtRs(otherBucket.net_rs)})
-          </div>
-        </div>
-
-        <div className="an-controls">
-          <label className="an-select-wrap" htmlFor="an-mode-select">
-            <span className="an-select-lbl">Mode</span>
-            <select
-              id="an-mode-select"
-              className="an-select"
-              value={selectedMode}
-              onChange={(e) => setSelectedMode(e.target.value as "real" | "paper")}
-            >
-              <option value="paper">🧪 Paper Mode (Hit &amp; Try + Signals)</option>
-              <option value="real">⚡ Real Market (Angel One)</option>
-            </select>
-          </label>
-
-          <div className="an-period" role="group" aria-label="Analytics Timeframe">
-            {[
-              { d: 1, lbl: "Today" },
-              { d: 7, lbl: "7D" },
-              { d: 30, lbl: "30D" },
-              { d: 0, lbl: "All" },
-            ].map((opt) => (
-              <button
-                key={opt.d}
-                type="button"
-                className={`an-pill-btn ${days === opt.d ? "on" : ""}`}
-                onClick={() => onDaysChange(opt.d)}
-              >
-                {opt.lbl}
+    <div className="nx-shell">
+      <PageHeader
+        title="Analytics & P&L"
+        status={`${selectedMode === "real" ? "Real broker ledger" : "Paper ledger"} · ${bucket.trades} trades · ${selectedMode === "real" ? "Paper" : "Real"} has ${otherBucket.trades} tr (${fmtRs(otherBucket.net_rs)})${loading ? " · syncing…" : ""}`}
+        tone={selectedMode === "real" ? "bad" : "ok"}
+        stats={[{ label: "Net P&L", value: fmtRs(bucket.net_rs), cls: bucket.net_rs > 0 ? "up" : bucket.net_rs < 0 ? "down" : "" }]}
+        right={
+          <>
+            <div className="nx-filter-bar" role="group" aria-label="Execution Mode">
+              <button type="button" className={`nx-filter-pill ${selectedMode === "paper" ? "on" : ""}`} onClick={() => setSelectedMode("paper")}>
+                Paper
               </button>
-            ))}
-          </div>
-          {loading && <span className="an-sync-tag">Syncing…</span>}
-        </div>
-      </div>
+              <button type="button" className={`nx-filter-pill ${selectedMode === "real" ? "on" : ""}`} onClick={() => setSelectedMode("real")}>
+                Real (Angel One)
+              </button>
+            </div>
+            <div className="nx-filter-bar" role="group" aria-label="Analytics Timeframe">
+              {[
+                { d: 1, lbl: "Today" },
+                { d: 7, lbl: "7D" },
+                { d: 30, lbl: "30D" },
+                { d: 0, lbl: "All" },
+              ].map((opt) => (
+                <button key={opt.d} type="button" className={`nx-filter-pill ${days === opt.d ? "on" : ""}`} onClick={() => onDaysChange(opt.d)}>
+                  {opt.lbl}
+                </button>
+              ))}
+            </div>
+          </>
+        }
+      />
 
       {/* 6 Rich Number KPI Cards */}
       <div className="an-kpi-grid">
@@ -679,16 +674,16 @@ export function AnalyticsWorkspace({ data, loading, days, onDaysChange, defaultM
           </div>
         </div>
 
-        <div className="an-hero-card an-fade-up" style={{ animationDelay: "40ms", ["--an-accent" as string]: "#3b82f6" }}>
+        <div className="an-hero-card an-fade-up" style={{ animationDelay: "40ms", ["--an-accent" as string]: "var(--cat-3)" }}>
           <div className="an-hero-top">
             <div>
               <div className="an-hero-title">
-                <span className="an-dot" style={{ background: "#3b82f6" }} />
+                <span className="an-dot" style={{ background: "var(--cat-3)" }} />
                 Win Rate &amp; Accuracy
               </div>
               <div className="an-hero-sub">Avg Opt Move: {bucket.avg_opt_pts >= 0 ? "+" : ""}{bucket.avg_opt_pts.toFixed(2)} pts</div>
             </div>
-            <WinRing pct={bucket.win_rate} color="#3b82f6" />
+            <WinRing pct={bucket.win_rate} color="var(--cat-3)" />
           </div>
           <div className="an-hero-pnl tabular">
             <span className="pos">{bucket.wins}W</span>
@@ -701,11 +696,11 @@ export function AnalyticsWorkspace({ data, loading, days, onDaysChange, defaultM
           </div>
         </div>
 
-        <div className="an-hero-card an-fade-up" style={{ animationDelay: "80ms", ["--an-accent" as string]: "#f59e0b" }}>
+        <div className="an-hero-card an-fade-up" style={{ animationDelay: "80ms", ["--an-accent" as string]: "var(--cat-2)" }}>
           <div className="an-hero-top">
             <div>
               <div className="an-hero-title">
-                <span className="an-dot" style={{ background: "#f59e0b" }} />
+                <span className="an-dot" style={{ background: "var(--cat-2)" }} />
                 Trade Expectancy &amp; PF
               </div>
               <div className="an-hero-sub">Net edge per executed scalp</div>
@@ -721,11 +716,11 @@ export function AnalyticsWorkspace({ data, loading, days, onDaysChange, defaultM
           </div>
         </div>
 
-        <div className="an-hero-card an-fade-up" style={{ animationDelay: "120ms", ["--an-accent" as string]: "#06b6d4" }}>
+        <div className="an-hero-card an-fade-up" style={{ animationDelay: "120ms", ["--an-accent" as string]: "var(--cat-1)" }}>
           <div className="an-hero-top">
             <div>
               <div className="an-hero-title">
-                <span className="an-dot" style={{ background: "#06b6d4" }} />
+                <span className="an-dot" style={{ background: "var(--cat-1)" }} />
                 Peak Profit Capture
               </div>
               <div className="an-hero-sub">Trail &amp; Target efficiency</div>
@@ -744,11 +739,11 @@ export function AnalyticsWorkspace({ data, loading, days, onDaysChange, defaultM
           </div>
         </div>
 
-        <div className="an-hero-card an-fade-up" style={{ animationDelay: "160ms", ["--an-accent" as string]: "#ec4899" }}>
+        <div className="an-hero-card an-fade-up" style={{ animationDelay: "160ms", ["--an-accent" as string]: "var(--cat-4)" }}>
           <div className="an-hero-top">
             <div>
               <div className="an-hero-title">
-                <span className="an-dot" style={{ background: "#ec4899" }} />
+                <span className="an-dot" style={{ background: "var(--cat-4)" }} />
                 Drawdown &amp; Extremes
               </div>
               <div className="an-hero-sub">Peak-to-valley risk control</div>
@@ -764,11 +759,11 @@ export function AnalyticsWorkspace({ data, loading, days, onDaysChange, defaultM
           </div>
         </div>
 
-        <div className="an-hero-card an-fade-up" style={{ animationDelay: "200ms", ["--an-accent" as string]: "#8b5cf6" }}>
+        <div className="an-hero-card an-fade-up" style={{ animationDelay: "200ms", ["--an-accent" as string]: "var(--cat-5)" }}>
           <div className="an-hero-top">
             <div>
               <div className="an-hero-title">
-                <span className="an-dot" style={{ background: "#8b5cf6" }} />
+                <span className="an-dot" style={{ background: "var(--cat-5)" }} />
                 CALL vs PUT Edge
               </div>
               <div className="an-hero-sub">Directional side profitability</div>
@@ -1024,12 +1019,12 @@ export function AnalyticsWorkspace({ data, loading, days, onDaysChange, defaultM
               <div className="an-card-title">{selectedMode === "real" ? "Real Broker Trade Tape" : "Paper & Hit-and-Try Trade Tape"}</div>
               <div className="an-card-sub">Hover any row for exact In/Out time, Peak ₹ &amp; Capture %</div>
             </div>
-            <div className="an-period">
+            <div className="nx-filter-bar">
               {(["ALL", "CALL", "PUT"] as const).map((f) => (
                 <button
                   key={f}
                   type="button"
-                  className={`an-pill-btn sm ${sideFilter === f ? "on" : ""}`}
+                  className={`nx-filter-pill ${sideFilter === f ? "on" : ""}`}
                   onClick={() => setSideFilter(f)}
                 >
                   {f}

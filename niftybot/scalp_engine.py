@@ -45,6 +45,7 @@ from .governance import (
 from .history5m import HIST1_DIR, hist5_merge
 from .live_scalp import anchor_reconciled_spot, evaluate_live_playbook_learning
 from .logs import log
+from .ma_filter import MA_FILTER, ma_filter_check
 from .optionchain import oc_last_recorded, oc_premium_at
 from .portfolio_risk import RISK_BUDGET, portfolio_exposure, portfolio_risk_check
 from .scalp import (
@@ -162,11 +163,13 @@ def s1_size(stop_pts: float, cost: float, premium: float | None, delta: float = 
             by_risk = 1
     by_prem = int(cap * A["premium_pct"] / 100 * dd_mult // (prem * lot))
     # 1-lot Angel One real pilot floor on funded ₹25k-₹1L accounts: allow 1 lot when premium <= 55% of cash
-    # (leaving >=45% cash cushion) and 1-lot stop risk <= min(3.2% of cash, hard position loss cap).
+    # (leaving >=45% cash cushion) and 1-lot stop risk <= the hard per-position rupee loss cap
+    # (no % of cash limit - removed 10-Dec on request; the hard ₹ stop still exits the position at that loss).
     if capital is not None and cap >= 25_000.0 and risk_lot > 0:
         if by_prem == 0 and (prem * lot) <= (cap * 0.55 * dd_mult):
             by_prem = 1
-        if by_risk == 0 and risk_lot <= min(cap * 0.032, float(PROD_SCALP_CONFIG["max_position_loss_rs"])) * dd_mult:
+        hard_cap_key = "tf5m_max_position_loss_rs" if int(tf_min) >= 5 else "max_position_loss_rs"
+        if by_risk == 0 and risk_lot <= float(PROD_SCALP_CONFIG[hard_cap_key]) * dd_mult:
             by_risk = 1
     lots = max(0, min(by_risk, by_prem))
     why = "" if lots else ("stop too wide for the risk limit" if by_risk < 1 else "premium too high for the account")
@@ -351,25 +354,41 @@ class ScalpPaper:
             live_k = False
             live_skip_note = live_block
             live_block = None
+        # Mirrored practice: the paper book keeps its own size (e.g. 5L) and Angel takes the SAME trade with the lots
+        # selected in the UI (only capped by what Angel cash can pay for) - no separate risk sizing for the live leg.
+        mirror_prac = bool(live_k and kind == "practice")
         live_cap_rs = self.live_adapter.live_capital() if live_k else None
         z = s1_size(st["stop_pts"], R["cost_pts"], premium, delta=delta, drawdown_pct=drawdown_pct,
-                    tf_min=int(R.get("tf_min") or 1), capital=live_cap_rs)
-        if live_block or (live_k and self.live_adapter.cap_lots(z["lots"]) <= 0):
+                    tf_min=int(R.get("tf_min") or 1), capital=None if mirror_prac else live_cap_rs)
+        if live_block or (live_k and not mirror_prac and self.live_adapter.cap_lots(z["lots"]) <= 0):
             z = {**z, "lots": 0, "skip": live_block or z["skip"] or "live broker funds unavailable"}
         if not z["lots"]:
             self.last_skip = {"time": now.strftime("%H:%M"), "side": side, "kind": kind, "why": z["skip"],
                               "risk_1lot": round((delta * st["stop_pts"] + R["cost_pts"]) * s1_account()["lot"], 0)}
             return None
 
-        paper_std_lots = _live_paper_lots() if not live_k else 0
-        lots = self.live_adapter.cap_lots(z["lots"]) if live_k else (paper_std_lots if paper_std_lots > 0 else z["lots"])
+        paper_std_lots = _live_paper_lots() if (not live_k or mirror_prac) else 0
+        lots = self.live_adapter.cap_lots(z["lots"]) if (live_k and not mirror_prac) else (paper_std_lots if paper_std_lots > 0 else z["lots"])
         # When user arms multi-lot pilot (e.g. 5L) on a ₹25k-₹5L account, allow up to `pilot_max_lots`
         # whenever actual Angel cash covers `premium * lot * lots <= 92%` of cash (leaving >=8% cushion).
-        if live_k and self.live_adapter.pilot_max_lots > lots and live_cap_rs is not None and 25_000.0 <= live_cap_rs < 500_000.0:
+        if live_k and not mirror_prac and self.live_adapter.pilot_max_lots > lots and live_cap_rs is not None and 25_000.0 <= live_cap_rs < 500_000.0:
             lot_sz_live = s1_account()["lot"]
             affordable = int((live_cap_rs * 0.92) // max(1.0, float(z["premium"]) * lot_sz_live))
             if affordable > lots:
                 lots = self.live_adapter.cap_lots(affordable)
+        live_lots_mirror = 0
+        if mirror_prac:
+            lot_sz_m = s1_account()["lot"]
+            one_lot_rs = max(1.0, float(z["premium"]) * lot_sz_m)
+            affordable_m = int(((live_cap_rs or 0.0) * 0.92) // one_lot_rs)
+            live_lots_mirror = max(0, min(int(self.live_adapter.pilot_max_lots), affordable_m))
+            if live_lots_mirror <= 0:
+                live_k = False
+                live_skip_note = (f"Angel cash Rs {float(live_cap_rs or 0.0):,.0f} cannot pay for 1 lot "
+                                  f"(premium Rs {one_lot_rs:,.0f}) - paper only")
+            elif live_lots_mirror < int(self.live_adapter.pilot_max_lots):
+                log.warning("[LIVE] Angel cash covers only %d of the %d selected lots - sending %d",
+                            live_lots_mirror, int(self.live_adapter.pilot_max_lots), live_lots_mirror)
         prem_used = z["premium"]
         used_rs = round(prem_used * s1_account()["lot"] * lots, 0)
         risk_rs = round((delta * abs(st["stop_pts"]) + R["cost_pts"]) * s1_account()["lot"] * lots, 0)
@@ -451,6 +470,8 @@ class ScalpPaper:
                     "peak_net_rs": -round(R["cost_pts"] * s1_account()["lot"] * lots, 0),
                     "trailed": False, "rupee_trailed": False, "auto_partial_done": False,
                     "live_skipped_reason": live_skip_note, **fill_meta}
+        if live_k and live_lots_mirror > 0:
+            self.pos["live_lots"] = int(live_lots_mirror)
         log.info(
             "SCALP_ENTRY_DIAG side=%s kind=%s regime=%s d_vwap_atr=%+.2f entry_iv=%s iv_chg=%s vix_jump_30m=%s put_iv_jump_30m=%s trigger=%s",
             side, kind, R.get("regime"), vwap_dist_atr, self.pos["entry_iv"], self.pos["entry_iv_chg"],
@@ -570,7 +591,15 @@ class ScalpPaper:
             if self.live_adapter and P.get("live_opened"):
                 for prow in rows_p:
                     if hasattr(self.live_adapter, "on_partial_close"):
-                        self.live_adapter.on_partial_close(P, int(prow.get("lots") or 0))
+                        if P.get("live_lots"):
+                            # Mirrored practice: Angel books the same 50% of ITS OWN lots (1 lot -> nothing to book)
+                            lv_now = int(P["live_lots"])
+                            booked_lv = lv_now // 2
+                            if booked_lv > 0:
+                                self.live_adapter.on_partial_close(P, booked_lv)
+                                P["live_lots"] = max(1, lv_now - booked_lv)
+                        else:
+                            self.live_adapter.on_partial_close(P, int(prow.get("lots") or 0))
             with self._io_lock:
                 from . import config as _c
 
@@ -1215,6 +1244,7 @@ class ScalpEngine:
                             prac_def_1 = None
                             with self.lock:
                                 if S1_PRACTICE["on"]:
+                                    self._ma_frame = d_tf
                                     self.try_practice(R, now, self.chain.last if self.chain is not None else None)
                                     prac_def_1 = getattr(self, "_deferred_prac_open", None)
                                     self._deferred_prac_open = None
@@ -1236,6 +1266,7 @@ class ScalpEngine:
                         bar_el_s = (now - bar_boundary.to_pydatetime()).total_seconds() if tf_m > 1 else 60.0
                         prac_def_2 = None
                         with self.lock:
+                            self._ma_frame = d_l_tf
                             self.try_practice(self.live_R, now, self.chain.last if self.chain is not None else None,
                                               intra_bar=True, bar_elapsed_s=bar_el_s)
                             prac_def_2 = getattr(self, "_deferred_prac_open", None)
@@ -1323,6 +1354,24 @@ class ScalpEngine:
                   f"{atr:.1f}) right after a {last_side} exit - not chasing")
         return {**chk, "ok": False, "checks": [*chk.get("checks", []), {"name": "no chase", "ok": False, "detail": detail}]}
 
+    def _ma_trend_guard(self, chk: dict) -> dict:
+        """MA 4/9/20/50 stack + price-vs-MA-average filter (niftybot/ma_filter.py) on the trigger-timeframe bars.
+        Observe-only while the Angel real-money mirror is attached, unless MA_FILTER['enforce_with_live_mirror']."""
+        if not MA_FILTER.get("enabled") or not chk.get("ok") or chk.get("side") not in ("CALL", "PUT"):
+            return chk
+        if not hasattr(self, "_ma_frame"):
+            return chk  # called outside the bar loop (no candles handed over) - nothing to judge
+        fr = self._ma_frame
+        closes = fr["Close"] if fr is not None and len(fr) and "Close" in fr.columns else None
+        res = ma_filter_check(closes, chk["side"])
+        ad = self.practice.live_adapter
+        mirrored = ad is not None and bool(getattr(ad, "mirror_practice", False))
+        if res["ok"] or (mirrored and not MA_FILTER.get("enforce_with_live_mirror")):
+            detail = res["detail"] if res["ok"] else f"would block ({res['detail']}) - not enforced while Angel mirror is on"
+            return {**chk, "ma_filter": res, "checks": [*chk.get("checks", []), {"name": "MA trend", "ok": True, "detail": detail}]}
+        return {**chk, "ok": False, "ma_filter": res,
+                "checks": [*chk.get("checks", []), {"name": "MA trend", "ok": False, "detail": res["detail"]}]}
+
     def try_practice(self, R: dict, now: datetime, oc: dict | None = None, intra_bar: bool = False, bar_elapsed_s: float = 60.0):
         """Practice scalp check on every bar & live tick (fast intra-bar discovery breakouts + post-stop cooldown)."""
         if getattr(self, "shadow_only", False):
@@ -1347,6 +1396,7 @@ class ScalpEngine:
             oi_lean=oi_ln if oi_ln in ("CALL", "PUT") else None,
         )
         chk = self._range_chase_guard(chk, R, now)
+        chk = self._ma_trend_guard(chk)
         self.practice_check = chk
         bar_key = f"{now.date()}:{R.get('bar', '')}"
         st_nm = str(chk.get("strategy") or "")
@@ -1377,8 +1427,7 @@ class ScalpEngine:
                     adj_score=chk.get("adj_score"), flow_confirmed=bool(fl and fl != "MIXED"),
                 )
                 chk["live_learning"] = {k: v for k, v in learn.items() if k != "summary"}
-                if PROD_SCALP_CONFIG.get("enable_live_playbook_filter", False) and not learn["ok"]:
-                    R_open = {**R_open, "_live_skip_by_learner": True, "_live_skip_reason": learn["reason"]}
+                # Not applied: every paper trade is mirrored to Angel 1:1 (10-Dec). The learner verdict is still shown.
             defer_lv = self.practice.live_adapter is not None and self.lock.locked()
             opened_pr = self.practice.open(R_open, now, prem, kind="practice", side=chk["side"], chain_pub=oc_pub, defer_side_effects=defer_lv)
             if opened_pr:

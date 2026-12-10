@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
@@ -28,6 +29,11 @@ def redact(text: str) -> str:
         v = os.getenv(k)
         if v and len(v) >= 4:
             text = text.replace(v, "***")
+    # ANGEL_APPS="Name=API_KEY@ip,ip;..." - mask every per-app API key too
+    for part in re.split(r"[;=@,\s]+", os.getenv("ANGEL_APPS") or ""):
+        if len(part) >= 6 and not re.fullmatch(r"[0-9.]+", part) and "=" not in part:
+            if any(c.isdigit() for c in part) and any(c.isalpha() for c in part):
+                text = text.replace(part, "***")
     return text
 
 

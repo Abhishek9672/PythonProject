@@ -1,4 +1,5 @@
 import { InfoTip } from "../components/InfoTip";
+import { PageHeader, StatStrip } from "../components/PageHeader";
 import { fmtSgn, isNoEdgeProbability, type GateCheckResult } from "../gates";
 import type { OptionChainLadderRow, ScalpState } from "../types";
 
@@ -8,6 +9,37 @@ interface OptionsWorkspaceProps {
   gates: GateCheckResult;
   pos30Act: (payload: Record<string, unknown>) => Promise<void>;
 }
+
+function ProbRing({ pct, color }: { pct: number; color: string }) {
+  const r = 24;
+  const c = 2 * Math.PI * r;
+  const clamped = Math.max(0, Math.min(100, pct));
+  const offset = c * (1 - clamped / 100);
+  return (
+    <svg width="62" height="62" viewBox="0 0 62 62" aria-hidden="true" style={{ flexShrink: 0 }}>
+      <circle cx="31" cy="31" r={r} fill="none" stroke="var(--border-hi)" strokeWidth="5" />
+      <circle
+        cx="31"
+        cy="31"
+        r={r}
+        fill="none"
+        stroke={color}
+        strokeWidth="5"
+        strokeLinecap="round"
+        strokeDasharray={c}
+        strokeDashoffset={offset}
+        transform="rotate(-90 31 31)"
+        style={{ transition: "stroke-dashoffset 500ms cubic-bezier(.22,1,.36,1)" }}
+      />
+      <text x="31" y="35" textAnchor="middle" fontSize="13" fontWeight="800" fill="var(--ink)">
+        {Math.round(clamped)}%
+      </text>
+    </svg>
+  );
+}
+
+const kfmt = (v: number) => `${Math.round(v / 1000).toLocaleString("en-IN")}k`;
+const dk = (v: number) => (v ? `${v >= 0 ? "+" : "−"}${Math.abs(Math.round(v / 1000))}k` : "0k");
 
 export function OptionsWorkspace({ D, S, gates, pos30Act }: OptionsWorkspaceProps) {
   const bestSide = (D?.live || D?.signal)?.best || "CALL";
@@ -23,112 +55,138 @@ export function OptionsWorkspace({ D, S, gates, pos30Act }: OptionsWorkspaceProp
         ? "Call writers building resistance (Bearish OI)"
         : "Balanced near-ATM OI build-up";
 
+  const ladder = (ch?.ladder || []) as OptionChainLadderRow[];
+  const maxOi = Math.max(1, ...ladder.flatMap((r) => [Number(r.ce_oi || 0), Number(r.pe_oi || 0)]));
+
+  const absCallChg = Math.max(0, callOiChg);
+  const absPutChg = Math.max(0, putOiChg);
+  const chgSum = absCallChg + absPutChg;
+  const putSharePct = chgSum > 0 ? Math.round((absPutChg / chgSum) * 100) : 50;
+
+  const adv = Number(D?.flow?.adv ?? 0);
+  const dec = Number(D?.flow?.dec ?? 0);
+  const breadthTotal = adv + dec;
+  const advPct = breadthTotal > 0 ? Math.round((adv / breadthTotal) * 100) : 50;
+
+  const optProb = S?.option ? Math.round(Number(S.option.prob || 0) * 100) : 0;
+  const optNoEdge = S?.option ? isNoEdgeProbability(optProb, 3) : true;
+  const optRingColor = optNoEdge ? "var(--warn)" : S?.option?.lean === "PUT" ? "var(--down)" : "var(--up)";
+
+  const maxPain = ch?.max_pain ?? ch?.atm;
+  const status = isSnapshot
+    ? `Last Session Option-Chain Snapshot${ch?.date ? ` · ${ch.date} ${ch.time || "15:29"}` : ""}`
+    : "Live NSE chain";
+
   return (
-    <div className="grid-2">
-      <section className="card">
-        <div className="sec-bar">
-          <div>
-            <div className="sec-title">
-              {isSnapshot ? "Last Session Option-Chain Snapshot" : "NSE Option Chain & Greeks"}
-            </div>
-            <div className="sec-sub">
-              {isSnapshot && ch?.date
-                ? `Recorded close ${ch.date} ${ch.time || "15:29"} · Next-session planning levels`
-                : "Live depth of market, OI walls, Max Pain & ATM Greeks"}
+    <div className="nx-shell">
+      <PageHeader
+        title="Options & flow"
+        status={`${status}${ch?.expiry ? ` · expiry ${ch.expiry}` : ""}`}
+        tone={isSnapshot ? "warn" : "ok"}
+        stats={[
+          { label: "ATM", value: ch?.atm ?? "—" },
+          { label: "PCR", value: ch?.pcr ?? "—" },
+          { label: "ATM IV", value: ch?.atm_iv != null ? `${ch.atm_iv}%` : "—" },
+          {
+            label: "Max pain",
+            value: maxPain ?? "—",
+            tip: "Max Pain is the strike where option buyers lose the most at expiry.",
+          },
+          { label: "Straddle", value: ch?.straddle ? `₹${Number(ch.straddle).toFixed(0)}` : "—", tip: "ATM CE + PE combined premium." },
+          {
+            label: "Call / put wall",
+            value: (
+              <>
+                <span className="down">{ch?.call_wall ?? "—"}</span>
+                <span className="dk-sep">/</span>
+                <span className="up">{ch?.put_wall ?? "—"}</span>
+              </>
+            ),
+          },
+        ]}
+      />
+
+      <div className="dk-grid">
+        {/* Option chain ladder: the page's centrepiece */}
+        <section className="nx-card dk-span-8">
+          <div className="nx-card-hdr">
+            <div className="nx-card-title">Option chain</div>
+            <div className="dk-legend">
+              <span><i className="dk-key ce" /> Call OI</span>
+              <span><i className="dk-key pe" /> Put OI</span>
+              <span className="mut">Δ = 5-min OI change</span>
             </div>
           </div>
-          <span className={`chip tabular ${isSnapshot ? "warn" : "ok"}`}>
-            ATM {ch?.atm ?? "—"} · PCR {ch?.pcr ?? "—"} · IV {ch?.atm_iv ?? "—"}%
-          </span>
-        </div>
-        <div className="card-body tabular">
-          {ch && (
-            <div className="live-pos-grid" style={{ marginBottom: 12 }}>
-              <div className="stat-tile">
-                <div className="mut" style={{ fontSize: 11 }}>
-                  Max Pain / Straddle{" "}
-                  <InfoTip text="Max Pain is the strike where option buyers lose the most at expiry; Straddle is ATM CE + PE combined premium." />
-                </div>
-                <div style={{ fontWeight: 800, fontSize: 14 }}>
-                  {ch.max_pain ?? ch.atm ?? "—"} · {ch.straddle ? `₹${Number(ch.straddle).toFixed(0)}` : "—"}
-                </div>
-              </div>
-              <div className="stat-tile">
-                <div className="mut" style={{ fontSize: 11 }}>Call Wall / Put Wall</div>
-                <div style={{ fontWeight: 800, fontSize: 14 }}>
-                  <span className="down">{ch.call_wall ?? "—"}</span> / <span className="up">{ch.put_wall ?? "—"}</span>
-                </div>
-              </div>
-              <div className="stat-tile">
-                <div className="mut" style={{ fontSize: 11 }}>Near Call ΔOI</div>
-                <div style={{ fontWeight: 800, fontSize: 14 }}>
-                  {callOiChg ? `${fmtSgn(callOiChg / 1000, 0)}k` : "0k"}
-                </div>
-              </div>
-              <div className="stat-tile">
-                <div className="mut" style={{ fontSize: 11 }}>Near Put ΔOI</div>
-                <div style={{ fontWeight: 800, fontSize: 14 }}>
-                  {putOiChg ? `${fmtSgn(putOiChg / 1000, 0)}k` : "0k"}
-                </div>
-              </div>
-            </div>
-          )}
 
           {ch && (
-            <div className="why-note" style={{ marginBottom: 12 }}>
-              <strong style={{ color: "var(--ink)" }}>OI Build-Up Read (5s Sync):</strong>{" "}
-              {ch.oi_pulse || oiBias}
-              {ch.expiry ? ` · Expiry ${ch.expiry}` : ""}
+            <div className="dk-oi-read">
+              <div className="dk-oi-read-top">
+                <span>{ch.oi_pulse || oiBias}</span>
+                <span className="mut tabular">
+                  ΔOI put {putSharePct}% · call {100 - putSharePct}%
+                </span>
+              </div>
+              <div className="nx-split-track" aria-hidden="true">
+                <div className="nx-split-left" style={{ width: `${putSharePct}%` }} />
+                <div className="nx-split-right" style={{ width: `${100 - putSharePct}%` }} />
+              </div>
+              <div className="dk-oi-read-foot tabular">
+                <span>
+                  Near call ΔOI <strong className={callOiChg > 0 ? "down" : "up"}>{dk(callOiChg)}</strong>
+                </span>
+                <span>
+                  Near put ΔOI <strong className={putOiChg > 0 ? "up" : "down"}>{dk(putOiChg)}</strong>
+                </span>
+              </div>
             </div>
           )}
 
-          {greeks && (
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8, marginBottom: 14 }}>
-              {[
-                ["Delta (Δ)", greeks.signed_delta],
-                ["Gamma (Γ)", greeks.gamma],
-                ["Theta/hr (Θ)", greeks.theta_hr],
-                ["Vega (ν)", greeks.vega],
-              ].map(([k, v]) => (
-                <div key={String(k)} className="stat-tile">
-                  <div className="mut" style={{ fontSize: 11 }}>{k}</div>
-                  <div style={{ fontWeight: 800, fontSize: 14, marginTop: 2 }}>{String(v ?? "—")}</div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {ch?.ladder?.length ? (
+          {ladder.length ? (
             <div className="table-scroll tall">
-              <table>
+              <table className="dk-ladder tabular">
                 <thead>
                   <tr>
-                    <th className="r">CE OI</th>
-                    <th className="r">CE 5m Δ</th>
-                    <th className="r">CE ₹</th>
-                    <th>Strike</th>
-                    <th className="r">PE ₹</th>
-                    <th className="r">PE 5m Δ</th>
-                    <th className="r">PE OI</th>
+                    <th className="r">Call OI</th>
+                    <th className="r">Δ</th>
+                    <th className="r">Call ₹</th>
+                    <th className="c">Strike</th>
+                    <th className="r">Put ₹</th>
+                    <th className="r">Δ</th>
+                    <th>Put OI</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {(ch.ladder as OptionChainLadderRow[]).map((r) => {
+                  {ladder.map((r) => {
                     const c5 = Number(r.ce_oi_5m ?? r.ce_doi ?? 0);
                     const p5 = Number(r.pe_oi_5m ?? r.pe_doi ?? 0);
-                    const fk = (v: number) => `${v >= 0 ? "+" : ""}${Math.round(v / 1000)}k`;
+                    const cePct = Math.min(100, Math.round((Number(r.ce_oi || 0) / maxOi) * 100));
+                    const pePct = Math.min(100, Math.round((Number(r.pe_oi || 0) / maxOi) * 100));
+                    const isAtm = r.strike === ch?.atm;
+                    const tags = [
+                      r.strike === ch?.call_wall ? { t: "Call wall", c: "down" } : null,
+                      r.strike === ch?.put_wall ? { t: "Put wall", c: "up" } : null,
+                      r.strike === maxPain && !isAtm ? { t: "Max pain", c: "warn" } : null,
+                    ].filter(Boolean) as Array<{ t: string; c: string }>;
                     return (
-                      <tr
-                        key={r.strike}
-                        style={r.strike === ch?.atm ? { background: "var(--accent-dim)", fontWeight: 750 } : undefined}
-                      >
-                        <td className="r">{Math.round((r.ce_oi || 0) / 1000)}k</td>
-                        <td className={`r mono ${c5 > 0 ? "down" : c5 < 0 ? "up" : "mut"}`}>{c5 ? fk(c5) : "0k"}</td>
-                        <td className="r up" style={{ fontWeight: 650 }}>{r.ce_ltp ? r.ce_ltp.toFixed(1) : "—"}</td>
-                        <td className="mono">{r.strike}</td>
-                        <td className="r down" style={{ fontWeight: 650 }}>{r.pe_ltp ? r.pe_ltp.toFixed(1) : "—"}</td>
-                        <td className={`r mono ${p5 > 0 ? "up" : p5 < 0 ? "down" : "mut"}`}>{p5 ? fk(p5) : "0k"}</td>
-                        <td className="r">{Math.round((r.pe_oi || 0) / 1000)}k</td>
+                      <tr key={r.strike} className={isAtm ? "is-atm" : ""}>
+                        <td className="dk-oi ce">
+                          <span className="dk-oi-bar" style={{ width: `${cePct * 0.72}%` }} />
+                          <span className="dk-oi-txt">{kfmt(Number(r.ce_oi || 0))}</span>
+                        </td>
+                        <td className={`r ${c5 > 0 ? "down" : c5 < 0 ? "up" : "mut"}`}>{dk(c5)}</td>
+                        <td className="r strong">{r.ce_ltp ? r.ce_ltp.toFixed(1) : "—"}</td>
+                        <td className="c">
+                          <span className={`dk-strike ${isAtm ? "atm" : ""}`}>{r.strike}</span>
+                          {tags.map((tg) => (
+                            <span key={tg.t} className={`dk-tag ${tg.c}`}>{tg.t}</span>
+                          ))}
+                        </td>
+                        <td className="r strong">{r.pe_ltp ? r.pe_ltp.toFixed(1) : "—"}</td>
+                        <td className={`r ${p5 > 0 ? "up" : p5 < 0 ? "down" : "mut"}`}>{dk(p5)}</td>
+                        <td className="dk-oi pe">
+                          <span className="dk-oi-bar" style={{ width: `${pePct * 0.72}%` }} />
+                          <span className="dk-oi-txt">{kfmt(Number(r.pe_oi || 0))}</span>
+                        </td>
                       </tr>
                     );
                   })}
@@ -136,99 +194,130 @@ export function OptionsWorkspace({ D, S, gates, pos30Act }: OptionsWorkspaceProp
               </table>
             </div>
           ) : (
-            <div className="mut">No recorded NSE option-chain CSV on disk yet — populates automatically on next session open.</div>
+            <div className="nx-card-body mut">No option-chain data yet. It fills in automatically when the next session opens.</div>
           )}
-        </div>
-      </section>
+        </section>
 
-      <section className="card">
-        <div className="sec-bar">
-          <div>
-            <div className="sec-title">30-Minute Advisor &amp; Orderflow</div>
-            <div className="sec-sub">Multi-indicator checklist &amp; 50-stock cash/futures breadth</div>
-          </div>
-          <span className={`chip ${gates.sessionOk ? "ok" : ""}`}>
-            {gates.sessionOk ? "✓ 09:20–15:10 Open" : "Last Session Snapshot"}
-          </span>
-        </div>
-        <div className="card-body">
-          {S?.option ? (
-            <div style={{ marginBottom: 16 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <strong style={{ fontSize: 14 }}>
-                  30-Min View:{" "}
-                  {isNoEdgeProbability(Math.round(S.option.prob * 100), 3)
-                    ? `No edge (${Math.round(S.option.prob * 100)}%)`
-                    : `${S.option.lean} (${Math.round(S.option.prob * 100)}%)`}
-                </strong>
-                <span className={`chip ${S.option.verdict === "NO TRADE" ? "warn" : "ok"}`}>{S.option.verdict}</span>
-              </div>
-              <div className="mut" style={{ marginTop: 4 }}>{S.option.strength}</div>
-              {S.position ? (
-                <div className="pos-box tabular" style={{ marginTop: 10 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between" }}>
-                    <strong>30m {S.position.side} × {S.position.lots || 1}L: {S.position.action}</strong>
-                    <span>{S.position.time_left_min}m left</span>
+        <div className="dk-span-4 dk-col">
+          <section className="nx-card">
+            <div className="nx-card-hdr">
+              <div className="nx-card-title">30-minute view</div>
+              <span className={`chip ${gates.sessionOk ? "ok" : ""}`}>{gates.sessionOk ? "Session open" : "Last session"}</span>
+            </div>
+            <div className="nx-card-body dk-stack">
+              {S?.option ? (
+                <>
+                  <div className="nx-advisor-hero">
+                    <ProbRing pct={optProb} color={optRingColor} />
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div className="dk-row-between">
+                        <strong className="dk-lead">
+                          {optNoEdge ? `No edge (${optProb}%)` : `${S.option.lean} (${optProb}%)`}
+                        </strong>
+                        <span className={`chip ${S.option.verdict === "NO TRADE" ? "warn" : "ok"}`}>{S.option.verdict}</span>
+                      </div>
+                      <div className="mut dk-small">{S.option.strength}</div>
+                    </div>
                   </div>
-                  <button
-                    className="btn warn-btn"
-                    style={{ width: "100%", marginTop: 10 }}
-                    onClick={() => void pos30Act({ action: "close" })}
-                  >
-                    Close 30m Paper Position
-                  </button>
-                </div>
+                  {S.position ? (
+                    <div className="pos-box tabular">
+                      <div className="dk-row-between">
+                        <strong>30m {S.position.side} × {S.position.lots || 1}L: {S.position.action}</strong>
+                        <span className="chip ok">{S.position.time_left_min}m left</span>
+                      </div>
+                      <button className="btn warn-btn" style={{ width: "100%", marginTop: 10 }} onClick={() => void pos30Act({ action: "close" })}>
+                        Close 30m paper position
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="dk-two">
+                      <button className="btn call-btn" disabled={!gates.sessionOk || !gates.feedOk} onClick={() => void pos30Act({ action: "open", side: "CALL" })}>
+                        ▲ Track CALL
+                      </button>
+                      <button className="btn put-btn" disabled={!gates.sessionOk || !gates.feedOk} onClick={() => void pos30Act({ action: "open", side: "PUT" })}>
+                        ▼ Track PUT
+                      </button>
+                    </div>
+                  )}
+                </>
               ) : (
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginTop: 12 }}>
-                  <button
-                    className="btn call-btn"
-                    disabled={!gates.sessionOk || !gates.feedOk}
-                    onClick={() => void pos30Act({ action: "open", side: "CALL" })}
-                  >
-                    ▲ Track 30m CALL
-                  </button>
-                  <button
-                    className="btn put-btn"
-                    disabled={!gates.sessionOk || !gates.feedOk}
-                    onClick={() => void pos30Act({ action: "open", side: "PUT" })}
-                  >
-                    ▼ Track 30m PUT
-                  </button>
+                <div className="mut">Loading 30-minute view…</div>
+              )}
+            </div>
+          </section>
+
+          {greeks && (
+            <section className="nx-card">
+              <div className="nx-card-hdr">
+                <div className="nx-card-title">ATM {bestSide} greeks</div>
+                <InfoTip text="Greeks of the at-the-money option on the side the model currently prefers." />
+              </div>
+              <StatStrip
+                items={[
+                  { label: "Delta (Δ)", value: String(greeks.signed_delta ?? "—") },
+                  { label: "Gamma (Γ)", value: String(greeks.gamma ?? "—") },
+                  { label: "Theta / hr", value: String(greeks.theta_hr ?? "—"), cls: "down" },
+                  { label: "Vega (ν)", value: String(greeks.vega ?? "—") },
+                ]}
+              />
+            </section>
+          )}
+
+          <section className="nx-card">
+            <div className="nx-card-hdr">
+              <div>
+                <div className="nx-card-title">{D?.flow?.cached ? "Last Session Cash & Futures Flow" : "50-Stock Cash & Futures Flow"}</div>
+                <div className="nx-card-sub">
+                  {D?.flow?.lean?.label || (D?.open ? "Standby" : "Market closed — resumes 09:15 IST")}
+                  {D?.flow?.cached && D?.flow?.saved_date ? ` (${D.flow.saved_date} ${D.flow.saved_time || "close"})` : ""}
+                </div>
+              </div>
+              <span className="chip tabular">
+                OBI {D?.flow?.obi != null ? fmtSgn(Number(D.flow.obi), 2) : "—"}{" "}
+                <InfoTip text="Order-Book Imbalance (OBI): waiting buy vs sell quantity in Nifty futures (+0.15+ = buyers stacked, −0.15− = sellers stacked)." />
+              </span>
+            </div>
+            <div className="nx-card-body tabular dk-stack">
+              <div className="nx-split-wrap">
+                <div className="nx-split-labels">
+                  <span className="up">{D?.flow?.adv ?? "—"} up</span>
+                  <span className="mut">Nifty 50 breadth</span>
+                  <span className="down">{D?.flow?.dec ?? "—"} down</span>
+                </div>
+                <div className="nx-split-track" aria-hidden="true">
+                  <div className="nx-split-left" style={{ width: `${advPct}%` }} />
+                  <div className="nx-split-right" style={{ width: `${100 - advPct}%` }} />
+                </div>
+              </div>
+              {D?.flow?.sectors && (
+                <div className="dk-sectors">
+                  {[
+                    { name: "Financials", sec: D.flow.sectors.financials },
+                    { name: "IT", sec: D.flow.sectors.it },
+                    { name: "Top 10", sec: D.flow.sectors.top10 },
+                  ].map(({ name, sec }) => {
+                    const tot = Number(sec?.total || 0);
+                    const a = Number(sec?.adv || 0);
+                    const pct = tot > 0 ? Math.round((a / tot) * 100) : 0;
+                    const lean = sec?.lean || "NEUTRAL";
+                    const cls = lean.includes("BULL") ? "up" : lean.includes("BEAR") ? "down" : "mut";
+                    return (
+                      <div key={name} className="dk-sector">
+                        <span className="dk-sector-name">{name}</span>
+                        <div className="nx-bar-track">
+                          <div className="nx-bar-fill" style={{ width: `${pct}%`, background: cls === "up" ? "var(--up)" : cls === "down" ? "var(--down)" : "var(--accent)" }} />
+                        </div>
+                        <span className="mono dk-small">{a}/{tot}</span>
+                        <span className={`dk-small ${cls}`}>{lean}</span>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
-          ) : (
-            <div className="mut">Loading 30-minute view…</div>
-          )}
-
-          <div className="why-note">
-            <strong style={{ color: "var(--ink)" }}>
-              {D?.flow?.cached ? (
-                <>Last Session Cash &amp; Futures Flow Snapshot:</>
-              ) : (
-                <>50-Stock Cash &amp; Futures Flow:</>
-              )}
-            </strong>{" "}
-            {D?.flow?.lean?.label || (D?.open ? "Standby" : "Market closed — resumes 09:15 IST")}
-            {D?.flow?.cached && D?.flow?.saved_date ? ` (${D.flow.saved_date} ${D.flow.saved_time || "close"})` : ""} · Breadth{" "}
-            {D?.flow?.adv ?? "—"} advancing / {D?.flow?.dec ?? "—"} declining ·{" "}
-            <span>
-              OBI {D?.flow?.obi != null ? fmtSgn(Number(D.flow.obi), 2) : "—"}{" "}
-              <InfoTip text="Order-Book Imbalance (OBI): waiting buy vs sell quantity in Nifty futures (+0.15+ = buyers stacked, −0.15− = sellers stacked)." />
-            </span>
-            {D?.flow?.sectors && (
-              <div className="mut tabular" style={{ marginTop: 6, fontSize: 11.5 }}>
-                <strong>Sector Breadth:</strong>{" "}
-                Financials {D.flow.sectors.financials?.adv ?? 0}/{D.flow.sectors.financials?.total ?? 0} (
-                {D.flow.sectors.financials?.lean || "NEUTRAL"}) · IT {D.flow.sectors.it?.adv ?? 0}/
-                {D.flow.sectors.it?.total ?? 0} ({D.flow.sectors.it?.lean || "NEUTRAL"}) · Top-10 Heavyweights{" "}
-                {D.flow.sectors.top10?.adv ?? 0}/{D.flow.sectors.top10?.total ?? 0} (
-                {D.flow.sectors.top10?.lean || "NEUTRAL"})
-              </div>
-            )}
-          </div>
+          </section>
         </div>
-      </section>
+      </div>
     </div>
   );
 }

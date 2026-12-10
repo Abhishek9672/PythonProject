@@ -21,6 +21,7 @@ from .brokers import (
     spot_stop_to_option_premium,
     spot_target_to_option_premium,
 )
+from .angel_apps import entry_limit_prices
 from .config import IST, trade_costs
 from .execdb import ExecDB, HoldingsUnavailable
 from .logs import log
@@ -138,6 +139,7 @@ class LiveScalpProtectionAdapter:
         max_exit_failures: int = 3,
         quote_poll_s: float = 2.0,
         mirror_practice: bool = False,
+        broker_target_orders: bool = False,
     ) -> None:
         if not getattr(broker, "live", False):
             raise PermissionError("LiveScalpProtectionAdapter requires a live broker instance")
@@ -168,6 +170,10 @@ class LiveScalpProtectionAdapter:
         self._lock = threading.RLock()
         self._cash_cache: tuple[float, float | None] = (-1e9, None)
         self._mirror_practice = bool(mirror_practice)
+        # Off by default (10-Dec): Angel has no OCO for two plain SELLs - the target SELL on top of the SL-L SELL
+        # is rejected (sell qty > holding) and, if margin ever allowed it, both could fill (short). The bot exits
+        # at target itself; only the SL-L rests at the exchange.
+        self.broker_target_orders = bool(broker_target_orders)
         self._active_live_pos: dict[str, Any] | None = None
 
     # ---- configuration --------------------------------------------------------------------------
@@ -241,7 +247,12 @@ class LiveScalpProtectionAdapter:
 
     def _live_qty(self, pos: dict) -> int:
         q = int(pos.get("live_qty") or pos.get("sl_qty") or 0)
-        return q if q > 0 else int(pos.get("lots") or 1) * self._lot(pos)
+        return q if q > 0 else self._live_lots(pos) * self._lot(pos)
+
+    @staticmethod
+    def _live_lots(pos: dict) -> int:
+        """Angel lots: `live_lots` (UI-selected, mirrored practice) when set, else the position's own lots."""
+        return max(1, int(pos.get("live_lots") or pos.get("lots") or 1))
 
     @staticmethod
     def _max_loss_rs(pos: dict) -> float:
@@ -251,7 +262,13 @@ class LiveScalpProtectionAdapter:
         key = "tf5m_max_position_loss_rs" if int(pos.get("tf_min") or 1) >= 5 else "max_position_loss_rs"
         cap = float(PROD_SCALP_CONFIG[key])
         if str(pos.get("regime") or "").upper() == "VOLATILE":
-            return max(1000.0, round(cap * 0.60, 2))
+            cap = max(1000.0, round(cap * 0.60, 2))
+        if pos.get("live_lots"):
+            # Mirrored practice: Angel lots differ from paper lots. Budget per lot, never tighter than the paper
+            # stop's planned per-lot risk (+15%), so the exchange stop sits at the same spot level as the paper stop.
+            n_live = max(1, int(pos.get("live_lots") or 1))
+            per_lot_plan = float(pos.get("risk_rs") or 0.0) / max(1, int(pos.get("lots") or 1))
+            return round(max(cap, per_lot_plan * 1.15) * n_live, 2)
         return cap
 
     @staticmethod
@@ -350,6 +367,7 @@ class LiveScalpProtectionAdapter:
         expected_qty: int,
         side: str = "SELL",
         cancel_on_timeout: bool = False,
+        attempts: int | None = None,
     ) -> dict:
         """Poll the order until complete / rejected / cancelled. On timeout optionally cancel and re-read.
         `status` in the result is the broker's last known status; callers must treat any status outside
@@ -370,14 +388,15 @@ class LiveScalpProtectionAdapter:
                         "avg_price": avg_px, "error": str(info.get("text") or st)}
             return None
 
-        for idx_p in range(self.confirm_attempts):
+        n_att = max(1, int(attempts or self.confirm_attempts))
+        for idx_p in range(n_att):
             info = self._order_status(str(order_id))
             if info is not None:
                 last_st = info
                 v = _verdict(info)
                 if v is not None:
                     return v
-            if idx_p + 1 < self.confirm_attempts:
+            if idx_p + 1 < n_att:
                 self._wait_for(str(order_id))
 
         if cancel_on_timeout:
@@ -467,7 +486,7 @@ class LiveScalpProtectionAdapter:
 
     def _place_target(self, pos: dict, tsym: str, tok: str, qty: int) -> dict | None:
         """Optionally place a resting LIMIT SELL target order at the broker (never fails entry if margin-blocked)."""
-        if pos.get("target_order_id") or not hasattr(self.broker, "place_option_target"):
+        if not self.broker_target_orders or pos.get("target_order_id") or not hasattr(self.broker, "place_option_target"):
             return None
         try:
             tgt_prem = spot_target_to_option_premium(pos)
@@ -508,7 +527,10 @@ class LiveScalpProtectionAdapter:
 
     def _adopt_fill(self, pos: dict, qty: int, avg: float, order_id: str) -> None:
         lot_sz = self._lot(pos)
-        pos["lots"] = max(1, qty // max(1, lot_sz))
+        if pos.get("live_lots"):
+            pos["live_lots"] = max(1, qty // max(1, lot_sz))   # paper keeps its own lots
+        else:
+            pos["lots"] = max(1, qty // max(1, lot_sz))
         if avg > 0:
             pos["premium"] = round(avg, 2)
             pos["used"] = round(avg * qty, 0)
@@ -552,16 +574,17 @@ class LiveScalpProtectionAdapter:
             pos["lot_size"] = int(contract["lot_size"])
         lot_sz = self._lot(pos)
         already_open = bool(pos.get("live_opened") or pos.get("reconciled_from_broker"))
-        if not already_open and str(pos.get("regime") or "").upper() == "VOLATILE" and int(pos.get("lots") or 1) > 1:
+        if (not already_open and not pos.get("live_lots") and str(pos.get("regime") or "").upper() == "VOLATILE"
+                and int(pos.get("lots") or 1) > 1):
             pos["lots"] = max(1, int(pos["lots"]) // 2)
-        qty = self._live_qty(pos) if already_open else int(pos["lots"]) * lot_sz
+        qty = self._live_qty(pos) if already_open else self._live_lots(pos) * lot_sz
         entry_prem = float(pos["premium"])
         prod = self._product_type()
         pos["live_tradingsymbol"] = tsym
         pos["live_token"] = tok
 
         if not pos.get("reconciled_from_broker") and not pos.get("live_opened") and hasattr(self.broker, "place_option_entry"):
-            lim_buy = round(round(entry_prem * 1.01 / 0.05) * 0.05, 2) if entry_prem > 0 else None
+            lim_buy, lim_max = self._entry_limits(tsym, tok, entry_prem)
             tag = self._new_tag()
             pos["live_entry_tag"] = tag
             ent_oid: str | None = None
@@ -589,7 +612,18 @@ class LiveScalpProtectionAdapter:
                 pos["live_entry_error"] = "broker returned no entry order_id"
                 return None
             pos["entry_order_id"] = ent_oid
-            conf_buy = self._confirm_order_fill(ent_oid, qty, side="BUY", cancel_on_timeout=True)
+            can_reprice = bool(lim_buy and lim_max and lim_max > lim_buy and hasattr(self.broker, "modify_option_entry"))
+            conf_buy = self._confirm_order_fill(ent_oid, qty, side="BUY", cancel_on_timeout=not can_reprice,
+                                                attempts=max(4, self.confirm_attempts // 2) if can_reprice else None)
+            if can_reprice and int(conf_buy.get("filled_qty") or 0) < qty and conf_buy.get("status") not in ("rejected", "cancelled"):
+                # Not filled yet: raise the SAME order's limit once (capped near the paper price), then cancel if still open
+                try:
+                    self.broker.modify_option_entry(order_id=ent_oid, tradingsymbol=tsym, token=tok, qty=qty,
+                                                    limit_price=lim_max, product=prod)
+                    self._audit("LIVE_SCALP_ENTRY_REPRICED", {"order_id": ent_oid, "from": lim_buy, "to": lim_max})
+                except Exception as exc_mod:
+                    log.warning("[LIVE] Could not re-price entry BUY %s (%s) - waiting at %.2f", ent_oid, exc_mod, lim_buy)
+                conf_buy = self._confirm_order_fill(ent_oid, qty, side="BUY", cancel_on_timeout=True)
             filled_q = int(conf_buy.get("filled_qty") or 0)
             if filled_q <= 0 or not conf_buy.get("ok"):
                 if str(conf_buy.get("status")) in ("rejected", "cancelled") and filled_q <= 0:
@@ -609,6 +643,16 @@ class LiveScalpProtectionAdapter:
         if sl_res is not None:
             self._place_target(pos, tsym, tok, qty)
         return sl_res
+
+    def _entry_limits(self, tsym: str, tok: str, paper_prem: float) -> tuple[float | None, float | None]:
+        """(first limit, max limit) for an entry BUY - see `entry_limit_prices`."""
+        ltp = None
+        if paper_prem > 0 and hasattr(self.broker, "option_ltp"):
+            try:
+                ltp = float(self.broker.option_ltp(tsym, tok))
+            except Exception as exc_q:
+                log.info("[LIVE] Option LTP for entry limit unavailable (%s) - using paper premium", exc_q)
+        return entry_limit_prices(paper_prem, ltp)
 
     def _resolve_unknown_entry(self, pos: dict) -> dict | None:
         """Settle an entry whose outcome was unknown: adopt it if the broker shows the fill, drop it if not."""

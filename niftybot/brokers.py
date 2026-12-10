@@ -263,6 +263,18 @@ class LiveOrders:
         raise OrderStatusUnknown(f"Buy {symbol}: cancel not confirmed yet - will keep checking")
 
 
+from .angel_apps import (  # noqa: E402 - several SmartAPI apps, IP-matched order placement
+    angel_app_for_ip,
+    current_public_ip,
+    parse_angel_apps,
+    cached_order_book,
+    check_static_ip,
+    modify_option_entry_price,
+    place_order_with_reason,
+    select_app_for_ip,
+)
+
+
 class AngelOneBroker(LiveOrders):
     """
     Real orders via Angel One SmartAPI (delivery product).
@@ -290,6 +302,9 @@ class AngelOneBroker(LiveOrders):
         self._SmartConnect, self._pyotp = SmartConnect, pyotp
         env = {k: os.getenv(k) for k in
                ("ANGEL_API_KEY", "ANGEL_CLIENT_CODE", "ANGEL_PIN", "ANGEL_TOTP_SECRET")}
+        self.app_name = ""
+        if parse_angel_apps():
+            self._select_app_for_ip(env)       # several SmartAPI apps: use the one registered for this IP
         missing = [k for k, v in env.items() if not v]
         if missing:
             self._fail("Missing Angel One credentials: " + ", ".join(missing))
@@ -299,6 +314,9 @@ class AngelOneBroker(LiveOrders):
         self.tokens = self._load_tokens()
         self.login()
 
+    def _select_app_for_ip(self, env: dict, ip: str | None = None, fatal: bool = True) -> bool:
+        return select_app_for_ip(self, env, ip, fatal)
+
     def _fail(self, msg: str, exc: Exception | None = None):
         if getattr(self, "_allow_raise", False):
             raise RuntimeError(msg) from exc
@@ -307,32 +325,7 @@ class AngelOneBroker(LiveOrders):
     @staticmethod
     def check_static_ip(allow_raise: bool = False):
         """Since 1-Apr-2026 Angel One accepts API orders only from your registered static IP."""
-        import requests
-        want = os.getenv("ANGEL_STATIC_IP")
-        allowed_ips = [x.strip() for x in (want or "").split(",") if x.strip()]
-
-        def _refuse(msg: str):
-            if allow_raise:
-                raise RuntimeError(msg)
-            sys.exit(msg)
-
-        if not allowed_ips:
-            _refuse("ANGEL_STATIC_IP is not set. Set your SmartAPI static IP (or 'any' to skip local IP lock).")
-        if any(x.lower() in ("any", "*", "0.0.0.0") for x in allowed_ips):
-            log.info("[LIVE] Local static IP lock disabled (ANGEL_STATIC_IP=%s) — Angel One still checks app IP.", want)
-            return
-        try:
-            ip = requests.get("https://api.ipify.org", timeout=10).text.strip()
-        except Exception as e:
-            _refuse(f"Could not verify your public IP ({e}) - not starting live trading (fail closed).")
-            return
-        if ip not in allowed_ips:
-            msg = f"Public IP {ip} is not your registered static IP {want}. Angel One would reject orders - not starting."
-            if allow_raise:
-                raise RuntimeError(msg)
-            sys.exit(msg)
-        else:
-            log.info("[LIVE] Static IP check passed (%s)", ip)
+        check_static_ip(allow_raise)
 
     # ---- session ------------------------------------------------------------
     def login(self):
@@ -401,6 +394,9 @@ class AngelOneBroker(LiveOrders):
                                    "verify the order book before retrying") from e
             return getattr(self.api, name)(*a)
 
+    def _place_order(self, params: dict, what: str) -> str:
+        return place_order_with_reason(self, params, what)
+
     # ---- market data --------------------------------------------------------
     def ltp(self, symbol: str) -> float:
         ts, tok = self._sym(symbol)
@@ -419,13 +415,13 @@ class AngelOneBroker(LiveOrders):
                   "squareoff": "0", "stoploss": "0", "quantity": str(qty)}
         if tag:
             params["ordertag"] = tag[:12]      # Angel limit reported as 15-20 chars
-        oid = self._api(self.api.placeOrder, params)
+        oid = self._place_order(params, f"{params.get('transactiontype', '')} {params.get('tradingsymbol', '')} ({params.get('ordertype', '')})")
         if not oid:
             raise RuntimeError(f"{side} {symbol} rejected by Angel One")
         return str(oid)
 
     def _book(self) -> list[dict]:
-        return (self._api(self.api.orderBook) or {}).get("data") or []
+        return cached_order_book(self)
 
     def _order_status(self, oid: str) -> dict | None:
         for o in self._book():
@@ -683,7 +679,7 @@ class AngelOneBroker(LiveOrders):
         if tag:
             params["ordertag"] = tag[:12]
         self._throttle()
-        oid = self._api(self.api.placeOrder, params)
+        oid = self._place_order(params, f"{params.get('transactiontype', '')} {params.get('tradingsymbol', '')} ({params.get('ordertype', '')})")
         if not oid:
             raise RuntimeError(f"NFO BUY {tradingsymbol} rejected by Angel One")
         log.info("[LIVE] Placed NFO INTRADAY BUY %s for %s x%d (%s)", oid, tradingsymbol, int(qty), otype)
@@ -720,7 +716,7 @@ class AngelOneBroker(LiveOrders):
         if tag:
             params["ordertag"] = tag[:12]
         self._throttle()
-        oid = self._api(self.api.placeOrder, params)
+        oid = self._place_order(params, f"{params.get('transactiontype', '')} {params.get('tradingsymbol', '')} ({params.get('ordertype', '')})")
         if not oid:
             raise RuntimeError(f"NFO SELL {tradingsymbol} rejected by Angel One")
         log.info("[LIVE] Placed NFO INTRADAY SELL %s for %s x%d (%s)", oid, tradingsymbol, int(qty), otype)
@@ -892,7 +888,7 @@ class AngelOneBroker(LiveOrders):
         if tag:
             params["ordertag"] = tag[:12]
         self._throttle()
-        oid = self._api(self.api.placeOrder, params)
+        oid = self._place_order(params, f"{params.get('transactiontype', '')} {params.get('tradingsymbol', '')} ({params.get('ordertype', '')})")
         if not oid:
             raise RuntimeError(f"NFO SL-L {tradingsymbol} rejected by Angel One")
         log.info(
@@ -943,13 +939,17 @@ class AngelOneBroker(LiveOrders):
         }
         self._throttle()
         out = self._api(self.api.modifyOrder, params)
-        if not out:
-            raise RuntimeError(f"NFO SL-L modify {order_id} for {tradingsymbol} failed")
+        if not out or (isinstance(out, dict) and out.get("status") is False):   # 1.4.0 returns the raw reply
+            raise RuntimeError(f"NFO SL-L modify {order_id} for {tradingsymbol} failed: {(out or {}).get('message') if isinstance(out, dict) else out}")
         log.info(
             "[LIVE] Ratcheted NFO SL-L %s for %s: trigger %.2f / limit %.2f",
             order_id, tradingsymbol, spec["trigger_price"], spec["limit_price"],
         )
         return {**spec, "order_id": str(order_id), "tradingsymbol": tradingsymbol, "product": product}
+
+    def modify_option_entry(self, order_id: str, tradingsymbol: str, token: str, qty: int, limit_price: float,
+                            product: str = "INTRADAY") -> dict:
+        return modify_option_entry_price(self, order_id, tradingsymbol, token, qty, limit_price, product)
 
     def cancel_option_sl_limit(self, order_id: str) -> bool:
         """Cancel a resting NFO STOPLOSS_LIMIT order using the required STOPLOSS variety."""
@@ -964,10 +964,7 @@ class AngelOneBroker(LiveOrders):
             hit = self.order_stream.order_for_tag(str(tag)[:12])
             if hit:
                 return hit
-        r = self._api(self.api.orderBook)
-        if not r or not r.get("status"):
-            raise RuntimeError(f"order book unavailable: {(r or {}).get('message')}")
-        for o in r.get("data") or []:
+        for o in cached_order_book(self, fresh=True):
             if str(o.get("ordertag") or "") == str(tag)[:12]:
                 return str(o.get("orderid"))
         return None

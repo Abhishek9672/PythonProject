@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { CHART_PALETTE } from "../theme";
 import {
   ColorType,
   CrosshairMode,
@@ -47,42 +48,42 @@ export function PriceChart({
     const el = containerRef.current;
     if (!el) return;
 
-    const isDark = theme === "dark";
+    const pal = CHART_PALETTE[theme];
     const chart = createChart(el, {
       width: el.clientWidth,
       height: 368,
       layout: {
-        background: { type: ColorType.Solid, color: isDark ? "#1b1e26" : "#e9eef4" },
-        textColor: isDark ? "#98a1b3" : "#526075",
-        fontFamily: '"JetBrains Mono", "SF Mono", ui-monospace, monospace',
+        background: { type: ColorType.Solid, color: pal.bg },
+        textColor: pal.text,
+        fontFamily: 'system-ui, -apple-system, "SF Pro Text", "Segoe UI", Roboto, sans-serif',
         fontSize: 11,
       },
       grid: {
-        vertLines: { color: isDark ? "rgba(255,255,255,0.038)" : "rgba(15,23,42,0.05)" },
-        horzLines: { color: isDark ? "rgba(255,255,255,0.038)" : "rgba(15,23,42,0.05)" },
+        vertLines: { color: pal.grid },
+        horzLines: { color: pal.grid },
       },
       crosshair: {
         mode: CrosshairMode.Normal,
         vertLine: {
-          color: isDark ? "rgba(148, 163, 184, 0.35)" : "rgba(51, 65, 85, 0.3)",
+          color: pal.crosshair,
           width: 1,
           style: LineStyle.Dashed,
-          labelBackgroundColor: isDark ? "#2d3240" : "#334155",
+          labelBackgroundColor: pal.labelBg,
         },
         horzLine: {
-          color: isDark ? "rgba(148, 163, 184, 0.35)" : "rgba(51, 65, 85, 0.3)",
+          color: pal.crosshair,
           width: 1,
           style: LineStyle.Dashed,
-          labelBackgroundColor: isDark ? "#2d3240" : "#334155",
+          labelBackgroundColor: pal.labelBg,
         },
       },
       rightPriceScale: {
-        borderColor: isDark ? "#2d3240" : "#cbd5e1",
+        borderColor: pal.border,
         minimumWidth: 84,
         scaleMargins: { top: 0.14, bottom: 0.10 },
       },
       timeScale: {
-        borderColor: isDark ? "#2d3240" : "#cbd5e1",
+        borderColor: pal.border,
         timeVisible: true,
         secondsVisible: false,
         rightOffset: 3,
@@ -108,18 +109,18 @@ export function PriceChart({
     });
 
     const candles = chart.addCandlestickSeries({
-      upColor: isDark ? "#10b981" : "#059669",
-      downColor: isDark ? "#f43f5e" : "#e11d48",
-      borderUpColor: isDark ? "#10b981" : "#059669",
-      borderDownColor: isDark ? "#f43f5e" : "#e11d48",
-      wickUpColor: isDark ? "#34d399" : "#059669",
-      wickDownColor: isDark ? "#fb7185" : "#e11d48",
+      upColor: pal.up,
+      downColor: pal.down,
+      borderUpColor: pal.up,
+      borderDownColor: pal.down,
+      wickUpColor: pal.upWick,
+      wickDownColor: pal.downWick,
       priceLineVisible: true,
       lastValueVisible: true,
     });
 
     const vwapLine = chart.addLineSeries({
-      color: isDark ? "#f59e0b" : "#d97706",
+      color: pal.vwap,
       lineWidth: 2,
       crosshairMarkerRadius: 4,
       priceLineVisible: true,
@@ -128,7 +129,7 @@ export function PriceChart({
     });
 
     const emaLine = chart.addLineSeries({
-      color: isDark ? "#60a5fa" : "#2563eb",
+      color: pal.ema,
       lineWidth: 2,
       lineStyle: LineStyle.Solid,
       crosshairMarkerRadius: 3,
@@ -194,6 +195,7 @@ export function PriceChart({
     barsByTimeRef.current = dedup;
     const sorted = Array.from(dedup.values()).sort((a, b) => a.time - b.time);
     const isDark = theme === "dark";
+    const pal = CHART_PALETTE[theme];
 
     candles.setData(
       sorted.map((b) => ({
@@ -211,12 +213,12 @@ export function PriceChart({
         color:
           b.regime === "UP"
             ? isDark
-              ? "rgba(16, 185, 129, 0.045)"
-              : "rgba(5, 150, 105, 0.045)"
+              ? pal.upShade
+              : pal.upShade
             : b.regime === "DOWN"
               ? isDark
-                ? "rgba(244, 63, 94, 0.045)"
-                : "rgba(225, 29, 72, 0.045)"
+                ? pal.downShade
+                : pal.downShade
               : "rgba(0, 0, 0, 0)",
       })),
     );
@@ -255,7 +257,7 @@ export function PriceChart({
         refLinesRef.current.push(
           candles.createPriceLine({
             price: prevPx,
-            color: isDark ? "rgba(148, 163, 184, 0.55)" : "rgba(100, 116, 139, 0.55)",
+            color: pal.level,
             lineWidth: 1,
             lineStyle: LineStyle.Dashed,
             axisLabelVisible: true,
@@ -267,7 +269,7 @@ export function PriceChart({
         refLinesRef.current.push(
           candles.createPriceLine({
             price: openPx,
-            color: isDark ? "rgba(96, 165, 250, 0.48)" : "rgba(37, 99, 235, 0.48)",
+            color: `${pal.ema}7a`,
             lineWidth: 1,
             lineStyle: LineStyle.Dashed,
             axisLabelVisible: true,
@@ -292,7 +294,7 @@ export function PriceChart({
         markers.push({
           time: inT,
           position: tr.side === "CALL" ? "belowBar" : "aboveBar",
-          color: tr.side === "CALL" ? "#10b981" : "#f43f5e",
+          color: tr.side === "CALL" ? CHART_PALETTE[theme].up : CHART_PALETTE[theme].down,
           shape: tr.side === "CALL" ? "arrowUp" : "arrowDown",
           text: `IN ${tr.side}`,
         });
@@ -302,7 +304,7 @@ export function PriceChart({
         markers.push({
           time: outT,
           position: tr.side === "CALL" ? "aboveBar" : "belowBar",
-          color: tr.rs >= 0 ? "#34d399" : "#fb7185",
+          color: tr.rs >= 0 ? CHART_PALETTE[theme].upWick : CHART_PALETTE[theme].downWick,
           shape: "circle",
           text: `${tr.reason} ${fmtRs(tr.rs)}`,
         });
@@ -315,7 +317,7 @@ export function PriceChart({
         markers.push({
           time: openT,
           position: openPosition.side === "CALL" ? "belowBar" : "aboveBar",
-          color: "#60a5fa",
+          color: CHART_PALETTE[theme].ema,
           shape: openPosition.side === "CALL" ? "arrowUp" : "arrowDown",
           text: `OPEN ${openPosition.side}`,
         });
@@ -347,7 +349,7 @@ export function PriceChart({
       linesRef.current.push(
         candles.createPriceLine({
           price: openPosition.entry,
-          color: theme === "dark" ? "#60a5fa" : "#2563eb",
+          color: CHART_PALETTE[theme].ema,
           lineWidth: 1,
           lineStyle: LineStyle.Dashed,
           axisLabelVisible: true,
@@ -355,7 +357,7 @@ export function PriceChart({
         }),
         candles.createPriceLine({
           price: openPosition.target,
-          color: theme === "dark" ? "#10b981" : "#059669",
+          color: CHART_PALETTE[theme].up,
           lineWidth: 1,
           lineStyle: LineStyle.Solid,
           axisLabelVisible: true,
@@ -363,7 +365,7 @@ export function PriceChart({
         }),
         candles.createPriceLine({
           price: openPosition.stop,
-          color: theme === "dark" ? "#f43f5e" : "#e11d48",
+          color: CHART_PALETTE[theme].down,
           lineWidth: 2,
           lineStyle: LineStyle.Solid,
           axisLabelVisible: true,

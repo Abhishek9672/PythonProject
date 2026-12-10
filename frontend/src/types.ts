@@ -488,6 +488,7 @@ export interface ScalpState {
   sent_ms?: number;
   last_tick_label?: string | null;
   bars_1m_date?: string | null;
+  bars_1m?: { t?: string; o?: number; c?: number; day_open?: number | null }[] | null;
   signal: ScalpReading | null;
   live: ScalpReading | null;
   position: ScalpPosition | null;

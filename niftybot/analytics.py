@@ -122,6 +122,42 @@ def _is_live_trade(row: dict[str, Any], live_entry_times: list[str]) -> bool:
     return False
 
 
+def _angel_qty_for(row: dict[str, Any], entries: list[tuple[str, int]]) -> int:
+    """Angel quantity of the live entry confirmed within 90 s of this trade's entry (0 when unknown)."""
+    try:
+        t_row = datetime.fromisoformat(str(row.get("entry_time") or "")[:19])
+    except ValueError:
+        return 0
+    best, best_gap = 0, 91.0
+    for ts, qty in entries:
+        try:
+            gap = abs((t_row - datetime.fromisoformat(ts[:19])).total_seconds())
+        except ValueError:
+            continue
+        if gap < best_gap:
+            best, best_gap = qty, gap
+    return best
+
+
+def _as_angel_row(row: dict[str, Any], qty: int) -> dict[str, Any]:
+    """Real Market view: re-price a mirrored trade at Angel's own quantity (paper may run more lots)."""
+    if qty <= 0:
+        return row
+    try:
+        opt = float(row.get("option_pts"))
+    except (TypeError, ValueError):
+        return row
+    paper_rs = float(row.get("rs") or 0.0)
+    angel_rs = round(opt * qty, 0)
+    if abs(angel_rs - paper_rs) < 1.0:
+        return row
+    scale = angel_rs / paper_rs if paper_rs else 0.0
+    out = {**row, "rs": angel_rs, "angel_qty": qty}
+    if row.get("peak_rs") is not None and scale > 0:
+        out["peak_rs"] = round(float(row["peak_rs"]) * scale, 0)
+    return out
+
+
 def _build_mode_view(rows: list[dict[str, Any]], today_str: str) -> dict[str, Any]:
     today_rows = [r for r in rows if str(r.get("entry_time") or "").startswith(today_str)]
     cum = 0.0
@@ -295,6 +331,13 @@ def build_performance_analytics(db_path: Path | None = None, days: int = 30) -> 
         con.close()
 
     live_entry_ts = [str(e["ts"]) for e in live_events if e["event"] == "LIVE_SCALP_ENTRY_CONFIRMED"]
+    angel_entries: list[tuple[str, int]] = []
+    for e in live_events:
+        if e["event"] == "LIVE_SCALP_ENTRY_CONFIRMED":
+            try:
+                angel_entries.append((str(e["ts"]), int(json.loads(str(e.get("detail") or "{}")).get("qty") or 0)))
+            except (json.JSONDecodeError, TypeError, ValueError):
+                continue
     ev_counts: dict[str, int] = {}
     for e in live_events:
         nm = str(e["event"])
@@ -312,7 +355,7 @@ def build_performance_analytics(db_path: Path | None = None, days: int = 30) -> 
         r["is_live"] = is_live
         r["strategy"] = str(r.get("trigger") or ("signal" if kind == "signal" else kind))
         if is_live:
-            real_rows.append(r)
+            real_rows.append(_as_angel_row(r, _angel_qty_for(r, angel_entries)))
         # Unified Paper Mode merges signals + manual + practice (hit-and-try) + shadow!
         unified_paper_rows.append(r)
         if kind in ("signal", "manual"):
