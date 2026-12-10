@@ -21,7 +21,7 @@ from .brokers import (
     spot_stop_to_option_premium,
     spot_target_to_option_premium,
 )
-from .angel_apps import entry_limit_prices
+from .angel_apps import entry_limit_prices, latest_unused_sell_fill
 from .config import IST, trade_costs
 from .execdb import ExecDB, HoldingsUnavailable
 from .logs import log
@@ -849,6 +849,10 @@ class LiveScalpProtectionAdapter:
             self._lock.release()
 
     # ---- exits ----------------------------------------------------------------------------------------------
+    def _broker_exit_fill(self, pos: dict, tsym: str, qty: int) -> float | None:  # real exit price when already flat
+        self._used_exit_oids: set[str] = getattr(self, "_used_exit_oids", None) or set()
+        return latest_unused_sell_fill(self.broker, tsym, self._used_exit_oids, str(pos.get("entry_order_id") or ""))
+
     def _mark_closed(self, pos: dict, how: str, avg: float | None) -> None:
         pos["live_closed"] = True
         pos.pop("exit_pending_order_id", None)
@@ -1007,8 +1011,9 @@ class LiveScalpProtectionAdapter:
             self._rearm_sl(pos, wanted)
             return {"ok": False, "action": "positions_unavailable", "error": f"broker positions unreadable ({exc}) - SL-L re-armed"}
         if sell_qty <= 0:
-            self._mark_closed(pos, "sold", float((sl_info or {}).get("avg_price") or 0.0) or None)
-            self._audit("LIVE_SCALP_EXIT_FLAT_AT_BROKER", {"tradingsymbol": tsym, "reason": reason})
+            flat_avg = float((sl_info or {}).get("avg_price") or 0.0) or self._broker_exit_fill(pos, tsym, total_qty)
+            self._mark_closed(pos, "sold", flat_avg or None)
+            self._audit("LIVE_SCALP_EXIT_FLAT_AT_BROKER", {"tradingsymbol": tsym, "reason": reason, "avg_price": flat_avg or None})
             return {"ok": True, "action": "flat_at_broker", "avg_price": pos.get("sl_fill_price")}
         has_exit = hasattr(self.broker, "place_option_exit") or hasattr(self.broker, "flatten_nfo_intraday_position")
         if not tsym or not has_exit:

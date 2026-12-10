@@ -574,7 +574,7 @@ class TestMoneyFlow(Base):
 
     def test_page_and_engine_show_flow(self):
         fe_src = "\n".join(p.read_text() for p in sorted((ROOT / "frontend" / "src").rglob("*.tsx")))
-        for k in ("50-Stock Cash", "Futures Flow", "Sector Breadth", "OBI"):
+        for k in ("50-Stock Cash", "Futures Flow", "Nifty 50 breadth", "OBI"):  # 10-Dec desk redesign labels
             self.assertIn(k, fe_src)
         eng = b.ScalpEngine(None)
         eng.flow = types.SimpleNamespace(public=lambda: {"lean": {"label": "MIXED"}})
@@ -642,7 +642,7 @@ class TestPracticeScalps(Base):
 
     def test_page_shows_practice(self):
         fe_src = "\n".join(p.read_text() for p in sorted((ROOT / "frontend" / "src").rglob("*.tsx")))
-        for k in ("Practice Stream", "Research Only", "practice_mode"):
+        for k in ("Practice stream", "Paper-only strategy lab", "practice_mode"):  # 10-Dec desk redesign labels
             self.assertIn(k, fe_src)
 
 

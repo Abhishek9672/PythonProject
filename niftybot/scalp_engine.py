@@ -1309,6 +1309,9 @@ class ScalpEngine:
     # No-chase rule for the practice playbooks: in a RANGE market, do not take a second same-side momentum entry
     # soon after the last exit when the trigger bar has ALREADY travelled >= 1x ATR in the trade direction.
     # (9-Dec 15:00 PUT entered at the low of a 25-pt drop, 3 min after a winning PUT, and bounced back 14.65 pts.)
+    # Playbooks switched off for practice/live (10-Dec review of 86 practice trades: vwap_reclaim_brk 8 trades,
+    # 25% win, -Rs 233/lot avg - the only playbook losing on both count and average).
+    PRACTICE_DISABLED_PLAYBOOKS = ("vwap_reclaim_brk",)
     CHASE_STRATEGIES = ("momentum_impulse",)
     CHASE_ATR_MULT = 1.0
     CHASE_LOOKBACK_MIN = 15.0
@@ -1396,6 +1399,9 @@ class ScalpEngine:
             oi_lean=oi_ln if oi_ln in ("CALL", "PUT") else None,
         )
         chk = self._range_chase_guard(chk, R, now)
+        if chk.get("ok") and str(chk.get("strategy") or "") in self.PRACTICE_DISABLED_PLAYBOOKS:
+            chk = {**chk, "ok": False, "checks": [*chk.get("checks", []), {
+                "name": "playbook", "ok": False, "detail": f"{chk.get('strategy')} switched off (losing in forward review)"}]}
         chk = self._ma_trend_guard(chk)
         self.practice_check = chk
         bar_key = f"{now.date()}:{R.get('bar', '')}"
@@ -1457,6 +1463,8 @@ class ScalpEngine:
         bundle = build_engine_pipeline_bundle(
             self, now, is_open_sess, active_R, pos_ui, ticket_gates, oc, self._trades_df_cached()
         )
+        from .pipeline_reasons import enrich_pipeline_reasons
+        enrich_pipeline_reasons(bundle.get("pipeline"), active_R, ticket_gates, getattr(self, "practice_check", None), pos_ui)
         from .angel_mode import get_angel_execution_status
         last_tick_iso = datetime.fromtimestamp(self.last_tick_ts, IST).strftime("%a %H:%M") if self.last_tick_ts > 0 else None
         return {"status": self.status, "model": s1_public(self.M), "signal": self.conf_R, "live": self.live_R,

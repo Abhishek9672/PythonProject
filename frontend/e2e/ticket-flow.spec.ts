@@ -7,11 +7,10 @@ test("Order ticket end-to-end flow: arm -> confirm -> blocked by gate -> flatten
   await expect(page.getByTestId("decision-bar")).toBeVisible();
   await expect(page.getByTestId("decision-bar")).toContainText("What changes it:");
   await expect(page.getByTestId("execution-mode-badge")).toContainText("SHADOW");
-  const lightBtn = page.getByRole("button", { name: /Light/i });
-  const darkBtn = page.getByRole("button", { name: /Dark/i });
-  await lightBtn.click();
+  // single sun/moon toggle in the header (10-Dec redesign): its label names the mode it switches to
+  await page.getByRole("button", { name: /^Light mode$/i }).click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
-  await darkBtn.click();
+  await page.getByRole("button", { name: /^Dark mode$/i }).click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
 
   // 1. Verify server-authoritative gates load in Trade workspace and ARM CALL is enabled

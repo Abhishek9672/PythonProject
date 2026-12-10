@@ -82,6 +82,13 @@ class TradingScheduler:
             id="daily_archive_rotation",
             replace_existing=True,
         )
+        self.scheduler.add_job(
+            self._record_option_candles,
+            trigger=CronTrigger(day_of_week="mon-fri", hour=15, minute=45, timezone=_cfg.IST),
+            id="daily_option_candle_recorder",
+            replace_existing=True,
+            misfire_grace_time=3 * 3600,      # a sleeping Mac still records later that evening
+        )
         from .mac_guard import TelegramCommandPoller
 
         self._tg_poller = TelegramCommandPoller()
@@ -92,6 +99,17 @@ class TradingScheduler:
                 id="telegram_phone_kill_switch",
                 replace_existing=True,
             )
+
+    @staticmethod
+    def _record_option_candles() -> None:
+        from .history5m import AngelData
+        from .option_recorder import record_recent
+
+        if not AngelData.available():
+            log.info("Option candle recorder skipped: Angel credentials not configured")
+            return
+        res = record_recent()
+        log.info("Option candle recorder: %s", "; ".join(f"{r['day']} {'ok' if r.get('ok') else r.get('error')}" for r in res))
 
     @staticmethod
     def _rotate_disk_archives() -> None:

@@ -76,39 +76,42 @@ export function DecisionBar({ D, R, C, P, M, edgeProven, gates }: DecisionBarPro
           ? "PUT disabled – no proven edge"
           : null;
 
+  const conv = Math.min(100, Math.max(0, Number(activeR?.conviction || 0)));
+  const ringC = 2 * Math.PI * 22;
+
   return (
-    <section className={`decision-bar ${stateCls}`} data-testid="decision-bar">
-      <div className="decision-left">
-        <div className={`decision-pill ${stateCls}`}>
-          <span className="decision-pill-sub">ACTION</span>
-          <span>{rawSig}</span>
+    <section className={`sig ${stateCls}`} data-testid="decision-bar">
+      <div className="sig-state">
+        <span className="sig-kicker">Action</span>
+        <span className="sig-word">{rawSig}</span>
+      </div>
+      <div className="sig-copy">
+        <div className="sig-reason">
+          {plainReason}
+          {disabledBanner && (
+            <span className="chip warn sig-badge" data-testid="disabled-side-badge">
+              {disabledBanner}
+            </span>
+          )}
         </div>
-        <div className="decision-copy">
-          <div className="decision-reason">
-            {plainReason}
-            {disabledBanner && (
-              <span className="chip warn" style={{ marginLeft: 8, fontSize: 11 }} data-testid="disabled-side-badge">
-                {disabledBanner}
-              </span>
-            )}
-          </div>
-          <div className="decision-trigger">
-            <span className="trigger-kicker">What changes it:</span> {triggerText}
-          </div>
+        <div className="sig-trigger">
+          <span className="sig-trigger-k">What changes it:</span> {triggerText}
         </div>
       </div>
-
       {activeR && (
-        <div className="decision-conf tabular" title="Calibrated win probability of the active setup on out-of-sample history">
-          <span className="decision-conf-lbl">Setup Win Chance ({bestSide})</span>
-          <span className="decision-conf-val">{activeR.conviction}%</span>
-          <div className="decision-conf-bar">
-            <div
-              style={{
-                width: `${Math.min(100, Math.max(8, activeR.conviction || 0))}%`,
-                background: bestSide === "CALL" ? "var(--up)" : "var(--down)",
-              }}
+        <div className="sig-conf tabular" title="Calibrated win probability of the active setup on out-of-sample history">
+          <svg width="56" height="56" viewBox="0 0 56 56" aria-hidden="true">
+            <circle cx="28" cy="28" r="22" fill="none" stroke="var(--border-hi)" strokeWidth="5" />
+            <circle
+              cx="28" cy="28" r="22" fill="none" strokeWidth="5" strokeLinecap="round"
+              stroke={bestSide === "CALL" ? "var(--up)" : "var(--down)"}
+              strokeDasharray={ringC} strokeDashoffset={ringC * (1 - conv / 100)} transform="rotate(-90 28 28)"
+              style={{ transition: "stroke-dashoffset 500ms cubic-bezier(.22,1,.36,1)" }}
             />
+          </svg>
+          <div>
+            <div className="sig-conf-val">{activeR.conviction}%</div>
+            <div className="sig-conf-lbl">Setup Win Chance ({bestSide})</div>
           </div>
         </div>
       )}

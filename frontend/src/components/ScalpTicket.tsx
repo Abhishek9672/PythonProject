@@ -212,6 +212,13 @@ export function ScalpTicket({
                   <span className="stage-step-desc">
                     {st.summary}
                   </span>
+                  {st.reasons && st.reasons.length > 0 && (
+                    <ul className={`stage-reasons ${st.ok ? "" : "fail"}`}>
+                      {st.reasons.map((r, i) => (
+                        <li key={i} className={r.includes("✗") ? "bad" : ""}>{r}</li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
               ))}
             </div>

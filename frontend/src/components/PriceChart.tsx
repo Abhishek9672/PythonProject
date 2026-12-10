@@ -12,7 +12,6 @@ import {
   type Time,
   type UTCTimestamp,
 } from "lightweight-charts";
-import { fmtRs } from "../gates";
 import type { BarPoint, ScalpClosedTradeRow, ScalpPosition } from "../types";
 
 interface PriceChartProps {
@@ -23,6 +22,31 @@ interface PriceChartProps {
   openPosition: ScalpPosition | null;
   recentTrades?: ScalpClosedTradeRow[];
 }
+
+interface ChartLayers {
+  vwap: boolean;
+  ema: boolean;
+  levels: boolean;
+  regime: boolean;
+  trades: boolean;
+}
+const DEFAULT_LAYERS: ChartLayers = { vwap: true, ema: true, levels: true, regime: true, trades: true };
+function loadLayers(): ChartLayers {
+  try {
+    const raw = typeof window !== "undefined" ? window.localStorage.getItem("nifty50_chart_layers") : null;
+    return raw ? { ...DEFAULT_LAYERS, ...JSON.parse(raw) } : DEFAULT_LAYERS;
+  } catch {
+    return DEFAULT_LAYERS;
+  }
+}
+const CHART_H = 430;
+const parseKRs = (t: string): number => {
+  const m = /([+−-])(\d+(?:\.\d+)?)(k?)/.exec(t);
+  if (!m) return 0;
+  const v = Number(m[2]) * (m[3] ? 1000 : 1);
+  return m[1] === "+" ? v : -v;
+};
+const kRs = (v: number) => `${v >= 0 ? "+" : "−"}${Math.abs(v) >= 1000 ? `${(Math.abs(v) / 1000).toFixed(1)}k` : Math.round(Math.abs(v))}`;
 
 export function PriceChart({
   bars,
@@ -43,6 +67,17 @@ export function PriceChart({
   const fittedKeyRef = useRef<string>("");
   const barsByTimeRef = useRef<Map<number, BarPoint>>(new Map());
   const [hoverBar, setHoverBar] = useState<BarPoint | null>(null);
+  const [layers, setLayers] = useState<ChartLayers>(loadLayers);
+  const toggleLayer = (k: keyof ChartLayers) =>
+    setLayers((cur) => {
+      const next = { ...cur, [k]: !cur[k] };
+      try {
+        window.localStorage.setItem("nifty50_chart_layers", JSON.stringify(next));
+      } catch {
+        /* storage unavailable: keep in memory */
+      }
+      return next;
+    });
 
   useEffect(() => {
     const el = containerRef.current;
@@ -51,15 +86,15 @@ export function PriceChart({
     const pal = CHART_PALETTE[theme];
     const chart = createChart(el, {
       width: el.clientWidth,
-      height: 368,
+      height: CHART_H,
       layout: {
         background: { type: ColorType.Solid, color: pal.bg },
         textColor: pal.text,
         fontFamily: 'system-ui, -apple-system, "SF Pro Text", "Segoe UI", Roboto, sans-serif',
-        fontSize: 11,
+        fontSize: 12,
       },
       grid: {
-        vertLines: { color: pal.grid },
+        vertLines: { visible: false, color: pal.grid },
         horzLines: { color: pal.grid },
       },
       crosshair: {
@@ -77,17 +112,18 @@ export function PriceChart({
           labelBackgroundColor: pal.labelBg,
         },
       },
+      leftPriceScale: { visible: false, minimumWidth: 0 },
       rightPriceScale: {
         borderColor: pal.border,
-        minimumWidth: 84,
-        scaleMargins: { top: 0.14, bottom: 0.10 },
+        minimumWidth: 92,
+        scaleMargins: { top: 0.06, bottom: 0.08 },
       },
       timeScale: {
         borderColor: pal.border,
         timeVisible: true,
         secondsVisible: false,
         rightOffset: 3,
-        barSpacing: 11,
+        barSpacing: 12,
         minBarSpacing: 4,
         fixLeftEdge: false,
         fixRightEdge: true,
@@ -127,6 +163,7 @@ export function PriceChart({
       lastValueVisible: true,
       title: "VWAP",
     });
+    vwapLine.applyOptions({ lineWidth: 2 });
 
     const emaLine = chart.addLineSeries({
       color: pal.ema,
@@ -249,7 +286,7 @@ export function PriceChart({
       candles.removePriceLine(rl);
     }
     refLinesRef.current = [];
-    if (sorted.length > 0) {
+    if (sorted.length > 0 && layers.levels) {
       const lastBar = sorted[sorted.length - 1];
       const prevPx = lastBar.prev_close;
       const openPx = sorted[0].day_open ?? sorted[0].open;
@@ -261,7 +298,7 @@ export function PriceChart({
             lineWidth: 1,
             lineStyle: LineStyle.Dashed,
             axisLabelVisible: true,
-            title: "Prev Close",
+            title: "Prev close",
           }),
         );
       }
@@ -273,7 +310,7 @@ export function PriceChart({
             lineWidth: 1,
             lineStyle: LineStyle.Dashed,
             axisLabelVisible: true,
-            title: "Day Open",
+            title: "Open",
           }),
         );
       }
@@ -281,50 +318,99 @@ export function PriceChart({
 
     // Entry & exit markers from session trades + active open position
     const labelToTime = new Map<string, UTCTimestamp>();
+    const sessionBars: Array<[string, UTCTimestamp]> = [];
+    const lastDay = sorted[sorted.length - 1]?.session_date || null;
     for (const b of sorted) {
       labelToTime.set(b.label.slice(0, 5), b.time as UTCTimestamp);
+      if (!lastDay || b.session_date === lastDay) sessionBars.push([b.label.slice(0, 5), b.time as UTCTimestamp]);
     }
+    // Entry/exit times are minute-exact (e.g. 12:42) - put the marker on the bar that contains that minute.
+    const barAt = (hm: string): UTCTimestamp | undefined => {
+      if (!hm) return undefined;
+      const exact = labelToTime.get(hm);
+      if (exact) return exact;
+      let hit: UTCTimestamp | undefined;
+      for (const [lbl, t] of sessionBars) {
+        if (lbl <= hm) hit = t;
+        else break;
+      }
+      return hit;
+    };
     const sessionDate = sorted[sorted.length - 1]?.session_date || null;
     const markers: SeriesMarker<Time>[] = [];
 
     for (const tr of recentTrades) {
       if (sessionDate && tr.date && tr.date !== sessionDate) continue;
-      const inT = labelToTime.get((tr.entry_time || "").slice(0, 5));
+      const inT = barAt((tr.entry_time || "").slice(0, 5));
       if (inT) {
         markers.push({
           time: inT,
           position: tr.side === "CALL" ? "belowBar" : "aboveBar",
           color: tr.side === "CALL" ? CHART_PALETTE[theme].up : CHART_PALETTE[theme].down,
           shape: tr.side === "CALL" ? "arrowUp" : "arrowDown",
-          text: `IN ${tr.side}`,
+          text: "",
         });
       }
-      const outT = labelToTime.get((tr.exit_time || "").slice(0, 5));
+      const outT = barAt((tr.exit_time || "").slice(0, 5));
       if (outT) {
         markers.push({
           time: outT,
           position: tr.side === "CALL" ? "aboveBar" : "belowBar",
           color: tr.rs >= 0 ? CHART_PALETTE[theme].upWick : CHART_PALETTE[theme].downWick,
           shape: "circle",
-          text: `${tr.reason} ${fmtRs(tr.rs)}`,
+          text: kRs(Number(tr.rs || 0)),
         });
       }
     }
     if (openPosition) {
       const openHm = openPosition.entry_time.slice(11, 16);
-      const openT = labelToTime.get(openHm);
+      const openT = barAt(openHm);
       if (openT) {
         markers.push({
           time: openT,
           position: openPosition.side === "CALL" ? "belowBar" : "aboveBar",
           color: CHART_PALETTE[theme].ema,
           shape: openPosition.side === "CALL" ? "arrowUp" : "arrowDown",
-          text: `OPEN ${openPosition.side}`,
+          text: `OPEN ${openPosition.side === "CALL" ? "C" : "P"}`,
         });
       }
     }
-    markers.sort((a, b) => Number(a.time) - Number(b.time));
-    candles.setMarkers(markers);
+    // Several trades in one bar would print labels on top of each other: merge them into one marker per bar
+    // and side (entries: "C×2"; exits: summed P&L).
+    const merged = new Map<string, { m: SeriesMarker<Time>; n: number; rs: number; exit: boolean }>();
+    for (const m of markers) {
+      const exit = m.shape === "circle";
+      const key = `${m.time}|${m.position}|${m.shape}`;
+      const rs = exit ? parseKRs(String(m.text || "")) : 0;
+      const cur = merged.get(key);
+      if (cur) {
+        cur.n += 1;
+        cur.rs += rs;
+      } else {
+        merged.set(key, { m: { ...m }, n: 1, rs, exit });
+      }
+    }
+    const finalMarkers = Array.from(merged.values()).map(({ m, n, rs, exit }) => {
+      if (n === 1) return m;
+      if (exit) return { ...m, text: `${kRs(rs)} (${n})`, color: rs >= 0 ? CHART_PALETTE[theme].upWick : CHART_PALETTE[theme].downWick };
+      return { ...m, text: `${m.text}×${n}` };
+    });
+    finalMarkers.sort((a, b) => Number(a.time) - Number(b.time));
+    // Crowded exits: keep a P&L label only when the previous labelled exit is >= 5 bars back (or in another colour group),
+    // so neighbouring labels never print over each other. The circle itself always stays.
+    const barIdx = new Map<number, number>();
+    sorted.forEach((b, i) => barIdx.set(Number(b.time), i));
+    let lastLbl = -99;
+    for (const m of finalMarkers) {
+      if (m.shape !== "circle") continue;
+      const i = barIdx.get(Number(m.time)) ?? 0;
+      if (i - lastLbl < 5) m.text = "";
+      else lastLbl = i;
+    }
+    candles.setMarkers(layers.trades ? finalMarkers : []);
+    vwap.applyOptions({ visible: layers.vwap });
+    ema.applyOptions({ visible: layers.ema });
+    regimeBg.applyOptions({ visible: layers.regime });
 
     // Keep candles a crisp, readable width even with only 1-15 bars at market open
     const fitKey = `${tf}:${sorted[0]?.time || 0}:${sorted.length}`;
@@ -336,7 +422,7 @@ export function PriceChart({
         chart.timeScale().fitContent();
       }
     }
-  }, [bars, livePrice, openPosition, recentTrades, tf, theme]);
+  }, [bars, livePrice, openPosition, recentTrades, tf, theme, layers]);
 
   useEffect(() => {
     const candles = candleRef.current;
@@ -380,44 +466,62 @@ export function PriceChart({
   const tfTag = tf === "15m" ? "15m Decision" : tf === "5m" ? "5m Session" : "1m Micro";
   const emaSpan = tf === "15m" ? 8 : tf === "5m" ? 12 : 20;
 
+  const lastBar = bars.length > 0 ? bars[bars.length - 1] : null;
+  const chg = activeHudBar ? activeHudBar.close - activeHudBar.open : 0;
+  const legend: Array<{ k: keyof ChartLayers; label: string; sw: string }> = [
+    { k: "vwap", label: "VWAP", sw: "var(--warn)" },
+    { k: "ema", label: `EMA ${emaSpan}`, sw: "var(--accent)" },
+    { k: "levels", label: "Prev close / open", sw: "var(--faint)" },
+    { k: "regime", label: `Regime${lastRegime ? ` · ${lastRegime}` : ""}`, sw: lastRegime === "UP" ? "var(--up)" : lastRegime === "DOWN" ? "var(--down)" : "var(--faint)" },
+    { k: "trades", label: "Trades", sw: "var(--ink-2)" },
+  ];
+
   return (
-    <div className="chart-wrap" style={{ position: "relative", width: "100%" }}>
-      <div className="chart-overlay-tag" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-        <span>{tfTag}</span>
-        {" · "}
-        <span style={{ color: "var(--warn)", fontWeight: 700 }}>— VWAP</span>
-        {" · "}
-        <span style={{ color: "var(--accent)", fontWeight: 700 }}>— EMA {emaSpan}</span>
-        {" · "}
-        <span className="mut">- - Prev Close / Open</span>
-        {lastRegime && (
-          <>
-            {" · "}
-            <span className={lastRegime === "UP" ? "up" : lastRegime === "DOWN" ? "down" : "mut"} style={{ fontWeight: 700 }}>
-              Bg: {lastRegime}
-            </span>
-          </>
-        )}
+    <div className="chart-wrap cx-wrap">
+      <div className="cx-tools">
+        <div className="cx-legend" role="group" aria-label="Chart layers">
+          {legend.map((l) => (
+            <button
+              key={l.k}
+              type="button"
+              className={`cx-chip ${layers[l.k] ? "on" : ""} ${l.k === "levels" ? "dashed" : ""}`}
+              aria-pressed={layers[l.k]}
+              onClick={() => toggleLayer(l.k)}
+              title={`${layers[l.k] ? "Hide" : "Show"} ${l.label}`}
+            >
+              <i style={{ background: l.sw }} />
+              {l.label}
+            </button>
+          ))}
+        </div>
         {activeHudBar && (
-          <span className="mono" style={{ marginLeft: 4, fontSize: 10.5, opacity: 0.9 }}>
-            O {activeHudBar.open.toFixed(1)} · H {activeHudBar.high.toFixed(1)} · L {activeHudBar.low.toFixed(1)} · C{" "}
-            <strong className={activeHudBar.close >= activeHudBar.open ? "up" : "down"}>
-              {activeHudBar.close.toFixed(1)}
-            </strong>
-          </span>
+          <div className="cx-ohlc tabular" aria-live="off">
+            <span className="cx-ohlc-t">{hoverBar ? activeHudBar.label : `${tfTag} · ${lastBar?.label ?? ""}`}</span>
+            <span><em>O</em>{activeHudBar.open.toFixed(1)}</span>
+            <span><em>H</em>{activeHudBar.high.toFixed(1)}</span>
+            <span><em>L</em>{activeHudBar.low.toFixed(1)}</span>
+            <span>
+              <em>C</em>
+              <strong className={chg >= 0 ? "up" : "down"}>{activeHudBar.close.toFixed(1)}</strong>
+            </span>
+            {activeHudBar.vwap != null && <span><em>VWAP</em>{Number(activeHudBar.vwap).toFixed(1)}</span>}
+          </div>
         )}
       </div>
-      <div ref={containerRef} style={{ width: "100%", height: 368 }} />
+      <div ref={containerRef} className="cx-canvas" style={{ width: "100%", height: CHART_H }} />
       {bars.length === 0 && (
         <div className="chart-empty">
           Waiting for {tf} Nifty candles (09:15–15:30 IST) or Parquet history…
         </div>
       )}
-      <div className="tv-attr">
-        Charting by{" "}
-        <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">
-          TradingView Lightweight Charts™
-        </a>
+      <div className="cx-foot">
+        <span className="mut">▲ C / ▼ P = entry · ● = exit with P&amp;L</span>
+        <span className="tv-attr">
+          Charting by{" "}
+          <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">
+            TradingView Lightweight Charts™
+          </a>
+        </span>
       </div>
     </div>
   );

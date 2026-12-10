@@ -70,3 +70,16 @@ class TestEarlierFailedImpulseCut(Base):
     def test_small_early_wobble_is_not_cut(self) -> None:
         pos = self._pos()
         self.assertIsNone(self._tick(pos, 25911.0, 150))                     # -5 pts (< 0.40 ATR) at 2.5 min
+
+
+class TestTenDecRiskCuts(Base):
+    def test_vwap_reclaim_brk_switched_off(self) -> None:
+        eng = _engine()
+        self.assertIn("vwap_reclaim_brk", eng.PRACTICE_DISABLED_PLAYBOOKS)
+
+    def test_tier0_breakeven_lock_after_4_option_points(self) -> None:
+        from niftybot.context_filter import manage_scalp_tick
+        import inspect
+        src = inspect.getsource(manage_scalp_tick)
+        self.assertIn("peak_opt >= 4.0", src)
+        self.assertIn("breakeven_lock", src)

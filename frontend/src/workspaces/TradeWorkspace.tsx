@@ -84,23 +84,23 @@ export function TradeWorkspace({
       <div className="trade-layout">
         <div className="trade-main">
           {/* 3. CHART + OPTIONAL MULTI-HORIZON POPOVER */}
-          <section className="card">
-            <div className="sec-bar">
+          <section className="card cx-card">
+            <div className="sec-bar cx-head">
               <div>
-                <div className="sec-title">Price Action, Regime Shading &amp; Trade Markers</div>
+                <div className="sec-title">Nifty 50 · price action</div>
                 <div className="sec-sub">
-                  {D?.history_days || 0}d history · Session VWAP, EMA {chartTf === "15m" ? 8 : chartTf === "5m" ? 12 : 20}, Prev Close, Day Open &amp; Entry/Exit markers
+                  {D?.history_days || 0} days of history · regime shading and today&apos;s entries and exits
                 </div>
               </div>
-              <div className="seg">
-                <button className={chartTf === "5m" ? "on" : ""} onClick={() => setChartTf("5m")}>
-                  5m Decision
+              <div className="seg cx-tf">
+                <button className={chartTf === "1m" ? "on" : ""} onClick={() => setChartTf("1m")} title="1-minute micro view">
+                  1m
                 </button>
-                <button className={chartTf === "15m" ? "on" : ""} onClick={() => setChartTf("15m")}>
-                  15m Context
+                <button className={chartTf === "5m" ? "on" : ""} onClick={() => setChartTf("5m")} title="5-minute decision timeframe">
+                  5m
                 </button>
-                <button className={chartTf === "1m" ? "on" : ""} onClick={() => setChartTf("1m")}>
-                  1m Micro
+                <button className={chartTf === "15m" ? "on" : ""} onClick={() => setChartTf("15m")} title="15-minute context">
+                  15m
                 </button>
               </div>
             </div>
@@ -207,8 +207,8 @@ export function TradeWorkspace({
                 </div>
                 <div className="card-body">
                   <div className="oi-tug-head">
-                    <span className="up">▲ PUT WRITER FLOOR · BULLISH SUPPORT</span>
-                    <span className="down">CALL WRITER CEILING · BEARISH SUPPLY ▼</span>
+                    <span className="up">▲ Put writers · support below</span>
+                    <span className="down">Call writers · supply above ▼</span>
                   </div>
                   <div className="prob-bar oi-flow-bar" style={{ height: 32, marginTop: 0, marginBottom: 12 }}>
                     <div className="u oi-side-put" style={{ width: `${bullShare}%`, justifyContent: "flex-start" }}>
@@ -512,12 +512,10 @@ export function TradeWorkspace({
                     <table className="tabular">
                       <thead>
                         <tr>
-                          <th>Book</th>
                           <th>Contract &amp; Index</th>
                           <th className="r">Buy → Sell</th>
-                          <th>Strategy</th>
-                          <th>Session</th>
-                          <th>Exit Reason</th>
+                          <th>Strategy · Book</th>
+                          <th>Time · Exit Reason</th>
                           <th className="r">Lots</th>
                           <th className="r">Opt Pts</th>
                           <th className="r">P&amp;L ₹</th>
@@ -544,11 +542,6 @@ export function TradeWorkspace({
                           return (
                             <tr key={idx}>
                               <td>
-                                <span className={`chip ${isExec ? "ok" : ""}`} style={{ fontSize: 10.5, padding: "1px 7px" }}>
-                                  {r.kind || "signal"}
-                                </span>
-                              </td>
-                              <td>
                                 <div className={r.side === "CALL" ? "up" : "down"} style={{ fontWeight: 750 }}>
                                   {r.side === "CALL" ? "▲" : "▼"} {contractLbl}
                                 </div>
@@ -570,12 +563,17 @@ export function TradeWorkspace({
                                   <span className="mut">—</span>
                                 )}
                               </td>
-                              <td className="mono mut" style={{ fontSize: 11.5 }}>{r.trigger || "—"}</td>
-                              <td className="mono mut">
-                                {r.date ? `${r.date.slice(5)} ` : ""}
-                                {r.entry_time}→{r.exit_time}
+                              <td>
+                                <div className="mono">{r.trigger || "—"}</div>
+                                <div className={`tape-sub ${isExec ? "up" : "mut"}`}>{r.kind || "signal"}</div>
                               </td>
-                              <td>{r.reason}</td>
+                              <td>
+                                <div className="mono">
+                                  {r.date ? `${r.date.slice(5)} ` : ""}
+                                  {r.entry_time}→{r.exit_time}
+                                </div>
+                                <div className="tape-sub mut">{r.reason}</div>
+                              </td>
                               <td className="r">{r.lots ?? 1}</td>
                               <td className={`r ${pnlCls(r.option_pts)}`}>{fmtSgn(r.option_pts, 1)}</td>
                               <td className={`r ${pnlCls(r.rs)}`} style={{ fontWeight: 700 }}>{fmtRs(r.rs)}</td>

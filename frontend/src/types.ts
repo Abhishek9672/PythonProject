@@ -348,6 +348,7 @@ export interface PipelineStageItem {
   label: string;
   ok: boolean;
   summary: string;
+  reasons?: string[];
 }
 
 export interface SixStagePipeline {

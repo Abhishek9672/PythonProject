@@ -240,3 +240,19 @@ class TestEntryRepriceNotMissed(Base):
         self.assertTrue(pos.get("live_opened"))
         self.assertFalse(pos.get("live_entry_rejected"))
         self.assertEqual(pos["lots"], 5)                       # paper size untouched
+
+
+class TestFlatAtBrokerExitPrice(Base):
+    def test_latest_unused_complete_sell_is_used_once(self) -> None:
+        book = [
+            {"orderid": "E1", "tradingsymbol": "X", "transactiontype": "BUY", "status": "complete", "averageprice": "187.05"},
+            {"orderid": "S0", "tradingsymbol": "X", "transactiontype": "SELL", "status": "complete", "averageprice": "198.40"},
+            {"orderid": "T1", "tradingsymbol": "X", "transactiontype": "SELL", "status": "rejected", "averageprice": "0"},
+            {"orderid": "S1", "tradingsymbol": "X", "transactiontype": "SELL", "status": "complete", "averageprice": "189.10"},
+        ]
+        brk = types.SimpleNamespace(_book=lambda: book)
+        used = {"S0"}                                    # claimed by an earlier trade
+        self.assertEqual(b.latest_unused_sell_fill(brk, "X", used, "E1"), 189.10)
+        self.assertIn("S1", used)
+        self.assertIsNone(b.latest_unused_sell_fill(brk, "X", used, "E1"))   # nothing left to claim
+        self.assertIsNone(b.latest_unused_sell_fill(types.SimpleNamespace(), "X", set()))

@@ -1,3 +1,4 @@
+import { DARK_PALETTES, DEFAULT_PALETTE, applyDarkPalette } from "./theme";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -44,6 +45,30 @@ function initialBool(key: string, fallback: boolean): boolean {
 
 type NavIcon = "trade" | "options" | "swing" | "quant" | "analytics";
 
+const NAV_ITEMS: Array<{ id: WorkspaceTab; label: string; title: string; key: string }> = [
+  { id: "trade", label: "Scalp & chart", title: "Scalp & Chart", key: "1" },
+  { id: "options", label: "Options & flow", title: "Options & Flow", key: "2" },
+  { id: "swing", label: "Swing portfolio", title: "Swing Portfolio", key: "3" },
+  { id: "quant", label: "Quant & audit", title: "Quant & Audit", key: "4" },
+  { id: "analytics", label: "Analytics & P&L", title: "Analytics & Performance", key: "5" },
+];
+
+function HxIcon({ name }: { name: "bell" | "bell-off" | "sun" | "moon" | "panel" }) {
+  const p: Record<string, JSX.Element> = {
+    bell: <path d="M6 8a6 6 0 1 1 12 0c0 7 3 8 3 8H3s3-1 3-8M10 20a2 2 0 0 0 4 0" />,
+    "bell-off": <path d="M6 8a6 6 0 0 1 9.5-4.9M18 8c0 7 3 8 3 8H8M3 16s3-1 3-8M10 20a2 2 0 0 0 4 0M3 3l18 18" />,
+    sun: <><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" /></>,
+    moon: <path d="M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z" />,
+    panel: <><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M9 4v16" /></>,
+  };
+  return (
+    <svg className="hx-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {p[name]}
+    </svg>
+  );
+}
+
+
 /** 18px stroke icons for the workspace rail (replaces emoji, which render inconsistently and ignore theme colour). */
 function WsIcon({ name }: { name: NavIcon }) {
   const paths: Record<NavIcon, JSX.Element> = {
@@ -72,6 +97,11 @@ export function App() {
   const [analyticsDays, setAnalyticsDays] = useState<number>(30);
   const [chartTf, setChartTf] = useState<"1m" | "5m" | "15m">("5m");
   const [theme, setTheme] = useState<"dark" | "light">(initialTheme);
+  const [palette, setPalette] = useState<string>(() => {
+    const s = typeof window !== "undefined" ? window.localStorage.getItem("nifty50_palette") : null;
+    return s && DARK_PALETTES[s] ? s : DEFAULT_PALETTE;
+  });
+  applyDarkPalette(palette, theme);
   const [railCollapsed, setRailCollapsed] = useState<boolean>(() => initialBool("nifty50_rail_collapsed", false));
   const [alertsOn, setAlertsOn] = useState<boolean>(() => initialBool("nifty50_alerts_on", true));
   const [armed, setArmed] = useState<ArmedOrder | null>(null);
@@ -107,7 +137,10 @@ export function App() {
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
     window.localStorage.setItem("nifty50_theme", theme);
-  }, [theme]);
+    window.localStorage.setItem("nifty50_palette", palette);
+    document.documentElement.setAttribute("data-palette", palette);
+    applyDarkPalette(palette, theme);
+  }, [theme, palette]);
 
   useEffect(() => {
     window.localStorage.setItem("nifty50_rail_collapsed", railCollapsed ? "1" : "0");
@@ -351,51 +384,72 @@ export function App() {
 
   return (
     <div>
-      <header className="app-header">
-        <div className="brand-row">
-          <div className="brand-badge">
-            <span>N50</span>
-          </div>
-          <div className="brand-spot-block">
-            <div className="brand-eyebrow">Nifty 50 scalp desk</div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <span key={tick.n} className={`spot-px ${tick.dir}`}>{spotPrice ? spotPrice.toFixed(1) : "—"}</span>
-              {dayChg != null && (
-                <span className={`spot-chg mono ${pnlCls(dayChg)}`} title={`Since today's open ${dayOpen?.toFixed(1)}`}>
-                  {dayChg > 0 ? "▲ " : dayChg < 0 ? "▼ " : ""}
-                  {fmtSgn(dayChg, 1)}
-                  {dayChgPct != null && ` (${dayChgPct >= 0 ? "+" : ""}${dayChgPct.toFixed(2)}%)`}
-                </span>
-              )}
+      <header className={`hx ${railCollapsed ? "rail-collapsed" : ""}`}>
+        <div className="hx-brand">
+          <div className="hx-mark" aria-hidden="true">N50</div>
+          {!railCollapsed && (
+            <div className="hx-brand-txt">
+              <strong>Nifty desk</strong>
+              <span>Scalp terminal</span>
             </div>
-          </div>
+          )}
+          <button
+            type="button"
+            className="hx-icon-btn hx-collapse"
+            aria-expanded={!railCollapsed}
+            onClick={() => setRailCollapsed((c) => !c)}
+            title={railCollapsed ? "Expand sidebar" : "Collapse sidebar for a wider chart"}
+            aria-label={railCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+          >
+            <HxIcon name="panel" />
+          </button>
+        </div>
 
-          {/* Point 28: Equity lives solely in RiskStrip so there is only ONE equity figure on screen */}
-          <div className="hdr-kv tabular">
-            <div className="hdr-metric-pill">
-              <span className="k">Regime</span>
-              <span className={`v ${R?.regime === "UP" ? "up" : R?.regime === "DOWN" ? "down" : ""}`}>{R?.regime || "—"}</span>
-            </div>
-            <div className="hdr-metric-pill">
-              <span className="k">vs VWAP</span>
-              <span className={`v ${R?.vwap ? pnlCls(R.price - R.vwap) : ""}`}>{R?.vwap ? `${fmtSgn(R.price - R.vwap, 1)}p` : "—"}</span>
-            </div>
-            <div className="hdr-metric-pill">
-              <span className="k">{activeTf} ATR / cost</span>
-              <span className="v">{R ? `${R.atr_pts}p / ${R.live_cost_pts ?? R.cost_pts}p` : "—"}</span>
-            </div>
-            {D?.chain?.pcr != null && (
-              <div className="hdr-metric-pill">
-                <span className="k">PCR / OI bias</span>
-                <span className={`v ${D.chain.oi_lean === "CALL" ? "up" : D.chain.oi_lean === "PUT" ? "down" : ""}`}>
-                  {D.chain.pcr} · {D.chain.oi_lean || "BAL"}
-                </span>
-              </div>
+        <div className="hx-quote">
+          <div className="hx-sym">
+            <span className={`hx-live-dot ${statusPillCls}`} aria-hidden="true" />
+            <span>NIFTY 50</span>
+            <span className={`hx-feed-txt ${statusPillCls}`} data-testid="header-feed-status" title={statusPillText}>
+              {statusPillText}
+            </span>
+          </div>
+          <div className="hx-px-row">
+            <span key={tick.n} className={`spot-px hx-px ${tick.dir}`}>{spotPrice ? spotPrice.toFixed(1) : "—"}</span>
+            {dayChg != null && (
+              <span className={`hx-chg tabular ${pnlCls(dayChg)}`} title={`Since today's open ${dayOpen?.toFixed(1)}`}>
+                {dayChg > 0 ? "▲ " : dayChg < 0 ? "▼ " : ""}
+                {fmtSgn(dayChg, 1)}
+                {dayChgPct != null && ` (${dayChgPct >= 0 ? "+" : ""}${dayChgPct.toFixed(2)}%)`}
+              </span>
             )}
           </div>
         </div>
 
-        <div className="hdr-controls">
+        {/* Point 28: Equity lives solely in RiskStrip so there is only ONE equity figure on screen */}
+        <dl className="hx-metrics tabular">
+          <div>
+            <dt>Regime</dt>
+            <dd className={R?.regime === "UP" ? "up" : R?.regime === "DOWN" ? "down" : ""}>{R?.regime || "—"}</dd>
+          </div>
+          <div>
+            <dt>vs VWAP</dt>
+            <dd className={R?.vwap ? pnlCls(R.price - R.vwap) : ""}>{R?.vwap ? `${fmtSgn(R.price - R.vwap, 1)}p` : "—"}</dd>
+          </div>
+          <div>
+            <dt>{activeTf} ATR / cost</dt>
+            <dd>{R ? `${R.atr_pts}p / ${R.live_cost_pts ?? R.cost_pts}p` : "—"}</dd>
+          </div>
+          {D?.chain?.pcr != null && (
+            <div>
+              <dt>PCR / OI bias</dt>
+              <dd className={D.chain.oi_lean === "CALL" ? "up" : D.chain.oi_lean === "PUT" ? "down" : ""}>
+                {D.chain.pcr} · {D.chain.oi_lean || "BAL"}
+              </dd>
+            </div>
+          )}
+        </dl>
+
+        <div className="hx-actions">
           <AngelModeSwitch
             execStatus={D?.execution_mode}
             isLiveBackend={isLiveMoney}
@@ -408,76 +462,82 @@ export function App() {
               void qc.invalidateQueries({ queryKey: ["state"] });
             }}
           />
-          <span className={`status-pill ${statusPillCls}`} data-testid="header-feed-status">
-            <span className="status-beacon" /><span>{statusPillText}</span>
-          </span>
-          <button className={`btn alert-toggle ${alertsOn ? "on" : ""}`} onClick={toggleAlerts} title="Sound + browser notification alerts on entry, exit, trail arm, and 2-of-3 reversal">
-            {alertsOn ? "Alerts on" : "Alerts muted"}
+          <button
+            type="button"
+            className={`hx-icon-btn ${alertsOn ? "on" : ""}`}
+            onClick={toggleAlerts}
+            aria-pressed={alertsOn}
+            aria-label={alertsOn ? "Alerts on" : "Alerts muted"}
+            title={`${alertsOn ? "Alerts on" : "Alerts muted"} — sound + notification on entry, exit, trail arm and reversal`}
+          >
+            <HxIcon name={alertsOn ? "bell" : "bell-off"} />
           </button>
-          <div className="theme-switch" role="group" aria-label="Color theme">
-            <button className={theme === "light" ? "on" : ""} onClick={(e) => switchTheme("light", { x: e.clientX, y: e.clientY })} title="Light mode [T]">Light</button>
-            <button className={theme === "dark" ? "on" : ""} onClick={(e) => switchTheme("dark", { x: e.clientX, y: e.clientY })} title="Dark mode [T]">Dark</button>
-          </div>
+          <button
+            type="button"
+            className="hx-icon-btn"
+            onClick={(e) => switchTheme(theme === "dark" ? "light" : "dark", { x: e.clientX, y: e.clientY })}
+            aria-label={theme === "dark" ? "Light mode" : "Dark mode"}
+            title={`${theme === "dark" ? "Light" : "Dark"} mode [T]`}
+          >
+            <HxIcon name={theme === "dark" ? "sun" : "moon"} />
+          </button>
         </div>
       </header>
 
-      <div className={`nordic-shell ${railCollapsed ? "collapsed" : ""}`}>
-        <aside className="nordic-rail">
-          <div>
-            <button
-              className="rail-collapse-btn"
-              aria-expanded={!railCollapsed}
-              onClick={() => setRailCollapsed((c) => !c)}
-              title={railCollapsed ? "Expand sidebar" : "Collapse sidebar for wider chart & position panel"}
-            >
-              {railCollapsed ? "›" : "‹ Collapse"}
-            </button>
-            <nav className="ws-nav" aria-label="4 Primary Workspaces">
-              <button className={`ws-btn ${tab === "trade" ? "on" : ""}`} onClick={() => setTab("trade")} title="Scalp & Chart [1]">
-                <span><WsIcon name="trade" />{!railCollapsed && <span>{`Scalp & chart${P ? " •" : ""}`}</span>}</span>
-                {!railCollapsed && <span className="ws-hk mono">1</span>}
+      <div className={`sx-shell ${railCollapsed ? "collapsed" : ""}`}>
+        <aside className="sb" aria-label="Workspaces">
+          <nav className="sb-nav" aria-label="5 Primary Workspaces">
+            {NAV_ITEMS.map((it) => (
+              <button
+                key={it.id}
+                type="button"
+                className={`sb-item ${tab === it.id ? "on" : ""}`}
+                aria-current={tab === it.id ? "page" : undefined}
+                onClick={() => setTab(it.id)}
+                title={`${it.title} [${it.key}]`}
+              >
+                <WsIcon name={it.id} />
+                {!railCollapsed && <span className="sb-label">{it.label}</span>}
+                {!railCollapsed && it.id === "trade" && P && <span className="sb-badge" title="Open position">LIVE</span>}
+                {!railCollapsed && <kbd className="sb-kbd">{it.key}</kbd>}
+                {railCollapsed && it.id === "trade" && P && <span className="sb-dot" aria-label="Open position" />}
               </button>
-              <button className={`ws-btn ${tab === "options" ? "on" : ""}`} onClick={() => setTab("options")} title="Options & Flow [2]">
-                <span><WsIcon name="options" />{!railCollapsed && <span>Options & flow</span>}</span>
-                {!railCollapsed && <span className="ws-hk mono">2</span>}
-              </button>
-              <button className={`ws-btn ${tab === "swing" ? "on" : ""}`} onClick={() => setTab("swing")} title="Swing Portfolio [3]">
-                <span><WsIcon name="swing" />{!railCollapsed && <span>Swing portfolio</span>}</span>
-                {!railCollapsed && <span className="ws-hk mono">3</span>}
-              </button>
-              <button className={`ws-btn ${tab === "quant" ? "on" : ""}`} onClick={() => setTab("quant")} title="Quant & Audit [4]">
-                <span><WsIcon name="quant" />{!railCollapsed && <span>Quant & audit</span>}</span>
-                {!railCollapsed && <span className="ws-hk mono">4</span>}
-              </button>
-              <button className={`ws-btn ${tab === "analytics" ? "on" : ""}`} onClick={() => setTab("analytics")} title="Analytics & Performance [5]">
-                <span><WsIcon name="analytics" />{!railCollapsed && <span>Analytics & P&L</span>}</span>
-                {!railCollapsed && <span className="ws-hk mono">5</span>}
-              </button>
-            </nav>
+            ))}
+          </nav>
+
+          <div className={`sb-session tabular ${railCollapsed ? "mini" : ""}`}>
+            {!railCollapsed && <div className="sb-session-title">Session</div>}
+            {[
+              {
+                k: "Feeds",
+                v: port?.ledger_ok === false ? "Ledger error" : !D?.open ? "Closed" : gates.feedOk ? "Fresh" : "Stale",
+                tone: port?.ledger_ok === false ? "bad" : !D?.open ? "idle" : gates.feedOk ? "ok" : "bad",
+              },
+              {
+                k: "Net beta",
+                v: `${fmtSgn(port?.net_beta_pct || 0, 0)}%`,
+                tone: Math.abs(Number(port?.net_beta_pct || 0)) > 45 ? "warn" : "idle",
+              },
+              { k: "Model gate", v: edgeProven ? "Live-ready" : "Paper", tone: edgeProven ? "ok" : "warn" },
+            ].map((row) => (
+              <div key={row.k} className="sb-session-row" title={`${row.k}: ${row.v}`}>
+                <span className={`sb-tone ${row.tone}`} aria-hidden="true" />
+                {!railCollapsed && (
+                  <>
+                    <span className="sb-k">
+                      {row.k}
+                      {row.k === "Net beta" && (
+                        <InfoTip text="Net directional Nifty exposure across open stocks & options (+ = bullish, − = bearish, capped at ±60%)." />
+                      )}
+                    </span>
+                    <span className="sb-v">{row.v}</span>
+                  </>
+                )}
+              </div>
+            ))}
           </div>
 
-          {!railCollapsed && (
-            <div className="rail-health tabular">
-              <div style={{ fontWeight: 750, marginBottom: 2 }}>Session &amp; Risk Gate</div>
-              <div className="rail-health-row">
-                <span className="mut">Feeds</span>
-                <span className={!D?.open ? "mut" : gates.feedOk && port?.ledger_ok !== false ? "up" : "down"}>
-                  {port?.ledger_ok === false ? "✗ Ledger Err" : !D?.open ? "Closed" : gates.feedOk ? "✓ Fresh" : "✗ Stale"}
-                </span>
-              </div>
-              <div className="rail-health-row">
-                <span className="mut">
-                  Net Beta{" "}
-                  <InfoTip text="Net directional Nifty exposure across open stocks & options (+ = bullish, − = bearish, capped at ±60%)." />
-                </span>
-                <span style={{ fontWeight: 700 }}>{fmtSgn(port?.net_beta_pct || 0, 0)}% β</span>
-              </div>
-              <div className="rail-health-row">
-                <span className="mut">Model Gate</span>
-                <span className={edgeProven ? "up" : "warn"}>{edgeProven ? "Live-Ready" : "Paper"}</span>
-              </div>
-            </div>
-          )}
+          {!railCollapsed && <div className="sb-foot">1–5 switch desks · T theme</div>}
         </aside>
 
         <main className="nordic-stage tab-enter" key={tab}>
@@ -499,6 +559,7 @@ export function App() {
 
           {tab === "trade" && (
             <TradeWorkspace
+              key={theme + palette}
               D={D} S={S} R={R} C={C} P={P} M={M} bars={barsQ.data || []} chartTf={chartTf} setChartTf={setChartTf}
               theme={theme} livePrice={liveTick.price} sseConnected={liveTick.sseConnected} sharedEq={sharedEq}
               edgeProven={edgeProven} gates={gates} armed={armed} cancelArm={cancelArm} nowMs={nowMs}

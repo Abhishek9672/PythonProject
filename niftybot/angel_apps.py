@@ -220,3 +220,28 @@ def entry_limit_prices(paper_prem: float, ltp: float | None = None) -> tuple[flo
         return round(round(x / 0.05) * 0.05, 2)
 
     return _tick(first), _tick(cap)
+
+
+def latest_unused_sell_fill(broker: Any, tsym: str, used: set, entry_oid: str = "") -> float | None:
+    """A position was found already flat at the broker (its stop filled while the order status could not be read):
+    take the real exit price from today's order book - the latest completed SELL of this contract that no earlier
+    trade has already claimed. Returns None when the book cannot be read or has no such order."""
+    book_fn = getattr(broker, "_book", None)
+    if not callable(book_fn):
+        return None
+    try:
+        rows = list(book_fn() or [])
+    except Exception as exc:
+        log.warning("[LIVE] Order book unreadable for %s exit price: %s", tsym, exc)
+        return None
+    sells = [o for o in rows
+             if str(o.get("tradingsymbol") or "") == tsym and str(o.get("transactiontype") or "").upper() == "SELL"
+             and str(o.get("status") or "").lower() == "complete" and str(o.get("orderid") or "") not in used
+             and str(o.get("orderid") or "") != entry_oid and float(o.get("averageprice") or 0) > 0]
+    if not sells:
+        return None
+    o = sells[-1]
+    used.add(str(o.get("orderid")))
+    log.info("[LIVE] %s was already flat at Angel - exit fill %s @ %s (order %s)", tsym, o.get("filledshares"),
+             o.get("averageprice"), o.get("orderid"))
+    return float(o["averageprice"])

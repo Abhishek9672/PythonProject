@@ -221,16 +221,20 @@ def manage_scalp_tick(
         pos["trailed"] = True
         pos["rupee_trailed"] = True
 
-    # 3-Tier Option Profit-Lock Shield (Live + Practice playbooks):
+    # 4-Tier Option Profit-Lock Shield (Live + Practice playbooks):
+    # - Tier 0 (+4.0 net opt pts, ~Rs 260/lot): stop to breakeven + costs (10-Dec: 10 of 86 practice trades peaked
+    #   Rs 200-700/lot and still closed red; this alone turns them into scratches)
     # - Tier 1 (+6.0 net opt pts, ~+Rs 1,950 on 5L): lock +1.25 net opt pts so green scalps never turn red
     # - Tier 2 (+8.5 net opt pts): lock max(2.5, 42% of peak_opt)
     # - Tier 3 (+14.0 net opt pts): lock max(2.5, 58% of peak_opt)
     live_1lot_opt_floor: Optional[float] = None
     is_shield_book = is_live_pos or str(pos.get("kind") or "") == "practice"
-    if trail and is_shield_book and peak_opt >= 6.0:
+    if trail and is_shield_book and peak_opt >= 4.0:
         pos["trailed"] = True
         pos["one_lot_shield_armed"] = True
-        if peak_opt >= 14.0:
+        if peak_opt < 6.0:
+            live_1lot_opt_floor = 0.0          # Tier 0: breakeven after costs
+        elif peak_opt >= 14.0:
             live_1lot_opt_floor = round(max(2.5, 0.58 * peak_opt), 2)
         elif peak_opt >= 8.5:
             live_1lot_opt_floor = round(max(2.5, 0.42 * peak_opt), 2)
@@ -307,7 +311,7 @@ def manage_scalp_tick(
             return "profit_trail", net_rs, opt_pts
         return ("trail_stop" if pos.get("trailed") and pts > 0 else "stop"), net_rs, opt_pts
     if live_1lot_opt_floor is not None and opt_pts <= live_1lot_opt_floor:
-        return "profit_trail", net_rs, opt_pts
+        return ("breakeven_lock" if live_1lot_opt_floor <= 0.0 else "profit_trail"), net_rs, opt_pts
     if net_rs <= -hard_loss_cap_rs:
         return "rupee_stop", net_rs, opt_pts
 

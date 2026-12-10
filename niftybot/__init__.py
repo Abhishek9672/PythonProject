@@ -44,6 +44,8 @@ MODULES = (
     "context_filter",
     "scalp_pipeline",
     "ma_filter",
+    "pipeline_reasons",
+    "option_recorder",
     "portfolio_risk",
     "scalp_engine",
     "docgen",
