@@ -66,6 +66,16 @@ class ExecutionModeSwitchRequest(BaseModel):
     allow_pilot_override: bool = False
 
 
+class DayLockSettingsRequest(BaseModel):
+    """Day profit lock settings from the dashboard (Rs)."""
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: Optional[bool] = None
+    target_rs: Optional[float] = Field(default=None, ge=0, le=1_000_000)
+    keep_frac_above: Optional[float] = Field(default=None, ge=0, le=1)
+    daily_loss_cap_rs: Optional[float] = Field(default=None, ge=0, le=1_000_000)
+
+
 class WatchdogResumeResponse(BaseModel):
     ok: bool = True
     halted: bool = False

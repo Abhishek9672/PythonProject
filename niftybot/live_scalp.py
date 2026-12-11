@@ -6,6 +6,8 @@ partial exits and startup reconciliation. Broker classes themselves live in `bro
 """
 from __future__ import annotations
 
+import json
+import os
 import threading
 import time
 import uuid
@@ -117,7 +119,8 @@ class LiveScalpProtectionAdapter:
     4. A SELL that is still working is remembered (`exit_pending_order_id`) and polled; it is never re-sent.
     5. Entries carry a unique order tag. If the placement call errors, the order book is searched for the tag
        before deciding the order did not reach the exchange; an unknown outcome keeps the position on watch.
-    6. The research-only practice stream can never be mirrored to real orders (`mirror_practice` is always False).
+    6. The practice (8-playbook) stream is mirrored to real orders only when `mirror_practice` is on; mirrored
+       entries must still pass the live safety gates and the day profit lock in `ScalpEngine`.
     """
 
     TERMINAL = ("complete", "rejected", "cancelled")
@@ -227,6 +230,30 @@ class LiveScalpProtectionAdapter:
             log.warning("[LIVE] Broker funds unavailable (%s) - new live entries blocked", exc)
             self._cash_cache = (now_m, 0.0)
             return 0.0
+
+    def day_pnl(self, settings: dict, max_age_s: float = 3.0) -> dict:
+        """Account-wide real net P&L for today (broker position book, minus estimated charges), cached briefly.
+        On a broker error the last good reading is returned with its age, so callers can fail closed."""
+        from .day_lock import estimate_charges
+
+        now_m = time.monotonic()
+        cache = getattr(self, "_pnl_cache", None)
+        if cache is not None and now_m - cache["_t"] < max_age_s:
+            return {**cache, "age_s": round(now_m - cache["_t"], 1)}
+        if not hasattr(self.broker, "nfo_day_pnl"):
+            return {"ok": False, "error": "broker cannot report day P&L"}
+        try:
+            raw = self.broker.nfo_day_pnl()
+        except Exception as exc:
+            log.warning("[LIVE] Day P&L unavailable: %s", exc)
+            if cache is not None:
+                return {**cache, "ok": False, "error": str(exc)[:120], "age_s": round(now_m - cache["_t"], 1)}
+            return {"ok": False, "error": str(exc)[:120]}
+        charges = estimate_charges(int(raw.get("orders") or 0), float(raw.get("turnover_rs") or 0.0), settings)
+        out = {**raw, "ok": True, "charges_rs": charges, "net_rs": round(float(raw["gross_rs"]) - charges, 2),
+               "source": "broker", "_t": now_m}
+        self._pnl_cache = out
+        return {**out, "age_s": 0.0}
 
     @staticmethod
     def entry_block_reason(now: datetime) -> str | None:
@@ -849,12 +876,63 @@ class LiveScalpProtectionAdapter:
             self._lock.release()
 
     # ---- exits ----------------------------------------------------------------------------------------------
+    def _used_oids_file(self) -> Any:
+        from . import config as _c
+
+        return _c.BASE_DIR / f"live_used_exit_orders_{_c.today_ist()}.json"
+
+    def _load_used_exit_oids(self) -> set[str]:
+        """Exit orders already matched to a trade today. Saved to disk so a restart cannot match the same SELL twice."""
+        cur = getattr(self, "_used_exit_oids", None)
+        if cur is not None:
+            return cur
+        used: set[str] = set()
+        try:
+            f = self._used_oids_file()
+            if f.exists():
+                used = {str(x) for x in json.loads(f.read_text())}
+        except Exception as exc:
+            log.warning("[LIVE] Could not read used exit orders: %s", exc)
+        self._used_exit_oids = used
+        return used
+
+    def _save_used_exit_oids(self) -> None:
+        try:
+            f = self._used_oids_file()
+            tmp = f.with_suffix(".tmp")
+            tmp.write_text(json.dumps(sorted(self._load_used_exit_oids())))
+            os.replace(tmp, f)
+        except Exception as exc:
+            log.warning("[LIVE] Could not save used exit orders: %s", exc)
+
     def _broker_exit_fill(self, pos: dict, tsym: str, qty: int) -> float | None:  # real exit price when already flat
-        self._used_exit_oids: set[str] = getattr(self, "_used_exit_oids", None) or set()
-        return latest_unused_sell_fill(self.broker, tsym, self._used_exit_oids, str(pos.get("entry_order_id") or ""))
+        """Real exit price for a position found already flat at the broker.
+        First the position's own SL-L order (by id), then the latest unclaimed completed SELL of the contract."""
+        used = self._load_used_exit_oids()
+        sl_oid = str(pos.get("sl_order_id") or pos.get("_last_sl_order_id") or "")
+        if sl_oid and sl_oid not in used:
+            try:
+                o = self._order_status(sl_oid) or {}
+            except Exception:
+                o = {}
+            if str(o.get("status") or "").lower() == "complete" and float(o.get("averageprice") or o.get("avg_price") or 0) > 0:
+                used.add(sl_oid)
+                self._save_used_exit_oids()
+                return float(o.get("averageprice") or o.get("avg_price"))
+        px = latest_unused_sell_fill(self.broker, tsym, used, str(pos.get("entry_order_id") or ""))
+        if px is not None:
+            self._save_used_exit_oids()
+        else:
+            pos["live_exit_price_unknown"] = True
+            log.error("[LIVE] %s closed at the broker but no exit fill was found - trade saved at the paper price; "
+                      "check the Angel trade book", tsym)
+            self._audit("LIVE_SCALP_EXIT_PRICE_UNKNOWN", {"tradingsymbol": tsym, "sl_order_id": sl_oid})
+        return px
 
     def _mark_closed(self, pos: dict, how: str, avg: float | None) -> None:
         pos["live_closed"] = True
+        if pos.get("sl_order_id"):
+            pos["_last_sl_order_id"] = pos.get("sl_order_id")
         pos.pop("exit_pending_order_id", None)
         pos.pop("exit_pending_tag", None)
         pos.pop("sl_order_id", None)
@@ -1193,11 +1271,14 @@ class LiveScalpProtectionAdapter:
         if not open_positions:
             self._active_live_pos = None
             if getattr(paper, "pos", None) is not None and (paper.pos.get("sl_order_id") or paper.pos.get("live_opened")):
+                # Closed at the broker while the bot was down: keep the position so the engine writes its trade row
+                # at the real exit price (SL-L order or latest unclaimed SELL). Dropping it hid the loss from the
+                # P&L, the loss cap and the day profit lock.
                 old_sym = str(paper.pos.get("sl_tradingsymbol") or paper.pos.get("live_tradingsymbol") or paper.pos.get("side") or "")
-                paper.pos = None
-                s1_write_open_pos(None, unrealised_rs=0.0)
-                self._audit("LIVE_SCALP_RECONCILED_FLAT", {"closed_at_broker": old_sym, "ts": now_dt.isoformat()})
-                return {"ok": True, "action": "cleared_closed_at_broker", "symbol": old_sym}
+                px = self._broker_exit_fill(paper.pos, old_sym, self._live_qty(paper.pos))
+                self._mark_closed(paper.pos, "sl_filled_at_broker", px)
+                self._audit("LIVE_SCALP_RECONCILED_FLAT", {"closed_at_broker": old_sym, "avg_price": px, "ts": now_dt.isoformat()})
+                return {"ok": True, "action": "closed_at_broker_settle", "symbol": old_sym, "avg_price": px}
             self._audit("LIVE_SCALP_RECONCILED_OK", {"open": 0, "ts": now_dt.isoformat()})
             return {"ok": True, "action": "flat", "open": 0}
 
@@ -1242,6 +1323,17 @@ class LiveScalpProtectionAdapter:
                              live_token=tok, live_qty=qty)
 
         matching_sl = [o for o in sl_orders if str(o.get("tradingsymbol")) == tsym]
+        if matching_sl and int(matching_sl[0].get("qty") or qty) < qty:
+            # The stop covers only part of the position: replace it with one for the full quantity.
+            short_sl = matching_sl[0]
+            try:
+                cancelled = bool(self.broker.cancel_option_sl_limit(str(short_sl["id"])))
+            except Exception as exc_c:
+                cancelled = False
+                log.error("[LIVE] Could not cancel partial SL %s (%s) - keeping it", short_sl.get("id"), exc_c)
+            if cancelled:
+                self._audit("LIVE_SCALP_RECONCILE_PARTIAL_SL", {"tradingsymbol": tsym, "sl_qty": short_sl.get("qty"), "qty": qty})
+                matching_sl = []
         if matching_sl:
             sl0 = matching_sl[0]
             paper.pos.update(

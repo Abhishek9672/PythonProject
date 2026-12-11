@@ -2,8 +2,8 @@
 Description=NIFTY 50 FastAPI + DuckDB Terminal Web Service
 After=network-online.target
 Wants=network-online.target
-StartLimitIntervalSec=300
-StartLimitBurst=3
+# Never stop restarting: giving up after 3 tries left a live position unmanaged for 43 minutes on 11-Dec.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -15,11 +15,11 @@ Environment="PYTHONUNBUFFERED=1"
 Environment="TZ=Asia/Kolkata"
 ExecStart=/opt/niftybot/.venv/bin/python -m niftybot.api_server --host 127.0.0.1 --port 8050 --no-browser --no-worker
 Restart=on-failure
-RestartSec=5
+RestartSec=10
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/opt/niftybot/data /opt/niftybot/config /opt/niftybot/docs /opt/niftybot/.env /opt/niftybot/logs
+ReadWritePaths=/opt/niftybot/data /opt/niftybot/config /opt/niftybot/docs /opt/niftybot/.env /opt/niftybot/logs -/opt/niftybot/web
 
 [Install]
 WantedBy=multi-user.target

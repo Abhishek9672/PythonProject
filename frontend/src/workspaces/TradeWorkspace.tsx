@@ -87,7 +87,7 @@ export function TradeWorkspace({
           <section className="card cx-card">
             <div className="sec-bar cx-head">
               <div>
-                <div className="sec-title">Nifty 50 · price action</div>
+                <div className="sec-title">Nifty 50 chart</div>
                 <div className="sec-sub">
                   {D?.history_days || 0} days of history · regime shading and today&apos;s entries and exits
                 </div>
@@ -354,7 +354,7 @@ export function TradeWorkspace({
           <section className="card">
             <div className="sec-bar">
               <div>
-                <span className="sec-title">Paper Scalps &amp; Recent Trade Tape</span>
+                <span className="sec-title">Recent trades</span>
                 {D?.spec_freeze && (
                   <div className="sec-sub tabular">
                     Spec {D.spec_freeze.version} frozen since {D.spec_freeze.frozen_date} · Forward proof{" "}
@@ -614,7 +614,7 @@ export function TradeWorkspace({
 
           <section className="card">
             <div className="sec-bar">
-              <span className="sec-title">Index Tick Tape</span>
+              <span className="sec-title">Price ticks</span>
               <span className={`chip ${isFeedLive ? "ok" : ""}`} data-testid="tape-status-chip">
                 {tapeBadgeText}
               </span>

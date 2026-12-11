@@ -509,20 +509,27 @@ class TelegramCommandPoller:
         details.append("KILL_SWITCH armed")
 
         scalp = getattr(nb, "_ACTIVE_SCALP", None)
-        if scalp is not None and getattr(scalp.paper, "pos", None) is not None:
-            pos = dict(scalp.paper.pos)
+        closed_any = False
+        # Both books: real mirrored trades live in the practice book, signal/manual trades in the paper book.
+        for book_name in ("paper", "practice"):
+            book = getattr(scalp, book_name, None) if scalp is not None else None
+            if book is None or getattr(book, "pos", None) is None:
+                continue
+            pos = dict(book.pos)
             px = float(scalp.last_px or pos.get("entry") or 25000.0)
             now_dt = datetime.now(_cfg.IST)
             oc_pub = scalp.chain.public() if getattr(scalp, "chain", None) is not None else None
-            closed_row = scalp.paper.close_now(
+            closed_row = book.close_now(
                 px, now_dt, reason="telegram_kill_switch", delta=float(pos.get("delta") or 0.5), chain_pub=oc_pub
             )
-            scalp.invalidate_today()
+            closed_any = True
             if closed_row and closed_row.get("live_exit_pending"):
-                details.append(f"live exit pending for {pos.get('side')} ({closed_row.get('error', 'retry queued')})")
+                details.append(f"{book_name}: live exit pending for {pos.get('side')} ({closed_row.get('error', 'retry queued')})")
             else:
-                details.append(f"closed {pos.get('side')} scalp @ {px:.2f} (SELL confirmed -> SL cancelled)")
-        else:
+                details.append(f"{book_name}: closed {pos.get('side')} scalp @ {px:.2f}")
+        if scalp is not None and closed_any:
+            scalp.invalidate_today()
+        if not closed_any:
             details.append("no open scalp position")
         return "; ".join(details)
 

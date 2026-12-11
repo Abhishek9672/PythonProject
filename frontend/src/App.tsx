@@ -15,6 +15,7 @@ import {
 } from "./api";
 import { AngelModeSwitch } from "./components/AngelModeSwitch";
 import { InfoTip, useTradeAlerts } from "./components/InfoTip";
+import { DayLockBar } from "./components/DayLockBar";
 import { RiskStrip } from "./components/RiskStrip";
 import {
   evaluateTicketGates,
@@ -29,6 +30,7 @@ import { OptionsWorkspace } from "./workspaces/OptionsWorkspace";
 import { QuantWorkspace } from "./workspaces/QuantWorkspace";
 import { SwingWorkspace } from "./workspaces/SwingWorkspace";
 import { TargetWorkspace } from "./workspaces/TargetWorkspace";
+import { TodayWorkspace } from "./workspaces/TodayWorkspace";
 import { TradeWorkspace } from "./workspaces/TradeWorkspace";
 
 function initialTheme(): "dark" | "light" {
@@ -44,15 +46,20 @@ function initialBool(key: string, fallback: boolean): boolean {
   return v === null ? fallback : v === "1";
 }
 
-type NavIcon = "trade" | "options" | "swing" | "quant" | "analytics" | "target";
+type NavIcon = "today" | "trade" | "options" | "swing" | "quant" | "analytics" | "target";
 
-const NAV_ITEMS: Array<{ id: WorkspaceTab; label: string; title: string; key: string }> = [
-  { id: "trade", label: "Scalp & chart", title: "Scalp & Chart", key: "1" },
-  { id: "options", label: "Options & flow", title: "Options & Flow", key: "2" },
-  { id: "swing", label: "Swing portfolio", title: "Swing Portfolio", key: "3" },
-  { id: "quant", label: "Quant & audit", title: "Quant & Audit", key: "4" },
-  { id: "analytics", label: "Analytics & P&L", title: "Analytics & Performance", key: "5" },
-  { id: "target", label: "Target AIM", title: "Target AIM", key: "6" },
+const NAV_ITEMS: Array<{ id: WorkspaceTab; label: string; short: string; title: string; key: string; group: "trade" | "review" }> = [
+  { id: "today", label: "Today", short: "Today", title: "Today: money, goal and day lock", key: "0", group: "trade" },
+  { id: "trade", label: "Scalp & chart", short: "Trade", title: "Scalp & Chart", key: "1", group: "trade" },
+  { id: "options", label: "Options & flow", short: "Options", title: "Options & Flow", key: "2", group: "trade" },
+  { id: "analytics", label: "Analytics & P&L", short: "P&L", title: "Analytics & Performance", key: "5", group: "review" },
+  { id: "target", label: "Target AIM", short: "Goal", title: "Target AIM", key: "6", group: "review" },
+  { id: "swing", label: "Swing portfolio", short: "Swing", title: "Swing Portfolio", key: "3", group: "review" },
+  { id: "quant", label: "Quant & audit", short: "Audit", title: "Quant & Audit", key: "4", group: "review" },
+];
+const NAV_GROUPS: Array<{ id: "trade" | "review"; label: string }> = [
+  { id: "trade", label: "Trade" },
+  { id: "review", label: "Review" },
 ];
 
 function HxIcon({ name }: { name: "bell" | "bell-off" | "sun" | "moon" | "panel" }) {
@@ -74,6 +81,7 @@ function HxIcon({ name }: { name: "bell" | "bell-off" | "sun" | "moon" | "panel"
 /** 18px stroke icons for the workspace rail (replaces emoji, which render inconsistently and ignore theme colour). */
 function WsIcon({ name }: { name: NavIcon }) {
   const paths: Record<NavIcon, JSX.Element> = {
+    today: <><circle cx="12" cy="12" r="8" /><path d="M12 8v4l3 2" /></>,
     trade: <path d="M3 17l5-6 4 3 7-9M15 5h4v4" />,
     options: (
       <>
@@ -102,7 +110,7 @@ function WsIcon({ name }: { name: NavIcon }) {
 
 export function App() {
   const qc = useQueryClient();
-  const [tab, setTab] = useState<WorkspaceTab>("trade");
+  const [tab, setTab] = useState<WorkspaceTab>("today");
   const [analyticsDays, setAnalyticsDays] = useState<number>(30);
   const [chartTf, setChartTf] = useState<"1m" | "5m" | "15m">("5m");
   const [theme, setTheme] = useState<"dark" | "light">(initialTheme);
@@ -345,6 +353,7 @@ export function App() {
       if (shouldIgnoreGlobalShortcut(ev)) return;
       const k = ev.key.toLowerCase();
       if (k === "t") switchTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark");
+      if (k === "0") setTab("today");
       if (k === "1") setTab("trade");
       if (k === "2") setTab("options");
       if (k === "3") setTab("swing");
@@ -445,20 +454,20 @@ export function App() {
         {/* Point 28: Equity lives solely in RiskStrip so there is only ONE equity figure on screen */}
         <dl className="hx-metrics tabular">
           <div>
-            <dt>Regime</dt>
+            <dt>Trend</dt>
             <dd className={R?.regime === "UP" ? "up" : R?.regime === "DOWN" ? "down" : ""}>{R?.regime || "—"}</dd>
           </div>
           <div>
-            <dt>vs VWAP</dt>
+            <dt>Price vs VWAP</dt>
             <dd className={R?.vwap ? pnlCls(R.price - R.vwap) : ""}>{R?.vwap ? `${fmtSgn(R.price - R.vwap, 1)}p` : "—"}</dd>
           </div>
           <div>
-            <dt>{activeTf} ATR / cost</dt>
+            <dt>{activeTf} move / cost</dt>
             <dd>{R ? `${R.atr_pts}p / ${R.live_cost_pts ?? R.cost_pts}p` : "—"}</dd>
           </div>
           {D?.chain?.pcr != null && (
             <div>
-              <dt>PCR / OI bias</dt>
+              <dt>Put/call ratio</dt>
               <dd className={D.chain.oi_lean === "CALL" ? "up" : D.chain.oi_lean === "PUT" ? "down" : ""}>
                 {D.chain.pcr} · {D.chain.oi_lean || "BAL"}
               </dd>
@@ -503,22 +512,27 @@ export function App() {
 
       <div className={`sx-shell ${railCollapsed ? "collapsed" : ""}`}>
         <aside className="sb" aria-label="Workspaces">
-          <nav className="sb-nav" aria-label="6 Primary Workspaces">
-            {NAV_ITEMS.map((it) => (
-              <button
-                key={it.id}
-                type="button"
-                className={`sb-item ${tab === it.id ? "on" : ""}`}
-                aria-current={tab === it.id ? "page" : undefined}
-                onClick={() => setTab(it.id)}
-                title={`${it.title} [${it.key}]`}
-              >
-                <WsIcon name={it.id} />
-                {!railCollapsed && <span className="sb-label">{it.label}</span>}
-                {!railCollapsed && it.id === "trade" && P && <span className="sb-badge" title="Open position">LIVE</span>}
-                {!railCollapsed && <kbd className="sb-kbd">{it.key}</kbd>}
-                {railCollapsed && it.id === "trade" && P && <span className="sb-dot" aria-label="Open position" />}
-              </button>
+          <nav className="sb-nav" aria-label="Primary workspaces">
+            {NAV_GROUPS.map((g) => (
+              <div key={g.id} className="sb-group">
+                {!railCollapsed && <div className="sb-group-label">{g.label}</div>}
+                {NAV_ITEMS.filter((it) => it.group === g.id).map((it) => (
+                  <button
+                    key={it.id}
+                    type="button"
+                    className={`sb-item ${tab === it.id ? "on" : ""}`}
+                    aria-current={tab === it.id ? "page" : undefined}
+                    onClick={() => setTab(it.id)}
+                    title={`${it.title} [${it.key}]`}
+                  >
+                    <WsIcon name={it.id} />
+                    {!railCollapsed && <span className="sb-label">{it.label}</span>}
+                    {!railCollapsed && it.id === "trade" && P && <span className="sb-badge" title="Open position">LIVE</span>}
+                    {!railCollapsed && <kbd className="sb-kbd">{it.key}</kbd>}
+                    {railCollapsed && it.id === "trade" && P && <span className="sb-dot" aria-label="Open position" />}
+                  </button>
+                ))}
+              </div>
             ))}
           </nav>
 
@@ -554,26 +568,37 @@ export function App() {
             ))}
           </div>
 
-          {!railCollapsed && <div className="sb-foot">1–6 switch desks · T theme</div>}
+          {!railCollapsed && <div className="sb-foot">0–6 switch desks · T theme</div>}
         </aside>
 
         <main className="nordic-stage tab-enter" key={tab}>
-          <RiskStrip port={port} sharedEq={sharedEq} cap={cap} />
+          {tab !== "today" && <DayLockBar lock={D?.day_lock} onOpen={() => setTab("today")} />}
+          {tab !== "today" && <RiskStrip port={port} sharedEq={sharedEq} cap={cap} />}
 
           {degradedReasons.length > 0 && D?.open && (
             <div className="degraded-banner">
-              <span>⚠ Safety Gate Active: {Array.from(new Set(degradedReasons)).slice(0, 3).join(" · ")}</span>
+              <span>Safety pause: {Array.from(new Set(degradedReasons)).slice(0, 3).join(" · ")}</span>
               <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-                <span>New entries paused · Open stops remain active</span>
+                <span>No new trades for now · open stops stay in place</span>
                 {degradedReasons.some((r) => r.toLowerCase().includes("watchdog")) && (
                   <button type="button" className="btn btn-sm" onClick={() => void resumeWatchdog()}>
-                    Resume Bot
+                    Resume bot
                   </button>
                 )}
               </span>
             </div>
           )}
 
+          {tab === "today" && (
+            <TodayWorkspace
+              D={D} token={token} isLiveMoney={isLiveMoney}
+              onSaved={(note) => {
+                showToast(note);
+                void qc.invalidateQueries({ queryKey: ["scalp"] });
+              }}
+              openTrade={() => setTab("trade")}
+            />
+          )}
           {tab === "trade" && (
             <TradeWorkspace
               key={theme + palette}
@@ -611,12 +636,26 @@ export function App() {
         </main>
       </div>
 
+      <nav className="mb-nav" aria-label="Workspaces">
+        {NAV_ITEMS.map((it) => (
+          <button
+            key={it.id}
+            type="button"
+            className={`mb-item ${tab === it.id ? "on" : ""}`}
+            aria-current={tab === it.id ? "page" : undefined}
+            onClick={() => setTab(it.id)}
+            title={it.title}
+          >
+            <WsIcon name={it.id} />
+            <span>{it.short}</span>
+            {it.id === "trade" && P && <span className="mb-dot" aria-label="Open position" />}
+          </button>
+        ))}
+      </nav>
       <footer className="app-footer">
+        <span>Capital ₹{Math.round(cap).toLocaleString("en-IN")}</span>
         <span>
-          NIFTY 50 Pro Terminal · Unified Capital ₹{Math.round(cap).toLocaleString("en-IN")} · FastAPI + DuckDB/Parquet + React
-        </span>
-        <span>
-          Charts powered by{" "}
+          Charts by{" "}
           <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">
             TradingView Lightweight Charts™
           </a>

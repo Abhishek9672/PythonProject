@@ -1,0 +1,180 @@
+import { useEffect, useState } from "react";
+import { postJson } from "../api";
+import { fmtRs, pnlCls } from "../gates";
+import type { DayLockSettings, DayLockState, ScalpState } from "../types";
+import "../today.css";
+
+interface TodayProps {
+  D: ScalpState | null | undefined;
+  token: string;
+  isLiveMoney: boolean;
+  onSaved: (note: string) => void;
+  openTrade: () => void;
+}
+
+const rs = (n: number | null | undefined) => (n == null ? "—" : `₹${Math.round(n).toLocaleString("en-IN")}`);
+
+/** Home desk: today's money first. How far to the goal, what is locked, what can still be risked, and why. */
+export function TodayWorkspace({ D, token, isLiveMoney, onSaved, openTrade }: TodayProps) {
+  const lock: DayLockState | undefined = D?.day_lock;
+  const s = lock?.settings;
+  const [formState, setForm] = useState<DayLockSettings | null>(null);
+  // Before the first effect has run (and in a static render) the form shows the saved settings.
+  const form = formState ?? (s ? { ...s } : null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+
+  useEffect(() => {
+    if (s && formState === null) setForm({ ...s });
+  }, [s, formState]);
+
+  const net = lock?.net_rs ?? 0;
+  const target = s?.target_rs || 0;
+  const scaleMax = Math.max(target * 1.5, lock?.peak_rs || 0, net, 1);
+  const scaleMin = Math.min(-(s?.daily_loss_cap_rs || 0), net, 0);
+  const span = scaleMax - scaleMin || 1;
+  const at = (v: number) => `${((v - scaleMin) / span) * 100}%`;
+
+  const save = async () => {
+    if (!form) return;
+    setBusy(true);
+    setErr("");
+    try {
+      const { status, data } = await postJson<{ ok?: boolean; error?: string }>("/api/day_lock/settings", { ...form }, token);
+      if (status === 200 && data.ok) onSaved("Day lock settings saved");
+      else setErr(data.error || "Could not save the settings");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resume = async () => {
+    setBusy(true);
+    try {
+      const { status } = await postJson("/api/day_lock/resume", {}, token);
+      onSaved(status === 200 ? "Trading resumed. The locked amount still applies." : "Could not resume");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const P = D?.position;
+  const prac = D?.practice?.position;
+  const todayRows = (D?.today?.trades as unknown[] | undefined)?.length;
+
+  if (!lock || !s || !form) {
+    return (
+      <section className="td">
+        <div className="td-hero"><p className="td-muted">Waiting for today's figures from the server…</p></div>
+      </section>
+    );
+  }
+
+  const headline = lock.halted
+    ? "Stopped for today"
+    : lock.locked
+      ? `${rs(lock.floor_rs)} is locked in`
+      : net >= 0
+        ? `${rs(Math.max(0, target - net))} to today's goal`
+        : `${rs(s.daily_loss_cap_rs + net)} before today's loss limit`;
+
+  return (
+    <section className="td" data-testid="today-desk">
+      <div className={`td-hero ${lock.halted ? "stopped" : lock.locked ? "locked" : ""}`}>
+        <div className="td-hero-top">
+          <div>
+            <div className="td-k">{isLiveMoney ? "Real money today, after estimated charges" : "Paper today (signal trades)"}</div>
+            <div className={`td-net tabular ${pnlCls(net)}`}>{lock.net_rs == null ? "—" : fmtRs(net)}</div>
+            <div className="td-headline">{headline}</div>
+          </div>
+          <div className="td-badges">
+            <span className={`td-badge ${lock.halted ? "bad" : lock.locked ? "ok" : "idle"}`}>
+              {lock.halted ? "No new trades" : lock.locked ? "Profit locked" : "Trading"}
+            </span>
+            {!lock.pnl_ok && lock.source === "broker" && <span className="td-badge bad">Angel P&L not updating</span>}
+            {lock.risk_mult < 1 && !lock.halted && <span className="td-badge warn">Half risk after a give-back</span>}
+            {lock.paused_until && <span className="td-badge warn">Paused to {lock.paused_until.slice(11, 16)}</span>}
+          </div>
+        </div>
+
+        <div className="td-scale" aria-label="Today's P&L against the loss limit, the goal and the locked floor">
+          <div className="td-scale-zero" style={{ left: at(0) }} />
+          {s.daily_loss_cap_rs > 0 && <div className="td-mark loss" style={{ left: at(-s.daily_loss_cap_rs) }}><span>limit −{rs(s.daily_loss_cap_rs)}</span></div>}
+          {target > 0 && <div className="td-mark goal" style={{ left: at(target) }}><span>goal {rs(target)}</span></div>}
+          {lock.floor_rs != null && <div className="td-mark floor" style={{ left: at(lock.floor_rs) }}><span>kept {rs(lock.floor_rs)}</span></div>}
+          <div className={`td-dot ${pnlCls(net)}`} style={{ left: at(net) }} title={`Now ${fmtRs(net)}`} />
+          {lock.peak_rs > 0 && <div className="td-peak" style={{ left: at(lock.peak_rs) }} title={`Best today ${rs(lock.peak_rs)}`} />}
+        </div>
+
+        <div className="td-cards tabular">
+          <div className="td-card"><span>Best today</span><strong>{rs(lock.peak_rs)}</strong></div>
+          <div className="td-card"><span>Locked</span><strong>{lock.floor_rs == null ? "Not yet" : rs(lock.floor_rs)}</strong></div>
+          <div className="td-card"><span>Can still risk</span><strong>{lock.risk_budget_rs == null ? "No limit" : rs(lock.risk_budget_rs)}</strong></div>
+          <div className="td-card"><span>Charges (est.)</span><strong>{lock.charges_rs == null ? "—" : rs(lock.charges_rs)}</strong></div>
+        </div>
+
+        {lock.reason && <p className="td-reason">{lock.reason}</p>}
+        {lock.halted && (
+          <div className="td-actions">
+            <button type="button" className="btn" disabled={busy} onClick={() => void resume()}>Resume trading today</button>
+            <span className="td-muted">The locked amount stays. Falling back to it stops trading again.</span>
+          </div>
+        )}
+      </div>
+
+      <div className="td-grid">
+        <div className="td-panel">
+          <h3>Right now</h3>
+          <ul className="td-list">
+            <li><span>Signal position</span><strong>{P ? `${P.side} ${fmtRs(P.rs)}` : "None"}</strong></li>
+            <li><span>Playbook position</span><strong>{prac ? `${prac.side} ${fmtRs(prac.rs)}` : "None"}</strong></li>
+            <li><span>Trades closed today</span><strong>{todayRows ?? "—"}</strong></li>
+            <li><span>P&L source</span><strong>{lock.source === "broker" ? "Angel account (all machines)" : "Paper book"}</strong></li>
+          </ul>
+          <button type="button" className="btn btn-sm" onClick={openTrade}>Open the chart and ticket</button>
+        </div>
+
+        <div className="td-panel">
+          <h3>Day lock settings</h3>
+          <label className="td-field">
+            <span>Lock in this much once made (₹)</span>
+            <input type="number" min={0} step={100} value={form.target_rs}
+              onChange={(e) => setForm({ ...form, target_rs: Number(e.target.value) })} />
+          </label>
+          <label className="td-field">
+            <span>Keep this share of profit above it (%)</span>
+            <input type="number" min={0} max={100} step={5} value={Math.round(form.keep_frac_above * 100)}
+              onChange={(e) => setForm({ ...form, keep_frac_above: Number(e.target.value) / 100 })} />
+          </label>
+          <label className="td-field">
+            <span>Stop the day at this loss (₹)</span>
+            <input type="number" min={0} step={100} value={form.daily_loss_cap_rs}
+              onChange={(e) => setForm({ ...form, daily_loss_cap_rs: Number(e.target.value) })} />
+          </label>
+          <label className="td-check">
+            <input type="checkbox" checked={form.enabled} onChange={(e) => setForm({ ...form, enabled: e.target.checked })} />
+            <span>Day lock on</span>
+          </label>
+          <div className="td-actions">
+            <button type="button" className="btn" disabled={busy} onClick={() => void save()}>Save</button>
+            {err && <span className="down">{err}</span>}
+          </div>
+          <p className="td-muted">
+            Example: with ₹3,000 and 50%, reaching ₹4,000 keeps ₹3,500. If today falls back to the kept amount, every
+            live position is closed and no new trades start. This protects most of a good day, but a fast move or a
+            gap can close it a little below the kept amount, and no setting can promise a profit.
+          </p>
+        </div>
+
+        <div className="td-panel">
+          <h3>Today's log</h3>
+          {lock.events.length === 0 ? (
+            <p className="td-muted">Nothing yet.</p>
+          ) : (
+            <ul className="td-log">{lock.events.slice().reverse().map((e, i) => <li key={i}>{e}</li>)}</ul>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}

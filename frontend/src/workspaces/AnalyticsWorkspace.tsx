@@ -194,7 +194,7 @@ function ExecutionFlowDiagram({
     <div className="an-card an-flow-card an-fade-up" style={{ animationDelay: "60ms" }}>
       <div className="an-card-hdr" style={{ marginBottom: 10 }}>
         <div>
-          <div className="an-card-title">Live Execution &amp; Risk-Protection Pipeline</div>
+          <div className="an-card-title">How each live order is protected</div>
           <div className="an-card-sub">Interactive architecture flow — hover or click any stage box to inspect live metrics</div>
         </div>
         <span className="an-flow-pill">
@@ -367,7 +367,7 @@ function EquityAreaChart({
     <div className="an-card an-eq-card an-fade-up" style={{ animationDelay: "120ms" }}>
       <div className="an-eq-head">
         <div>
-          <div className="an-card-title">Equity curve</div>
+          <div className="an-card-title">Account value over time</div>
           <div className="an-card-sub">{modeLabel} · cumulative P&amp;L after each closed trade</div>
         </div>
         {points.length > 0 && (
@@ -801,7 +801,7 @@ export function AnalyticsWorkspace({ data, loading, days, onDaysChange, defaultM
         <div className="an-card an-fade-up" style={{ animationDelay: "160ms" }}>
           <div className="an-card-hdr">
             <div>
-              <div className="an-card-title">Session-by-Session Daily P&amp;L</div>
+              <div className="an-card-title">Profit and loss by day</div>
               <div className="an-card-sub">Hover any day bar for Win%, Gross +₹ / -₹ &amp; trade count</div>
             </div>
           </div>
@@ -851,7 +851,7 @@ export function AnalyticsWorkspace({ data, loading, days, onDaysChange, defaultM
         <div className="an-card an-fade-up" style={{ animationDelay: "200ms" }}>
           <div className="an-card-hdr">
             <div>
-              <div className="an-card-title">Market Regime Attribution</div>
+              <div className="an-card-title">Profit by market type</div>
               <div className="an-card-sub">Hover a regime row for Expectancy, PF &amp; Capture %</div>
             </div>
           </div>
@@ -902,7 +902,7 @@ export function AnalyticsWorkspace({ data, loading, days, onDaysChange, defaultM
         <div className="an-card an-fade-up" style={{ animationDelay: "240ms" }}>
           <div className="an-card-hdr">
             <div>
-              <div className="an-card-title">Exit Mechanism Attribution</div>
+              <div className="an-card-title">Profit by how trades closed</div>
               <div className="an-card-sub">Hover an exit reason for Avg Win/Loss &amp; Capture %</div>
             </div>
           </div>
@@ -955,7 +955,7 @@ export function AnalyticsWorkspace({ data, loading, days, onDaysChange, defaultM
         <div className="an-card an-fade-up" style={{ animationDelay: "260ms" }}>
           <div className="an-card-hdr">
             <div>
-              <div className="an-card-title">Strategy &amp; Hit-and-Try Playbook Leaderboard</div>
+              <div className="an-card-title">Strategies ranked by profit</div>
               <div className="an-card-sub">Hover any strategy row for Best/Worst trade &amp; lot volume</div>
             </div>
           </div>
@@ -1016,7 +1016,7 @@ export function AnalyticsWorkspace({ data, loading, days, onDaysChange, defaultM
         <div className="an-card an-fade-up" style={{ animationDelay: "300ms" }}>
           <div className="an-card-hdr">
             <div>
-              <div className="an-card-title">{selectedMode === "real" ? "Real Broker Trade Tape" : "Paper & Hit-and-Try Trade Tape"}</div>
+              <div className="an-card-title">{selectedMode === "real" ? "Real trades at Angel" : "Paper and practice trades"}</div>
               <div className="an-card-sub">Hover any row for exact In/Out time, Peak ₹ &amp; Capture %</div>
             </div>
             <div className="nx-filter-bar">

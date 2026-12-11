@@ -2,6 +2,9 @@ import { expect, test } from "@playwright/test";
 
 test("Order ticket end-to-end flow: arm -> confirm -> blocked by gate -> flatten", async ({ page, request }) => {
   await page.goto("/");
+  // The app opens on the Today desk (day profit lock); the ticket lives on the Scalp & chart desk.
+  await expect(page.getByTestId("today-desk").or(page.getByText("Waiting for today's figures"))).toBeVisible();
+  await page.locator(".sb-item", { hasText: "Scalp & chart" }).click();
 
   // 0. Verify DecisionBar, execution-mode badge, and dual-theme switcher
   await expect(page.getByTestId("decision-bar")).toBeVisible();

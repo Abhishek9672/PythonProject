@@ -1,0 +1,192 @@
+/* ==========================================================================
+   Redesign layer (11-Dec). Loaded last, so it sets the final look.
+   - One card style for every screen (card, nx-card, an-card, an-hero-card, td-panel).
+   - One title and caption size everywhere.
+   - Grouped sidebar (Trade / Review).
+   - A phone layout: two-row header, no sidebar, a tab bar at the bottom,
+     every grid stacked to one column and wide tables scroll sideways.
+   ========================================================================== */
+
+:root { --card-r: 14px; --card-pad: 18px; --gap: 16px; }
+
+/* ---------- one card style ---------- */
+.card,
+.nx-card,
+.an-card,
+.an-hero-card,
+.td-panel {
+  border-radius: var(--card-r);
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+  box-shadow: var(--card-sheen);
+}
+.nx-card:hover,
+.an-card:hover,
+.an-hero-card:hover { border-color: var(--border-hi); }
+
+/* ---------- one title and caption size ---------- */
+.sec-title,
+.nx-card-title,
+.an-card-title,
+.an-hero-title,
+.td-panel h3 {
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  text-transform: none;
+  color: var(--ink);
+}
+.sec-sub,
+.an-card-sub,
+.an-hero-sub,
+.dk-small { font-size: 12px; color: var(--muted); }
+.nx-card-hdr,
+.an-card-hdr,
+.sec-bar { gap: 10px; margin-bottom: 12px; }
+
+/* page header: a clear title, then the status line */
+.dk-head { padding-bottom: 14px; margin-bottom: 4px; border-bottom: 1px solid var(--border); }
+.dk-title { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
+
+/* tables: quiet headers, clear rows, numbers lined up */
+.dk-table th {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: none;
+  letter-spacing: 0;
+  border-bottom: 1px solid var(--border);
+}
+.dk-table td { border-bottom: 1px solid var(--border); }
+.dk-table tbody tr:last-child td { border-bottom: 0; }
+.dk-table tbody tr:hover td { background: color-mix(in srgb, var(--ink) 3%, transparent); }
+
+/* safety banner reads as a calm notice, not an alarm */
+.degraded-banner { border-radius: var(--card-r); }
+
+/* ---------- grouped sidebar ---------- */
+.sb-nav { gap: 14px; }
+.sb-group { display: flex; flex-direction: column; gap: 2px; }
+.sb-group-label {
+  padding: 0 10px 4px;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--faint);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.sx-shell.collapsed .sb-group + .sb-group { border-top: 1px solid var(--border); padding-top: 12px; }
+
+/* ---------- phone tab bar (hidden on wider screens) ---------- */
+.mb-nav { display: none; }
+
+@media (max-width: 820px) {
+  :root { --card-pad: 14px; --gap: 12px; }
+
+  /* header: brand mark + price on the first row, controls on the second */
+  .hx,
+  .hx.rail-collapsed {
+    grid-template-columns: auto minmax(0, 1fr);
+    height: auto;
+    row-gap: 6px;
+    padding: 8px 12px;
+  }
+  .hx-brand,
+  .hx.rail-collapsed .hx-brand { border-right: 0; padding: 0; flex-direction: row; }
+  .hx-brand-txt,
+  .hx-collapse,
+  .hx-metrics { display: none; }
+  .hx-quote { padding: 0 0 0 10px; }
+  .spot-px.hx-px { font-size: 20px !important; }
+  .hx-feed-txt { max-width: 46vw; }
+  .hx-actions {
+    grid-column: 1 / -1;
+    padding: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .hx-actions::-webkit-scrollbar { display: none; }
+  .hx-actions > * { flex: none; }
+
+  /* no sidebar; the tab bar replaces it */
+  .sx-shell,
+  .sx-shell.collapsed { grid-template-columns: minmax(0, 1fr); min-height: 0; }
+  .sb { display: none; }
+  .nordic-stage { padding: 12px 12px calc(84px + env(safe-area-inset-bottom)); }
+  .app-footer { display: none; }
+
+  .mb-nav {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 50;
+    display: flex;
+    justify-content: space-between;
+    gap: 2px;
+    padding: 6px 6px calc(6px + env(safe-area-inset-bottom));
+    background: var(--glass-hdr);
+    backdrop-filter: saturate(1.4) blur(18px);
+    -webkit-backdrop-filter: saturate(1.4) blur(18px);
+    border-top: 1px solid var(--border);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .mb-nav::-webkit-scrollbar { display: none; }
+  .mb-item {
+    position: relative;
+    flex: 1 0 52px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    padding: 6px 2px;
+    border: 0;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--muted);
+    font: 600 10.5px/1 var(--font-ui);
+    cursor: pointer;
+  }
+  .mb-item .ws-ico { width: 20px; height: 20px; }
+  .mb-item.on { color: var(--accent); background: var(--accent-dim); }
+  .mb-item:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+  .mb-dot { position: absolute; top: 4px; right: 14px; width: 7px; height: 7px; border-radius: 50%; background: var(--down); }
+
+  /* every page grid becomes one column */
+  .dk-grid > *,
+  .dk-grid > .dk-span-6 { grid-column: 1 / -1; }
+  .trade-layout,
+  .grid-2,
+  .grid-3,
+  .nx-bento-2,
+  .nx-bento-3,
+  .nx-bento-4,
+  .an-kpi-grid,
+  .an-mid-grid,
+  .an-bot-grid,
+  .td-grid { grid-template-columns: minmax(0, 1fr) !important; }
+  .nx-sector-grid,
+  .nx-asset-grid,
+  .risk-strip { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+
+  /* page header stacks; its numbers wrap two to a row */
+  .dk-head { flex-direction: column; align-items: stretch; gap: 10px; }
+  .dk-head-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 0; }
+  .dk-head-stat { border-left: 0 !important; padding-left: 0 !important; }
+  .dk-title { font-size: 18px; }
+
+  /* wide tables scroll sideways instead of squashing */
+  .dk-table,
+  .table-scroll table { display: block; overflow-x: auto; white-space: nowrap; }
+
+  /* bigger touch targets */
+  .btn { min-height: 38px; }
+  .seg button { min-height: 32px; }
+}
+
+@media (max-width: 420px) {
+  .nx-sector-grid,
+  .nx-asset-grid,
+  .risk-strip { grid-template-columns: minmax(0, 1fr) !important; }
+}

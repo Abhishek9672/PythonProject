@@ -33,6 +33,8 @@ export function AngelModeSwitch({
   const [liveLots, setLiveLots] = useState<number>(execStatus?.live_lots || 5);
   const [mirrorPractice, setMirrorPractice] = useState<boolean>(execStatus?.mirror_practice ?? true);
   const [confirmReal, setConfirmReal] = useState<boolean>(false);
+  // The forward-test evidence gate is skipped only when this is ticked, for today only.
+  const [skipEvidence, setSkipEvidence] = useState<boolean>(false);
   const evidence = execStatus?.live_evidence;
   const learner = execStatus?.playbook_learning;
   const [showCreds, setShowCreds] = useState<boolean>(!execStatus?.configured);
@@ -147,7 +149,7 @@ export function AngelModeSwitch({
           live_lots: liveLots,
           mirror_practice: mirrorPractice,
           confirm_live: true,
-          allow_pilot_override: true,
+          allow_pilot_override: skipEvidence,
         },
         token,
       );
@@ -380,6 +382,19 @@ export function AngelModeSwitch({
                     <code>producttype=&quot;INTRADAY&quot;</code>) to my Angel One account.
                   </span>
                 </label>
+                {evidence && !evidence.ok && (
+                  <label className="angel-chk warn-chk" data-testid="skip-evidence">
+                    <input
+                      type="checkbox"
+                      checked={skipEvidence}
+                      onChange={(e) => setSkipEvidence(e.target.checked)}
+                    />
+                    <span>
+                      Trade live today even though the strategy has <strong>not proven an edge</strong> yet. This lasts
+                      for today only; the day profit lock and loss cap still apply.
+                    </span>
+                  </label>
+                )}
               </div>
 
               {msg && (

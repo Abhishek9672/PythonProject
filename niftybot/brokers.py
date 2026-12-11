@@ -821,6 +821,28 @@ class AngelOneBroker(LiveOrders):
                 })
         return out
 
+    def nfo_day_pnl(self) -> dict:
+        """Today's NFO intraday P&L for the whole account, from Angel's position book (closed and open rows).
+        Covers trades from any machine on this account. Gross of charges; raises if the broker cannot answer."""
+        r = self._api(self.api.position)
+        if not r or not r.get("status"):
+            raise HoldingsUnavailable(f"NFO positions call failed: {(r or {}).get('message')}")
+        gross = turnover = 0.0
+        open_qty = 0
+        for p in r.get("data") or []:
+            if str(p.get("exchange", "")).upper() != "NFO" or str(p.get("producttype", "")).upper() not in ("INTRADAY", "MIS"):
+                continue
+            buy_amt = float(p.get("buyamount") or 0.0)
+            sell_amt = float(p.get("sellamount") or 0.0)
+            net_q = int(float(p.get("netqty") or 0))
+            ltp = float(p.get("ltp") or 0.0)
+            gross += sell_amt - buy_amt + net_q * ltp
+            turnover += buy_amt + sell_amt
+            open_qty += abs(net_q)
+        orders = sum(1 for o in self._book()
+                     if str(o.get("exchange", "")).upper() == "NFO" and str(o.get("status", "")).lower() == "complete")
+        return {"gross_rs": round(gross, 2), "turnover_rs": round(turnover, 2), "orders": orders, "open_qty": open_qty}
+
     def open_nfo_sl_orders(self) -> list[dict]:
         """Point 22: Return working NFO SELL stop-loss (`STOPLOSS_LIMIT` / `STOPLOSS_MARKET`) orders at Angel One."""
         out: list[dict] = []
@@ -1257,6 +1279,25 @@ class ZerodhaBroker(LiveOrders):
                         "product": "MIS",
                     })
         return out
+
+    def nfo_day_pnl(self) -> dict:
+        """Today's NFO MIS P&L for the whole account from Kite positions (gross of charges)."""
+        rows = (self.k.positions() or {}).get("net")
+        if rows is None:
+            raise HoldingsUnavailable("Kite positions returned no data")
+        gross = turnover = 0.0
+        open_qty = 0
+        for p in rows:
+            if str(p.get("exchange", "")).upper() != "NFO" or str(p.get("product", "")).upper() != "MIS":
+                continue
+            buy_v, sell_v = float(p.get("buy_value") or 0.0), float(p.get("sell_value") or 0.0)
+            q = int(p.get("quantity") or 0)
+            gross += sell_v - buy_v + q * float(p.get("last_price") or 0.0)
+            turnover += buy_v + sell_v
+            open_qty += abs(q)
+        orders = sum(1 for o in (self.k.orders() or [])
+                     if str(o.get("exchange", "")).upper() == "NFO" and str(o.get("status", "")).upper() == "COMPLETE")
+        return {"gross_rs": round(gross, 2), "turnover_rs": round(turnover, 2), "orders": orders, "open_qty": open_qty}
 
     def open_nfo_sl_orders(self) -> list[dict]:
         """Point 22: Return working NFO SELL SL orders on Zerodha Kite Connect."""

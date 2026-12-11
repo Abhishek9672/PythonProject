@@ -98,6 +98,7 @@ class ProdScalpConfig(_FrozenConfigMapping):
     max_directional_positions: int = 2
     # Deterministic tick-level rupee stop, profit-only trail & dead-money scratch
     max_position_loss_rs: float = 2000.0      # hard net rupee stop per 1m scalp position
+    live_mirror_min_ev_pts: float = 0.0       # practice trades copied to Angel need at least this expected value
     tf5m_risk_pct: float = 2.5                # max % of capital at ATR stop on 5m/15m scalps (₹2,500 on ₹1L)
     tf5m_max_position_loss_rs: float = 2500.0 # hard per-position stop budget for 5m/15m scalps
     trail_arm_net_rs: float = 2150.0          # arm ₹2,000 trail ONLY once net profit >= +₹2,150 (locks >= +₹150 net)

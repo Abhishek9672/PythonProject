@@ -106,7 +106,7 @@ export function QuantWorkspace({ D, M, H, lake, reconcile, edgeProven, resumeWat
       <div className="dk-grid">
         <section className="nx-card dk-span-8">
           <div className="nx-card-hdr">
-            <div className="nx-card-title">Forward test</div>
+            <div className="nx-card-title">Live proof so far</div>
             {sf && (
               <span className={`chip ${sf.frozen ? "ok" : "warn"}`}>
                 {sf.frozen ? `Frozen since ${sf.frozen_date}` : "Spec modified"}
@@ -252,7 +252,7 @@ export function QuantWorkspace({ D, M, H, lake, reconcile, edgeProven, resumeWat
         {bias && (
           <section className="nx-card dk-span-5">
             <div className="nx-card-hdr">
-              <div className="nx-card-title">Selection-bias audit</div>
+              <div className="nx-card-title">Luck check</div>
               <InfoTip text="Penalises the edge for every setup and threshold that was tried, so luck is not mistaken for skill." />
             </div>
             <StatStrip
@@ -277,7 +277,7 @@ export function QuantWorkspace({ D, M, H, lake, reconcile, edgeProven, resumeWat
         {curve.length > 0 && (
           <section className={`nx-card ${bias ? "dk-span-7" : "dk-span-12"}`}>
             <div className="nx-card-hdr">
-              <div className="nx-card-title">EV threshold sensitivity</div>
+              <div className="nx-card-title">Profit by entry threshold</div>
               <span className="chip warn dk-small">{isAnecdotal ? `Anecdotal on ${maxCurveTr} trades` : "Unproven until forward trades"}</span>
             </div>
             <table className="dk-table tabular">
@@ -346,7 +346,7 @@ export function QuantWorkspace({ D, M, H, lake, reconcile, edgeProven, resumeWat
 
         <section className="nx-card dk-span-6">
           <div className="nx-card-hdr">
-            <div className="nx-card-title">Data lake</div>
+            <div className="nx-card-title">Stored data</div>
             <span className="chip mono dk-small">{lake?.engine || "duckdb"}</span>
           </div>
           <table className="dk-table tabular">

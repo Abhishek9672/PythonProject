@@ -19,7 +19,9 @@ log = logging.getLogger("niftybot.scheduler")
 class TradingScheduler:
     """Wraps APScheduler BackgroundScheduler with coalesced, single-instance market & ops jobs."""
 
-    def __init__(self) -> None:
+    def __init__(self, telegram_commands: bool = True) -> None:
+        # Only one process may poll Telegram commands, or /kill can land in the process that holds no position.
+        self._telegram_commands = bool(telegram_commands)
         self.scheduler = BackgroundScheduler(
             timezone=_cfg.IST,
             job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 15},
@@ -92,7 +94,7 @@ class TradingScheduler:
         from .mac_guard import TelegramCommandPoller
 
         self._tg_poller = TelegramCommandPoller()
-        if self._tg_poller.enabled:
+        if self._tg_poller.enabled and getattr(self, "_telegram_commands", True):
             self.scheduler.add_job(
                 self._tg_poller.poll_once,
                 trigger=IntervalTrigger(seconds=5.0, timezone=_cfg.IST),

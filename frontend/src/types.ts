@@ -1,4 +1,4 @@
-export type WorkspaceTab = "trade" | "options" | "swing" | "quant" | "analytics" | "target";
+export type WorkspaceTab = "today" | "trade" | "options" | "swing" | "quant" | "analytics" | "target";
 
 export interface BarPoint {
   time: number;
@@ -479,6 +479,33 @@ export interface AngelExecutionStatus {
   };
 }
 
+/** Day profit lock + real-money daily loss cap (server: niftybot/day_lock_engine.py). */
+export interface DayLockSettings {
+  enabled: boolean;
+  target_rs: number;
+  keep_frac_above: number;
+  daily_loss_cap_rs: number;
+}
+
+export interface DayLockState {
+  settings: DayLockSettings;
+  net_rs: number | null;
+  gross_rs?: number | null;
+  charges_rs?: number | null;
+  source?: "broker" | "paper" | string | null;
+  pnl_ok: boolean;
+  peak_rs: number;
+  floor_rs: number | null;
+  locked: boolean;
+  halted: boolean;
+  reason: string;
+  risk_budget_rs: number | null;
+  risk_mult: number;
+  paused_until: string;
+  events: string[];
+  updated?: string;
+}
+
 export interface ScalpState {
   status: string;
   open: boolean;
@@ -494,6 +521,7 @@ export interface ScalpState {
   live: ScalpReading | null;
   position: ScalpPosition | null;
   execution_mode?: AngelExecutionStatus;
+  day_lock?: DayLockState;
   decision?: BackendDecisionSummary;
   pipeline?: SixStagePipeline;
   day_context?: DayContextData;

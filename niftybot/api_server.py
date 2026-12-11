@@ -32,6 +32,7 @@ from .scheduler import TradingScheduler
 from .schemas import (
     AngelCredentialsRequest,
     BarPointSchema,
+    DayLockSettingsRequest,
     ExecutionModeSwitchRequest,
     HealthResponse,
     LakehouseSummaryResponse,
@@ -120,6 +121,8 @@ def _start_live_runtime(spawn_worker: bool = True, live: bool = False, broker: s
 
     scalp = nb.ScalpEngine(feed, publish=nb._scalp_set, enforce_prod=True, live_adapter=live_adapter)
     nb._ACTIVE_SCALP = scalp
+    if not _cfg.is_test_runner():
+        scalp.day_lock.start()    # day profit lock + real-money loss cap, checked every 3 s
     if not use_live:
         pm_file = _cfg.BASE_DIR / "practice_mode.json"
         paper_lots = 5
@@ -547,6 +550,48 @@ def create_app(
             sc.invalidate_today()
             nb._scalp_set(sc.state())
         return JSONResponse(status_code=code, content=json.loads(json.dumps(out, default=str)))
+
+    @app.get("/api/day_lock")
+    def get_day_lock() -> JSONResponse:
+        nb = _nb()
+        sc = getattr(nb, "_ACTIVE_SCALP", None)
+        if sc is None:
+            return JSONResponse(status_code=503, content={"error": "scalper not running"})
+        return JSONResponse(content=json.loads(json.dumps(sc.day_lock.public(), default=str)))
+
+    @app.post("/api/day_lock/settings")
+    def post_day_lock_settings(
+        request: Request,
+        req: DayLockSettingsRequest,
+        x_token: Optional[str] = Header(default=None, alias="X-Token"),
+    ) -> JSONResponse:
+        if not _verify_same_origin(request, hosts) or not _verify_csrf_token(x_token):
+            return JSONResponse(status_code=403, content={"error": "forbidden"})
+        from .day_lock import save_settings
+        from .day_lock_engine import DayLockMonitor
+
+        nb = _nb()
+        saved = save_settings(DayLockMonitor._settings_file(), req.model_dump(exclude_none=True))
+        sc = getattr(nb, "_ACTIVE_SCALP", None)
+        if sc is not None:
+            sc.day_lock.tick()
+            nb._scalp_set(sc.state())
+        return JSONResponse(content={"ok": True, "settings": saved})
+
+    @app.post("/api/day_lock/resume")
+    def post_day_lock_resume(
+        request: Request,
+        x_token: Optional[str] = Header(default=None, alias="X-Token"),
+    ) -> JSONResponse:
+        if not _verify_same_origin(request, hosts) or not _verify_csrf_token(x_token):
+            return JSONResponse(status_code=403, content={"error": "forbidden"})
+        nb = _nb()
+        sc = getattr(nb, "_ACTIVE_SCALP", None)
+        if sc is None:
+            return JSONResponse(status_code=503, content={"error": "scalper not running"})
+        out = sc.day_lock.resume()
+        nb._scalp_set(sc.state())
+        return JSONResponse(content=json.loads(json.dumps(out, default=str)))
 
     @app.get("/api/stream")
     async def stream_sse(request: Request) -> StreamingResponse:

@@ -186,6 +186,7 @@ class ScalpPaper:
             "vwap_dist_atr", "entry_iv", "iv_chg", "peak_opt_pts", "peak_rs", "capture_pct", "trigger"]
 
     def __init__(self, trail: bool = False, realistic: bool = False, persist_open: bool = False, live_adapter=None):
+        self.day_lock = None   # DayLockMonitor, set by ScalpEngine
         self.pos: dict | None = None
         self.last_skip: dict | None = None
         self.trail = trail
@@ -389,6 +390,25 @@ class ScalpPaper:
             elif live_lots_mirror < int(self.live_adapter.pilot_max_lots):
                 log.warning("[LIVE] Angel cash covers only %d of the %d selected lots - sending %d",
                             live_lots_mirror, int(self.live_adapter.pilot_max_lots), live_lots_mirror)
+        lock_live = bool(live_k)
+        lock_paper = bool(self.live_adapter is None and kind in ("signal", "manual"))
+        if self.day_lock is not None and (lock_live or lock_paper):
+            # Day profit lock / real-money loss cap: the planned stop loss of the new trade must fit today's budget.
+            risk_per_lot = (delta * abs(float(st["stop_pts"])) + float(R["cost_pts"])) * s1_account()["lot"]
+            want_l = live_lots_mirror if mirror_prac else lots
+            allowed_l, lock_why = self.day_lock.entry_check(risk_per_lot, want_l, now, live=lock_live)
+            if allowed_l < want_l:
+                if mirror_prac:
+                    if allowed_l <= 0:
+                        live_k, live_lots_mirror, live_skip_note = False, 0, f"day lock: {lock_why} - paper only"
+                    else:
+                        live_lots_mirror = allowed_l
+                elif allowed_l <= 0:
+                    self.last_skip = {"time": now.strftime("%H:%M"), "side": side, "kind": kind,
+                                      "why": f"day lock: {lock_why}", "risk_1lot": round(risk_per_lot, 0)}
+                    return None
+                else:
+                    lots = allowed_l
         prem_used = z["premium"]
         used_rs = round(prem_used * s1_account()["lot"] * lots, 0)
         risk_rs = round((delta * abs(st["stop_pts"]) + R["cost_pts"]) * s1_account()["lot"] * lots, 0)
@@ -403,7 +423,7 @@ class ScalpPaper:
                 self.last_skip = {"time": now.strftime("%H:%M"), "side": side, "kind": kind, "why": fill["reason"],
                                   "risk_1lot": 0}
                 return None
-            lots = max(int(fill["filled_lots"]), paper_std_lots) if paper_std_lots > 0 else int(fill["filled_lots"])
+            lots = max(int(fill["filled_lots"]), paper_std_lots) if paper_std_lots > 0 else min(int(fill["filled_lots"]), lots)
             delta = float(fill["delta"])
             prem_used = float(fill["fill_premium"]) if premium is None else round(float(premium) + fill["entry_slip_pts"], 2)
             lot_sz = s1_account()["lot"]
@@ -622,6 +642,13 @@ class ScalpPaper:
             persist_closed_scalp(row, closed_pos, self.COLS, db_file=_c.DB_FILE)
             if self.persist_open and self.pos is None:
                 s1_write_open_pos(None, unrealised_rs=0.0)
+        counts = (closed_pos.get("live_opened") and not closed_pos.get("live_entry_rejected")) or (
+            self.live_adapter is None and closed_pos.get("kind") in ("signal", "manual"))
+        if self.day_lock is not None and counts:
+            try:
+                self.day_lock.on_live_close(float(row.get("rs") or 0.0), datetime.now(IST))
+            except Exception as exc:
+                log.warning("day lock: close not recorded: %s", exc)
         return row
 
     def close_now(self, price: float, now: datetime, reason: str = "manual exit", delta: float = 0.5,
@@ -747,6 +774,11 @@ class ScalpEngine:
         self.flow = None
         # Item #14: Practice uses the identical realistic microstructure fill/slippage/MTM model as paper
         self.practice = ScalpPaper(trail=True, realistic=True)
+        from .day_lock_engine import DayLockMonitor
+
+        self.day_lock = DayLockMonitor(self)
+        self.paper.day_lock = self.day_lock
+        self.practice.day_lock = self.day_lock
         self.practice_check: dict | None = None
         self.practice_last: datetime | None = None
         self.view30 = lambda: None
@@ -765,8 +797,19 @@ class ScalpEngine:
         """Point 5 & 22: Reconcile open NFO INTRADAY/MIS positions & SL-L orders when `live_adapter` is attached."""
         if self.paper.live_adapter is None:
             return None
-        res = self.paper.live_adapter.reconcile_on_startup(self.paper, now=now or self.clock_fn(), lot_size=s1_account()["lot"],
+        now_r = now or self.clock_fn()
+        res = self.paper.live_adapter.reconcile_on_startup(self.paper, now=now_r, lot_size=s1_account()["lot"],
                                                            spot_fn=lambda: self.last_px)
+        pos_r = self.paper.pos
+        if pos_r is not None and pos_r.get("live_closed") and (pos_r.get("sl_filled_at_broker") or pos_r.get("sl_skipped_market_filled")):
+            why_r = "closed at broker while bot was down" + (" (exit price not found)" if pos_r.get("live_exit_price_unknown") else "")
+            tr_r = self.paper._pop_close_transition(float(self.last_px or pos_r.get("entry") or 0.0), now_r, why_r,
+                                                    float(pos_r.get("delta", 0.5)))
+            if tr_r is not None:
+                row_r = self.paper._flush_close_transition(*tr_r)
+                self.invalidate_today()
+                self._notify_scalp_event(f"SCALP closed at broker while down {row_r.get('side')}: Rs {float(row_r.get('rs') or 0):+,.0f}",
+                                         "WARNING")
         self.live_reconcile_status = res
         return res
 
@@ -1375,10 +1418,43 @@ class ScalpEngine:
         return {**chk, "ok": False, "ma_filter": res,
                 "checks": [*chk.get("checks", []), {"name": "MA trend", "ok": False, "detail": res["detail"]}]}
 
+    def _live_mirror_block(self, chk: dict, R: dict, now: datetime) -> str | None:
+        """Safety checks for a practice trade that would be copied to Angel with real money.
+        These are the market-safety gates the signal stream already has; the playbook logic is unchanged.
+        A failure keeps the trade on paper only."""
+        from .governance import PROD_SCALP_CONFIG, s1_quote_gate
+
+        if RISK_LOCK_FILE.exists():
+            return "risk lock is on"
+        g = self.last_gates or {}
+        feed_g = g.get("feed") or {}
+        if feed_g and not feed_g.get("ok", True):
+            return "price feed stale: " + "; ".join(feed_g.get("reasons") or [])[:80]
+        ev_g = g.get("event") or {}
+        if ev_g and not ev_g.get("ok", True):
+            return "event window: " + "; ".join(ev_g.get("reasons") or [])[:80]
+        side = str(chk.get("side") or "")
+        oc_pub = self.chain.public() if self.chain is not None else None
+        if self.chain is not None or self.enforce_prod:
+            q = s1_quote_gate(oc_pub, side, float((self.M or {}).get("cost_pts", R.get("cost_pts", 2.0))), now,
+                              float(R.get("latency_ms", 15.0)), float(R.get("atr_pts", 10.0)))
+            if not q.get("ok"):
+                return "option quote rejected: " + str(q.get("reason") or "")[:80]
+        sd = (R.get("sides") or {}).get(side) or {}
+        ev_pts = sd.get("ev_live", sd.get("ev"))
+        min_ev = float(PROD_SCALP_CONFIG["live_mirror_min_ev_pts"])
+        if ev_pts is not None and float(ev_pts) < min_ev:
+            return f"expected value {float(ev_pts):+.1f} pts is below {min_ev:+.1f} for real money"
+        return None
+
     def try_practice(self, R: dict, now: datetime, oc: dict | None = None, intra_bar: bool = False, bar_elapsed_s: float = 60.0):
         """Practice scalp check on every bar & live tick (fast intra-bar discovery breakouts + post-stop cooldown)."""
         if getattr(self, "shadow_only", False):
             return {"ok": False, "mode": "shadow", "checks": [{"name": "mode", "ok": False, "detail": "Shadow mode active (orders paused)"}]}
+        if KILL_FILE.exists():
+            # The kill switch means no new trades anywhere, the practice stream included.
+            self.practice_check = {"ok": False, "checks": [{"name": "kill switch", "ok": False, "detail": "kill switch is on"}]}
+            return self.practice_check
         try:
             v30 = self.view30()
         except Exception:
@@ -1434,6 +1510,12 @@ class ScalpEngine:
                 )
                 chk["live_learning"] = {k: v for k, v in learn.items() if k != "summary"}
                 # Not applied: every paper trade is mirrored to Angel 1:1 (10-Dec). The learner verdict is still shown.
+                live_why = self._live_mirror_block(chk, R_open, now)
+                if live_why:
+                    R_open = dict(R_open) if R_open is R else R_open
+                    R_open["_live_skip_by_learner"] = True       # existing flag: paper trade, no Angel order
+                    R_open["_live_skip_reason"] = f"real-money safety check: {live_why}"
+                    chk["live_blocked"] = live_why
             defer_lv = self.practice.live_adapter is not None and self.lock.locked()
             opened_pr = self.practice.open(R_open, now, prem, kind="practice", side=chk["side"], chain_pub=oc_pub, defer_side_effects=defer_lv)
             if opened_pr:
@@ -1489,4 +1571,5 @@ class ScalpEngine:
                              "tested": S1_PRACTICE["tested"].get(S1_PRACTICE["mode"], ""),
                              "position": self.practice.status(self.last_px, (self.M or {}).get("delta", 0.5), now, oc, flow_pub=fl, vwap=vw_now),
                              "skipped": self.practice.last_skip},
+                "day_lock": self.day_lock.public(now),
                 "open": is_open_sess}

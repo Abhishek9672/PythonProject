@@ -13,6 +13,7 @@ import os
 import re
 import threading
 import time
+from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 from . import config as _cfg
@@ -308,6 +309,7 @@ def _persist_exec_mode_state() -> None:
                     "mode": _RUNTIME_EXEC["mode"],
                     "live_lots": _RUNTIME_EXEC["live_lots"],
                     "mirror_practice": _RUNTIME_EXEC["mirror_practice"],
+                    "override_day": _RUNTIME_EXEC.get("override_day", ""),
                 },
                 indent=2,
             )
@@ -327,8 +329,11 @@ def switch_execution_mode(
     adapter_factory: Any = None,
     evidence_fn: Any = None,
     allow_pilot_override: bool = False,
+    write_confirm: bool = True,
 ) -> Tuple[int, Dict[str, Any]]:
-    """Switch live runtime between `shadow`, `paper`, and `angel_live` safely without restarting the server."""
+    """Switch live runtime between `shadow`, `paper`, and `angel_live` safely without restarting the server.
+    `write_confirm` is True only for a person's switch in the dashboard: that switch is today's live confirmation.
+    A restart never writes it (see `restore_execution_mode_state`)."""
     mode = str(target_mode or "").strip().lower()
     if mode not in ("shadow", "paper", "angel_live"):
         return 400, {"error": f"Unknown execution mode {target_mode!r}; expected shadow, paper, or angel_live"}
@@ -396,6 +401,8 @@ def switch_execution_mode(
             }
 
         ev_ok, ev = (evidence_fn or (lambda eng: live_evidence_check(eng, max_age_s=0.0)))(scalp_engine)   # always fresh
+        if not ev_ok and allow_pilot_override and write_confirm:
+            _RUNTIME_EXEC["override_day"] = str(_cfg.today_ist())   # a person chose to trade without the evidence today
         if not ev_ok and not allow_pilot_override:
             return 409, {
                 "error": "Live refused - the strategy has not proven an edge in forward testing yet: " + str(ev.get("why")),
@@ -414,7 +421,7 @@ def switch_execution_mode(
         try:
             from .worker_service import verify_live_worker_authorization, write_live_confirm_token
 
-            if not _cfg.is_test_runner():
+            if write_confirm and not _cfg.is_test_runner():
                 write_live_confirm_token(data_dir=_cfg.BASE_DIR, today=_cfg.today_ist())
 
             def _ui_mac_readiness(data_dir: Any = None, env: Any = None, broker: Any = None) -> Dict[str, Any]:
@@ -513,6 +520,7 @@ def restore_execution_mode_state(
     _RUNTIME_EXEC["live_lots"] = max(1, min(10, int(saved.get("live_lots") or 1)))
     if "mirror_practice" in saved:
         _RUNTIME_EXEC["mirror_practice"] = bool(saved["mirror_practice"])
+    _RUNTIME_EXEC["override_day"] = str(saved.get("override_day") or "")
     prev_practice_on = practice_cfg.get("on")
 
     if want == "angel_live" and os.environ.get("ANGEL_AUTOCONNECT_LIVE", "1").strip() == "0":
@@ -524,6 +532,18 @@ def restore_execution_mode_state(
             practice_cfg["on"] = bool(prev_practice_on)
         return {"saved_mode": want, "restored_mode": "paper", "code": 200, "note": "live auto-connect disabled"}
 
+    today_s = str(_cfg.today_ist())
+    confirmed_today = (Path(_cfg.BASE_DIR) / f"LIVE_CONFIRMED_{today_s}").exists()
+    if want == "angel_live" and not confirmed_today and not _cfg.is_test_runner():
+        # A restart must never start real-money trading on its own: live resumes only on a day a person already
+        # switched to live in the dashboard (that switch writes today's LIVE_CONFIRMED file).
+        log.warning("Saved mode is angel_live but live was not confirmed today - starting in PAPER.")
+        _RUNTIME_EXEC["last_error"] = "Live trading needs your confirmation each day - switch to Angel live in the dashboard."
+        switch_execution_mode("paper", scalp_engine, practice_cfg)
+        if prev_practice_on is not None:
+            practice_cfg["on"] = bool(prev_practice_on)
+        return {"saved_mode": want, "restored_mode": "paper", "code": 200, "note": "live not confirmed today"}
+
     if want == "angel_live":
         code, out = switch_execution_mode(
             "angel_live",
@@ -532,8 +552,10 @@ def restore_execution_mode_state(
             confirm_live=True,
             live_lots=_RUNTIME_EXEC["live_lots"],
             mirror_practice=_RUNTIME_EXEC["mirror_practice"],
-            allow_pilot_override=True,
+            # The evidence gate is skipped after a restart only if a person chose to skip it today.
+            allow_pilot_override=_RUNTIME_EXEC.get("override_day") == today_s,
             adapter_factory=adapter_factory,
+            write_confirm=False,
         )
         if code == 200:
             log.info("Auto-connected Angel One LIVE on startup: %s", out.get("note"))

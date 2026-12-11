@@ -25,6 +25,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Hold automatic deploys during market hours
+        if: github.event_name == 'push'
+        run: |
+          # New code on the server mid-session is loaded by the next crash-restart, untested, with real money open.
+          dow=$(TZ=Asia/Kolkata date +%u); hm=$(TZ=Asia/Kolkata date +%H%M)
+          if [ "$dow" -le 5 ] && [ "$hm" -ge 0900 ] && [ "$hm" -le 1540 ]; then
+            echo "::error::NSE market hours (09:00-15:40 IST). Deploy held. Run this workflow by hand after 15:40."
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@v4
 

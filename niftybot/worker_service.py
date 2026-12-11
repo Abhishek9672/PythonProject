@@ -193,7 +193,7 @@ def run_worker_service(
         log.error("Another %s worker already holds the process lock - exiting", "LIVE" if live else "PAPER")
         return
 
-    sched = TradingScheduler()
+    sched = TradingScheduler(telegram_commands=False)   # the API process (live scalper) answers /kill
     sched.scheduler.add_job(
         lambda: LAKEHOUSE.sync_all(force=False),
         "interval",

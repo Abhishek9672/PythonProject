@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { AngelModeSwitch } from "./components/AngelModeSwitch";
@@ -161,13 +162,19 @@ describe("Nordic Command Rail Workspace & Risk Strip Components", () => {
         news: { items: [{ side: "-", title: "Sebi weighs separate trading platform for IPO shares" }] },
       },
     };
-    const html = renderToStaticMarkup(<SwingWorkspace port={samplePortfolio} dash={dash} />);
+    // The intraday movers card reads its own query, so the desk needs a QueryClient (no request is made when rendering to a string).
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <SwingWorkspace port={samplePortfolio} dash={dash} />
+      </QueryClientProvider>,
+    );
     expect(html).toContain("Execution");
     expect(html).toContain("Research");
     expect(html).toContain("HDFCBANK");
     expect(html).toContain("S&amp;P 500 Fut");
     expect(html).toContain("Neutral");
     expect(html).toContain("isolated subprocess (pid 4321)");
+    expect(html).toContain("Intraday movers");
   });
 
   it("renders QuantWorkspace DSR tooltips, Sniper practice default, clear Watchdog state, and Paper-vs-Holdout", () => {

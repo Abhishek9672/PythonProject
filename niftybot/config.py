@@ -203,7 +203,12 @@ def migrate_layout(root: Path | None = None) -> list[str]:
 
 
 migrate_layout()
-WEB_DIR.mkdir(exist_ok=True)
+try:
+    WEB_DIR.mkdir(exist_ok=True)
+except OSError as _exc_web:
+    # A read-only install (systemd ProtectSystem=strict) must not stop the bot: this crash loop left a live
+    # position unmanaged on 11-Dec. The web folder is optional at runtime.
+    print(f"niftybot: web folder not writable ({_exc_web}); continuing", file=sys.stderr)
 STATE_FILE = BASE_DIR / "bot_state.json"
 TRADE_LOG = BASE_DIR / "trade_log.csv"
 FII_HISTORY = BASE_DIR / "fii_dii_history.csv"
