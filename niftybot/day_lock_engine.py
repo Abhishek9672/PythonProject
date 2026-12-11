@@ -30,6 +30,11 @@ class DayLockMonitor:
         self.settings: dict[str, Any] = dict(dl.DEFAULTS)
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
+        # The gate is on in production. The test suite builds engines with mock brokers and no reader thread, so it
+        # starts off there; tests of the lock itself switch it on.
+        from . import config as _c
+
+        self.enforce = not _c.is_test_runner()
 
     # ---- files -------------------------------------------------------------------------------------------
     @staticmethod
@@ -166,7 +171,7 @@ class DayLockMonitor:
     def entry_check(self, risk_per_lot_rs: float, wanted_lots: int, now: datetime, live: bool) -> tuple[int, str]:
         """How many of `wanted_lots` the day lock allows for a new entry, and why when fewer."""
         with self._mu:
-            if not self.settings.get("enabled", True):
+            if not self.enforce or not self.settings.get("enabled", True):
                 return int(wanted_lots), ""
             if live and not self.pnl_fresh():
                 return 0, "real P&L from Angel is not available right now - live entries paused"

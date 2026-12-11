@@ -266,7 +266,7 @@ class TestScalpPage(Base):
         fe_src = "\n".join(
             p.read_text() for p in sorted((ROOT / "frontend" / "src").rglob("*")) if p.suffix in (".ts", ".tsx")
         )
-        for k in ('addEventListener("scalp"', "/api/scalp", "Scalp Execution Ticket", "Paper Scalps", "P&amp;L ₹", "Equity"):
+        for k in ('addEventListener("scalp"', "/api/scalp", "Scalp Execution Ticket", "Recent trades", "P&amp;L ₹", "Equity"):
             self.assertIn(k, fe_src)
         self.assertNotIn("dangerouslySetInnerHTML", fe_src)
         self.assertIn("scalp", sys.modules["niftybot"].MODULES)

@@ -613,11 +613,28 @@ class TestModeCredentialsAndPaperRealism(Base):
         self.assertIsNone(eng.paper.live_adapter)
         self.assertFalse(prac["on"])                                 # user's practice choice preserved
 
-    def test_saved_live_mode_auto_connects_and_surfaces_error(self) -> None:
+    def test_restart_needs_todays_evidence_choice_to_go_live(self) -> None:
+        """A restart keeps live only if a person chose today to skip the evidence gate; otherwise it comes back as paper."""
         from niftybot import angel_mode
 
         f = self.tmp / "execution_mode.json"
         f.write_text(json.dumps({"mode": "angel_live", "live_lots": 5, "mirror_practice": True}))
+        eng = b.ScalpEngine(types.SimpleNamespace(intraday=lambda *a, **k: None), enforce_prod=False)
+        prac = {"on": True, "mode": "model"}
+        with mock.patch.object(angel_mode, "EXEC_MODE_FILE", f), \
+             mock.patch.object(angel_mode, "angel_credentials_present", return_value=(True, [])):
+            res = angel_mode.restore_execution_mode_state(eng, prac, adapter_factory=lambda: _adapter(FakeNFOBroker()))
+        self.assertEqual(res["restored_mode"], "paper")
+        self.assertIsNone(eng.paper.live_adapter)
+
+    def test_saved_live_mode_auto_connects_and_surfaces_error(self) -> None:
+        from niftybot import angel_mode
+        from niftybot import config as _cfg
+
+        f = self.tmp / "execution_mode.json"
+        # override_day: a person chose in the dashboard to trade live today without the forward-test evidence.
+        f.write_text(json.dumps({"mode": "angel_live", "live_lots": 5, "mirror_practice": True,
+                                 "override_day": str(_cfg.today_ist())}))
         eng = b.ScalpEngine(types.SimpleNamespace(intraday=lambda *a, **k: None), enforce_prod=False)
         prac = {"on": True, "mode": "model"}
         fb = FakeNFOBroker()
