@@ -713,3 +713,40 @@ export interface PerformanceAnalytics {
   };
   recent_trades: AnalyticsTradeRow[];
 }
+
+export interface IntradayMover {
+  symbol: string;
+  side: "BUY" | "SELL" | "NONE";
+  score: number;
+  setup: boolean;
+  price: number;
+  day_pct: number;
+  vs_vwap_pct: number | null;
+  rvol: number | null;
+  range_pos: number;
+  mom30_pct: number;
+  stop: number;
+  target: number;
+  risk_pts: number;
+  qty: number;
+  reward_rs: number;
+  risk_rs: number;
+  reasons: string[];
+  session: string;
+  last_bar: string;
+}
+
+export interface IntradayMovers {
+  ok: boolean;
+  error?: string;
+  session?: string | null;
+  as_of?: string | null;
+  universe?: number;
+  covered?: number;
+  min_score?: number;
+  risk_rs?: number;
+  reward_x?: number;
+  buy: IntradayMover[];
+  sell: IntradayMover[];
+  all: IntradayMover[];
+}

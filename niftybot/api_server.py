@@ -434,6 +434,12 @@ def create_app(
         rep = build_performance_analytics(days=days)
         return JSONResponse(content=json.loads(json.dumps(rep, default=str)))
 
+    @app.get("/api/stocks/intraday")
+    def get_stock_movers() -> JSONResponse:
+        from .stock_movers import movers_report
+
+        return JSONResponse(content=json.loads(json.dumps(movers_report(), default=str)))
+
     @app.post("/api/scalp/action")
     def post_scalp_action(
         request: Request,

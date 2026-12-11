@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { PageHeader } from "../components/PageHeader";
 import { fmtRs, fmtSgn, pnlCls } from "../gates";
+import { IntradayMoversCard } from "./IntradayMovers";
 import type { DashState, GlobalAssetRow, NewsWireItem, PortfolioExposure, SwingPositionRow } from "../types";
 
 interface SwingWorkspaceProps {
@@ -86,6 +87,8 @@ export function SwingWorkspace({ port, dash }: SwingWorkspaceProps) {
           { label: "Reserved", value: `${port?.reservations_count || 0} · ${rs0(port?.reserved_risk_rs)}` },
         ]}
       />
+
+      <IntradayMoversCard />
 
       <div className="dk-grid">
         <div className="dk-span-7 dk-col">
