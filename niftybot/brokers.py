@@ -264,12 +264,10 @@ class LiveOrders:
 
 
 from .angel_apps import (  # noqa: E402 - several SmartAPI apps, IP-matched order placement
-    angel_app_for_ip,
-    current_public_ip,
-    parse_angel_apps,
     cached_order_book,
     check_static_ip,
     modify_option_entry_price,
+    parse_angel_apps,
     place_order_with_reason,
     select_app_for_ip,
 )

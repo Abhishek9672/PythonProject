@@ -78,16 +78,18 @@ class TestTenDecRiskCuts(Base):
         self.assertIn("vwap_reclaim_brk", eng.PRACTICE_DISABLED_PLAYBOOKS)
 
     def test_tier0_breakeven_lock_after_4_option_points(self) -> None:
-        from niftybot.context_filter import manage_scalp_tick
         import inspect
+
+        from niftybot.context_filter import manage_scalp_tick
         src = inspect.getsource(manage_scalp_tick)
         self.assertIn("peak_opt >= 4.0", src)
         self.assertIn("breakeven_lock", src)
 
     def test_tier0b_locks_small_profit_from_4_5_option_points(self) -> None:
         """11-Dec: a +4.9 pt (Rs 1,600 on 5L) peak must bank a little, not close at breakeven."""
-        from niftybot.context_filter import manage_scalp_tick
         import inspect
+
+        from niftybot.context_filter import manage_scalp_tick
         src = inspect.getsource(manage_scalp_tick)
         self.assertIn("peak_opt < 4.5", src)
         self.assertIn("live_1lot_opt_floor = 1.0", src)

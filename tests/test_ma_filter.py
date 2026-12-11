@@ -5,7 +5,6 @@ import types
 from typing import Any, Dict
 
 import pandas as pd
-
 from tests.helpers import Base, b
 
 
