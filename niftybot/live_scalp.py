@@ -915,10 +915,11 @@ class LiveScalpProtectionAdapter:
                 o = self._order_status(sl_oid) or {}
             except Exception:
                 o = {}
-            if str(o.get("status") or "").lower() == "complete" and float(o.get("averageprice") or o.get("avg_price") or 0) > 0:
+            sl_fill = float(o.get("averageprice") or o.get("avg_price") or 0)
+            if str(o.get("status") or "").lower() == "complete" and sl_fill > 0:
                 used.add(sl_oid)
                 self._save_used_exit_oids()
-                return float(o.get("averageprice") or o.get("avg_price"))
+                return sl_fill
         px = latest_unused_sell_fill(self.broker, tsym, used, str(pos.get("entry_order_id") or ""))
         if px is not None:
             self._save_used_exit_oids()

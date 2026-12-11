@@ -513,7 +513,7 @@ class TelegramCommandPoller:
         # Both books: real mirrored trades live in the practice book, signal/manual trades in the paper book.
         for book_name in ("paper", "practice"):
             book = getattr(scalp, book_name, None) if scalp is not None else None
-            if book is None or getattr(book, "pos", None) is None:
+            if scalp is None or book is None or getattr(book, "pos", None) is None:
                 continue
             pos = dict(book.pos)
             px = float(scalp.last_px or pos.get("entry") or 25000.0)
