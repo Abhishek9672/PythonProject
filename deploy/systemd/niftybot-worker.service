@@ -2,6 +2,8 @@
 Description=NIFTY 50 Order Execution & Risk Engine Worker (started daily by niftybot-worker.timer)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
 
 [Service]
 Type=simple
@@ -16,12 +18,10 @@ ExecStop=/bin/kill -SIGTERM $MAINPID
 TimeoutStopSec=30
 Restart=on-failure
 RestartSec=10
-StartLimitIntervalSec=300
-StartLimitBurst=3
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/opt/niftybot/data /opt/niftybot/config /opt/niftybot/backups /opt/niftybot/backups_live
+ReadWritePaths=/opt/niftybot/data /opt/niftybot/config /opt/niftybot/docs /opt/niftybot/.env /opt/niftybot/logs
 
 [Install]
 WantedBy=multi-user.target

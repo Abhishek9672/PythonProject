@@ -224,6 +224,8 @@ def manage_scalp_tick(
     # 4-Tier Option Profit-Lock Shield (Live + Practice playbooks):
     # - Tier 0 (+4.0 net opt pts, ~Rs 260/lot): stop to breakeven + costs (10-Dec: 10 of 86 practice trades peaked
     #   Rs 200-700/lot and still closed red; this alone turns them into scratches)
+    #   Tier 0b (11-Dec): from +4.5 net opt pts lock +1.0 pt instead of breakeven (a 10:24 PUT peaked ~+4.9 pts =
+    #   Rs 1,600 on 5L and still closed -Rs 162 on the breakeven stop)
     # - Tier 1 (+6.0 net opt pts, ~+Rs 1,950 on 5L): lock +1.25 net opt pts so green scalps never turn red
     # - Tier 2 (+8.5 net opt pts): lock max(2.5, 42% of peak_opt)
     # - Tier 3 (+14.0 net opt pts): lock max(2.5, 58% of peak_opt)
@@ -232,8 +234,10 @@ def manage_scalp_tick(
     if trail and is_shield_book and peak_opt >= 4.0:
         pos["trailed"] = True
         pos["one_lot_shield_armed"] = True
-        if peak_opt < 6.0:
+        if peak_opt < 4.5:
             live_1lot_opt_floor = 0.0          # Tier 0: breakeven after costs
+        elif peak_opt < 6.0:
+            live_1lot_opt_floor = 1.0          # Tier 0b: bank a small profit once +4.5 pts has been seen
         elif peak_opt >= 14.0:
             live_1lot_opt_floor = round(max(2.5, 0.58 * peak_opt), 2)
         elif peak_opt >= 8.5:

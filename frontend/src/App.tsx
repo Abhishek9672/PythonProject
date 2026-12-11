@@ -97,7 +97,7 @@ export function App() {
   const [analyticsDays, setAnalyticsDays] = useState<number>(30);
   const [chartTf, setChartTf] = useState<"1m" | "5m" | "15m">("5m");
   const [theme, setTheme] = useState<"dark" | "light">(initialTheme);
-  const [palette, setPalette] = useState<string>(() => {
+  const [palette] = useState<string>(() => {
     const s = typeof window !== "undefined" ? window.localStorage.getItem("nifty50_palette") : null;
     return s && DARK_PALETTES[s] ? s : DEFAULT_PALETTE;
   });
