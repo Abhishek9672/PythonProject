@@ -36,6 +36,9 @@ niftybot = "niftybot.cli:main"
 niftybot-api = "niftybot.api_server:main"
 niftybot-worker = "niftybot.worker_service:main"
 
+[tool.setuptools.packages.find]
+include = ["niftybot*"]
+
 [tool.ruff]
 target-version = "py39"
 line-length = 120
