@@ -22,7 +22,7 @@ else
   echo "==> libraries unchanged"
 fi
 
-mkdir -p data/backups logs config docs
+mkdir -p data/backups logs config docs web
 touch .env && chmod 600 .env
 chown -R niftybot:niftybot /opt/niftybot/.deps.hash /opt/niftybot/logs /opt/niftybot/.env 2>/dev/null || true
 cp deploy/systemd/niftybot-api.service deploy/systemd/niftybot-worker.service deploy/systemd/niftybot-worker.timer /etc/systemd/system/

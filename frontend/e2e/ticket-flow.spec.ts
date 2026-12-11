@@ -7,11 +7,15 @@ test("Order ticket end-to-end flow: arm -> confirm -> blocked by gate -> flatten
   await expect(page.getByTestId("decision-bar")).toBeVisible();
   await expect(page.getByTestId("decision-bar")).toContainText("What changes it:");
   await expect(page.getByTestId("execution-mode-badge")).toContainText("Paper");
-  // single sun/moon toggle in the header (10-Dec redesign): its label names the mode it switches to
-  await page.getByRole("button", { name: /^Light mode$/i }).click();
-  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
-  await page.getByRole("button", { name: /^Dark mode$/i }).click();
-  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  // single sun/moon toggle in the header (10-Dec redesign): its label names the mode it switches to.
+  // The start theme follows the browser's colour scheme (light in headless CI), so flip whichever way it is.
+  const themeBtn = page.getByRole("button", { name: /^(Light|Dark) mode$/i });
+  const startTheme = (await page.locator("html").getAttribute("data-theme")) ?? "dark";
+  const otherTheme = startTheme === "dark" ? "light" : "dark";
+  await themeBtn.click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", otherTheme);
+  await themeBtn.click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", startTheme);
 
   // 1. Verify server-authoritative gates load in Trade workspace and ARM CALL is enabled
   const gatesGrid = page.locator("#ticketGates");

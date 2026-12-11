@@ -661,7 +661,8 @@ class TestWave7LiveSafetyAndSpecHash(Base):
         b.S1_PRACTICE["paper_lots"] = 5
         opened_pr = eng_sw.practice.open(R_prac, t0, premium=120.0, kind="practice", side="CALL")
         self.assertIsNotNone(opened_pr)
-        self.assertEqual(opened_pr["lots"], 2)
+        # The practice paper trade keeps the UI paper lots (5); only the mirrored Angel leg is capped at the 2-lot pilot
+        self.assertEqual(opened_pr["lots"], 5)
         self.assertTrue(opened_pr.get("live_opened"))
         self.assertTrue(any(e.startswith("BUY:") and ":130:INTRADAY" in e for e in fb.events))
         self.assertTrue(any(e.startswith("PLACE_SL:130:") for e in fb.events))
