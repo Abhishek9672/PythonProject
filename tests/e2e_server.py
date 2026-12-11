@@ -41,6 +41,9 @@ def main() -> None:
     ]:
         nb.rebind(**{name: tmp / name.lower()})
 
+    # The paper ticket trades the standard 5 lots; the live app raises capital to 100k x paper_lots for that (api_server).
+    nb.CFG.risk.capital = max(float(nb.CFG.risk.capital), 500_000.0)
+
     sim_clock = {"now": datetime(2026, 11, 26, 10, 30, 0, tzinfo=nb.IST)}
     eng = nb.ScalpEngine(nb.DataFeed(), enforce_prod=False, clock_fn=lambda: sim_clock["now"])
     eng.status = "ready"
