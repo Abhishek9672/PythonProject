@@ -636,6 +636,23 @@ class TestModeCredentialsAndPaperRealism(Base):
             self.assertIn("TOTP login failed", str(res_err.get("error") or ""))
             self.assertIn("TOTP login failed", angel_mode.get_angel_execution_status(eng)["last_error"])
 
+    def test_autoconnect_live_disabled_by_env_stays_paper(self) -> None:
+        from niftybot import angel_mode
+
+        f = self.tmp / "execution_mode.json"
+        f.write_text(json.dumps({"mode": "angel_live", "live_lots": 3, "mirror_practice": True}))
+        eng = b.ScalpEngine(types.SimpleNamespace(intraday=lambda *a, **k: None), enforce_prod=False)
+        prac = {"on": True, "mode": "discovery"}
+        fb = FakeNFOBroker()
+        with mock.patch.object(angel_mode, "EXEC_MODE_FILE", f), \
+             mock.patch.object(angel_mode, "angel_credentials_present", return_value=(True, [])), \
+             mock.patch.dict(os.environ, {"ANGEL_AUTOCONNECT_LIVE": "0"}):
+            res = angel_mode.restore_execution_mode_state(eng, prac, adapter_factory=lambda: _adapter(fb))
+        self.assertEqual(res["restored_mode"], "paper")
+        self.assertIsNone(eng.paper.live_adapter)
+        self.assertEqual(fb.events, [])
+        self.assertIn("ANGEL_AUTOCONNECT_LIVE", angel_mode.get_angel_execution_status(eng)["last_error"])
+
     def test_credentials_with_injection_characters_are_refused(self) -> None:
         from niftybot.angel_mode import save_angel_credentials
         from niftybot.worker_service import _has_unexpired_live_confirm_file, write_live_confirm_token

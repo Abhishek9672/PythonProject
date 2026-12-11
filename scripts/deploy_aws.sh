@@ -32,6 +32,10 @@ echo "==> 3/5 copying code to /opt/niftybot"
 EXCL=(--exclude .venv --exclude node_modules --exclude __pycache__ --exclude '*.pyc' --exclude logs --exclude backups
       --exclude backups_live --exclude .git --exclude .pytest_cache --exclude 'Claude outputs' --exclude autostart.log)
 [ "$WITH_ENV" = 1 ] || EXCL+=(--exclude .env)
+# Never carry the Mac's live-trading state to the server: saved "Angel live" mode, today's live confirmation,
+# open stock positions, heartbeat/lock files. The server must start in PAPER and build its own state.
+EXCL+=(--exclude execution_mode.json --exclude 'LIVE_CONFIRMED_*' --exclude bot_state.json --exclude 'live_*'
+       --exclude 'bot_live.*' --exclude bot_heartbeat.json --exclude bot.lock --exclude '*.pid' --exclude 'trading_live.db*')
 # Copy the data folder only on the very first deploy; later deploys must never overwrite the server's own live data.
 if "${SSH[@]}" 'test -e /opt/niftybot/data/.deployed'; then EXCL+=(--exclude /data); echo "   (server data kept as is)"; fi
 rsync -az "${EXCL[@]}" -e "$RSYNC_SSH" ./ "$USER_@$HOST:/opt/niftybot/"

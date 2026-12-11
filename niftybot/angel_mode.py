@@ -515,6 +515,15 @@ def restore_execution_mode_state(
         _RUNTIME_EXEC["mirror_practice"] = bool(saved["mirror_practice"])
     prev_practice_on = practice_cfg.get("on")
 
+    if want == "angel_live" and os.environ.get("ANGEL_AUTOCONNECT_LIVE", "1").strip() == "0":
+        # Safety switch for servers/CI: a saved "angel_live" must never silently place real orders after a restart.
+        log.warning("Saved mode is angel_live but ANGEL_AUTOCONNECT_LIVE=0 - staying in PAPER (switch to live by hand).")
+        _RUNTIME_EXEC["last_error"] = "Live auto-connect is disabled on this machine (ANGEL_AUTOCONNECT_LIVE=0) - started in PAPER."
+        switch_execution_mode("paper", scalp_engine, practice_cfg)
+        if prev_practice_on is not None:
+            practice_cfg["on"] = bool(prev_practice_on)
+        return {"saved_mode": want, "restored_mode": "paper", "code": 200, "note": "live auto-connect disabled"}
+
     if want == "angel_live":
         code, out = switch_execution_mode(
             "angel_live",

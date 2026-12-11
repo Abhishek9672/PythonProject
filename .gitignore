@@ -32,3 +32,7 @@ frontend/playwright-report/
 .idea/
 .vscode/
 .DS_Store
+
+# daily server log pulls (large, local only)
+server_data/
+exports/

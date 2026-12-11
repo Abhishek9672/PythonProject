@@ -1,0 +1,36 @@
+[export] dashboard snapshots (needs the bot running)
+  EMPTY health (dashboard not running?)
+  EMPTY api/state (dashboard not running?)
+  EMPTY api/scalp (dashboard not running?)
+[export] consistent copy of data/trading.db
+  ok   trading.db
+[export] logs and reports
+[export] done -> /Users/B0278668/PycharmProjects/PythonProject/exports/2026-12-11
+[pull] journal (api + worker) since midnight
+[pull] health
+[pull] live dashboard state (scalper, today's trades, Angel mode/cash) - read-only GETs on the server
+[pull] consistent copy of trading.db (read-only backup on the server)
+[pull] text logs, CSVs and reports from /opt/niftybot/data
+[pull] last ~6 days of Nifty 1-minute bars (for the stretch counterfactual)
+[pull] done -> /Users/B0278668/PycharmProjects/PythonProject/server_data/2026-12-11
+total 15968
+drwxr-xr-x  20 B0278668  staff      640 Dec 11 15:52 .
+drwxr-xr-x   3 B0278668  staff       96 Dec 11 13:33 ..
+-rw-r--r--   1 B0278668  staff   188930 Dec 11 15:52 NSEI_1m_tail.csv
+-rw-r--r--   1 B0278668  staff     1849 Dec 11 15:50 api_angel_status.json
+-rw-r--r--   1 B0278668  staff   108999 Dec 11 15:50 api_scalp.json
+-rw-r--r--   1 B0278668  staff    21716 Dec 11 15:50 api_state.json
+-rw-r--r--   1 B0278668  staff  1955340 Dec 11 15:51 bot.jsonl
+-rw-r--r--   1 B0278668  staff  1630031 Dec 11 15:51 bot.log
+-rw-r--r--   1 B0278668  staff   371804 Dec 11 15:51 decisions.csv
+-rw-r--r--   1 B0278668  staff       72 Dec 11 15:52 execution_mode.json
+-rw-r--r--   1 B0278668  staff     4381 Dec 11 15:50 health.json
+-rw-r--r--   1 B0278668  staff   184563 Dec 11 15:50 journal.log
+-rw-r--r--   1 B0278668  staff     1606 Dec 11 15:52 m5_paper_trades.csv
+-rw-r--r--   1 B0278668  staff       50 Dec 11 15:52 practice_mode.json
+drwxr-xr-x  13 B0278668  staff      416 Dec 11 15:31 reports
+-rw-r--r--   1 B0278668  staff      841 Dec 11 15:51 scalp_blocked.csv
+-rw-r--r--   1 B0278668  staff    89456 Dec 11 15:51 scalp_log.csv
+-rw-r--r--   1 B0278668  staff      122 Dec 11 15:50 services.txt
+-rw-r--r--   1 B0278668  staff      277 Dec 11 15:51 trade_log.csv
+-rw-r--r--   1 B0278668  staff  1609728 Dec 11 15:50 trading.db
