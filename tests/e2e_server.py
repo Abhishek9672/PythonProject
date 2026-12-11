@@ -85,6 +85,9 @@ def main() -> None:
         },
         "setup": {"hold": 15, "target_pts": 35.0, "stop_pts": 18.0},
         "quality": {"ok": True, "score": 72, "min_score": 55},
+        # manual ticket is only enabled on the side the live profit gate picks (s1_manual_profit_check)
+        "profit_gate": {"side": "CALL", "ok": True, "reasons": [], "ev_live": 0.85,
+                        "ev_live_by_side": {"CALL": 0.85, "PUT": -1.8}},
         "quote": {"ok": True, "strike": 25000, "leg": "CE", "bid": 150.0, "ask": 151.0, "spread_pts": 1.0},
     }
     eng.conf_R = dict(sample_r)

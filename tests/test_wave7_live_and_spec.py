@@ -553,6 +553,10 @@ class TestWave7LiveSafetyAndSpecHash(Base):
                 self.sl_status = "trigger pending"
                 self.net = 0
 
+            def available_funds(self) -> float:
+                # mirrored practice sends as many of the UI lots as Angel cash can pay for (capped at the pilot size)
+                return 500_000.0
+
             def nfo_intraday_positions(self) -> List[Dict[str, Any]]:
                 return [{"tradingsymbol": "NIFTY03DEC2625000CE", "qty": self.net}] if self.net else []
 
