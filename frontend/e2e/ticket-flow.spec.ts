@@ -3,10 +3,10 @@ import { expect, test } from "@playwright/test";
 test("Order ticket end-to-end flow: arm -> confirm -> blocked by gate -> flatten", async ({ page, request }) => {
   await page.goto("/");
 
-  // 0. Verify DecisionBar, SHADOW mode badge, and dual-theme switcher
+  // 0. Verify DecisionBar, execution-mode badge, and dual-theme switcher
   await expect(page.getByTestId("decision-bar")).toBeVisible();
   await expect(page.getByTestId("decision-bar")).toContainText("What changes it:");
-  await expect(page.getByTestId("execution-mode-badge")).toContainText("SHADOW");
+  await expect(page.getByTestId("execution-mode-badge")).toContainText("Paper");
   // single sun/moon toggle in the header (10-Dec redesign): its label names the mode it switches to
   await page.getByRole("button", { name: /^Light mode$/i }).click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");

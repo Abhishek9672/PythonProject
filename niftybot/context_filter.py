@@ -11,7 +11,7 @@ import time
 from datetime import datetime
 from datetime import time as dtime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
 import pandas as pd
 
@@ -577,7 +577,7 @@ def evaluate_ticket_gates(
 
     guard_err = engine.paper.entry_guard(now)
     stop_pts = float(((R or {}).get("setup") or {}).get("stop_pts", 18.0))
-    live_cost = float((q_pref or {}).get("live_cost_pts") or (R or {}).get("live_cost_pts") or model_cost)
+    live_cost = float(cast(Any, (q_pref or {}).get("live_cost_pts") or (R or {}).get("live_cost_pts") or model_cost))
     prem_est = (q_pref or {}).get("ask") or (
         (oc or {}).get("ce" if pref_side == "CALL" else "pe") if oc and not oc.get("cached") else None
     )
