@@ -4,7 +4,6 @@ import unittest
 
 import numpy as np
 import pandas as pd
-
 from niftybot.stock_movers import MIN_SCORE, analyse_symbol, rank
 
 

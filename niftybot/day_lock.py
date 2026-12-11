@@ -182,13 +182,14 @@ def update(state: DayLockState, net: float, now: datetime, settings: dict[str, A
             state.events.append(f"{now:%H:%M} target Rs {target:,.0f} reached: Rs {new_floor:,.0f} locked")
         if state.floor is None or new_floor > state.floor:
             state.floor = new_floor
-    locked = state.floor is not None
+    floor = state.floor
+    locked = floor is not None
 
     flatten = False
     if not state.halted:
-        if locked and net < float(state.floor):
+        if floor is not None and net < floor:
             state.halted, flatten = True, True
-            state.halt_reason = f"profit lock: net Rs {net:,.0f} fell to the Rs {state.floor:,.0f} floor"
+            state.halt_reason = f"profit lock: net Rs {net:,.0f} fell to the Rs {floor:,.0f} floor"
         elif not locked and cap > 0 and net <= -cap:
             state.halted, flatten = True, True
             state.halt_reason = f"daily loss cap: net Rs {net:,.0f} reached -Rs {cap:,.0f}"
@@ -204,7 +205,7 @@ def update(state: DayLockState, net: float, now: datetime, settings: dict[str, A
     if float(settings["giveback_rs"]) > 0 and state.peak_net - net >= float(settings["giveback_rs"]):
         risk_mult = float(settings["giveback_risk_mult"])
         reasons.append(f"gave back Rs {state.peak_net - net:,.0f} from the peak: half risk")
-    budget = (net - float(state.floor)) if locked else ((net + cap) if cap > 0 else float("inf"))
+    budget = (net - floor) if floor is not None else ((net + cap) if cap > 0 else float("inf"))
     budget = max(0.0, budget) * risk_mult if budget != float("inf") else budget
     paused = ""
     if state.pause_until:
@@ -214,8 +215,8 @@ def update(state: DayLockState, net: float, now: datetime, settings: dict[str, A
                 reasons.append(f"losing streak pause until {state.pause_until[11:16]}")
         except ValueError:
             state.pause_until = ""
-    if locked:
-        reasons.insert(0, f"Rs {state.floor:,.0f} locked; risking only the Rs {max(0.0, net - state.floor):,.0f} above it")
+    if floor is not None:
+        reasons.insert(0, f"Rs {floor:,.0f} locked; risking only the Rs {max(0.0, net - floor):,.0f} above it")
     return Decision(net, state.peak_net, state.floor, locked, False, False, "; ".join(reasons),
                     0.0 if paused else budget, risk_mult, paused)
 

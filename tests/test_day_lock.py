@@ -6,7 +6,6 @@ from datetime import datetime, timedelta
 
 import pandas as pd
 import pytest
-
 from niftybot import config as _cfg
 from niftybot import day_lock as dl
 from niftybot.day_lock_engine import DayLockMonitor
