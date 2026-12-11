@@ -1,4 +1,4 @@
-export type WorkspaceTab = "trade" | "options" | "swing" | "quant" | "analytics";
+export type WorkspaceTab = "trade" | "options" | "swing" | "quant" | "analytics" | "target";
 
 export interface BarPoint {
   time: number;

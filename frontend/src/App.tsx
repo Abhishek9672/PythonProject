@@ -28,6 +28,7 @@ import { AnalyticsWorkspace } from "./workspaces/AnalyticsWorkspace";
 import { OptionsWorkspace } from "./workspaces/OptionsWorkspace";
 import { QuantWorkspace } from "./workspaces/QuantWorkspace";
 import { SwingWorkspace } from "./workspaces/SwingWorkspace";
+import { TargetWorkspace } from "./workspaces/TargetWorkspace";
 import { TradeWorkspace } from "./workspaces/TradeWorkspace";
 
 function initialTheme(): "dark" | "light" {
@@ -43,7 +44,7 @@ function initialBool(key: string, fallback: boolean): boolean {
   return v === null ? fallback : v === "1";
 }
 
-type NavIcon = "trade" | "options" | "swing" | "quant" | "analytics";
+type NavIcon = "trade" | "options" | "swing" | "quant" | "analytics" | "target";
 
 const NAV_ITEMS: Array<{ id: WorkspaceTab; label: string; title: string; key: string }> = [
   { id: "trade", label: "Scalp & chart", title: "Scalp & Chart", key: "1" },
@@ -51,6 +52,7 @@ const NAV_ITEMS: Array<{ id: WorkspaceTab; label: string; title: string; key: st
   { id: "swing", label: "Swing portfolio", title: "Swing Portfolio", key: "3" },
   { id: "quant", label: "Quant & audit", title: "Quant & Audit", key: "4" },
   { id: "analytics", label: "Analytics & P&L", title: "Analytics & Performance", key: "5" },
+  { id: "target", label: "Target AIM", title: "Target AIM", key: "6" },
 ];
 
 function HxIcon({ name }: { name: "bell" | "bell-off" | "sun" | "moon" | "panel" }) {
@@ -83,6 +85,13 @@ function WsIcon({ name }: { name: NavIcon }) {
     swing: <path d="M3 15c3-7 6-7 9 0s6 7 9 0" />,
     quant: <path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6l7-3zM9 12l2 2 4-4" />,
     analytics: <path d="M4 20V10M10 20V4M16 20v-7M22 20H2" />,
+    target: (
+      <>
+        <circle cx="12" cy="12" r="8" />
+        <circle cx="12" cy="12" r="4" />
+        <path d="M12 12l7-7" />
+      </>
+    ),
   };
   return (
     <svg className="ws-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -175,6 +184,13 @@ export function App() {
     queryFn: () => fetchPerformanceAnalytics(analyticsDays),
     enabled: tab === "analytics",
     refetchInterval: 10000,
+  });
+
+  const targetQ = useQuery({
+    queryKey: ["analytics-perf", 365],
+    queryFn: () => fetchPerformanceAnalytics(365),
+    enabled: tab === "target",
+    refetchInterval: 15000,
   });
 
   const token = stateQ.data?.token || "";
@@ -334,6 +350,7 @@ export function App() {
       if (k === "3") setTab("swing");
       if (k === "4") setTab("quant");
       if (k === "5") setTab("analytics");
+      if (k === "6") setTab("target");
       if (tab !== "trade") return;
       if (k === "c" && gates.canArmCall) void armManual("CALL");
       if (k === "p" && gates.canArmPut) void armManual("PUT");
@@ -486,7 +503,7 @@ export function App() {
 
       <div className={`sx-shell ${railCollapsed ? "collapsed" : ""}`}>
         <aside className="sb" aria-label="Workspaces">
-          <nav className="sb-nav" aria-label="5 Primary Workspaces">
+          <nav className="sb-nav" aria-label="6 Primary Workspaces">
             {NAV_ITEMS.map((it) => (
               <button
                 key={it.id}
@@ -537,7 +554,7 @@ export function App() {
             ))}
           </div>
 
-          {!railCollapsed && <div className="sb-foot">1–5 switch desks · T theme</div>}
+          {!railCollapsed && <div className="sb-foot">1–6 switch desks · T theme</div>}
         </aside>
 
         <main className="nordic-stage tab-enter" key={tab}>
@@ -580,6 +597,14 @@ export function App() {
               loading={analyticsQ.isFetching}
               days={analyticsDays}
               onDaysChange={setAnalyticsDays}
+              defaultMode={isLiveMoney ? "real" : "paper"}
+            />
+          )}
+          {tab === "target" && (
+            <TargetWorkspace
+              data={targetQ.data}
+              loading={targetQ.isFetching}
+              capital={cap}
               defaultMode={isLiveMoney ? "real" : "paper"}
             />
           )}
