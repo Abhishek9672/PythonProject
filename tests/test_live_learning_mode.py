@@ -8,7 +8,6 @@ import unittest
 from unittest import mock
 
 import pandas as pd
-
 from niftybot import governance
 from niftybot.governance import PROD_SCALP_CONFIG
 from niftybot.scalp_engine import ScalpEngine
