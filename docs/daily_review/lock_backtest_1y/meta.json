@@ -1,0 +1,12 @@
+{
+ "holdout_from": "2025-12-08",
+ "last_day": "2026-12-11",
+ "cost_pts": 2.0,
+ "delta": 0.5,
+ "trading_days": 250,
+ "signal_model_gate": {
+  "ok": false,
+  "why": "too few trades in the untouched test (44, need 100)"
+ },
+ "trades": 2130
+}
