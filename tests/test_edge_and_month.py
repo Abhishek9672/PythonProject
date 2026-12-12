@@ -100,6 +100,15 @@ class EdgeGateTests(unittest.TestCase):
             self.assertEqual(edge_gate.settings()["mode"], "learning")
             self.assertIsNone(dl.settings_change_blocked({"real_money_mode": "strict"}, dl.DEFAULTS, live_position_open=True))
 
+    def test_trial_size_comes_from_the_today_desk_setting(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(_cfg, "BASE_DIR", Path(td)):
+            self.assertEqual(edge_gate.probe_lots(), 1)             # no saved settings: live_probe_lots
+            dl.save_settings(Path(td) / "day_lock_settings.json", {"lots_until_proven": 3})
+            self.assertEqual(edge_gate.probe_lots(), 3)
+            dl.save_settings(Path(td) / "day_lock_settings.json", {"lots_until_proven": 9})
+            self.assertEqual(edge_gate.probe_lots(), 4)             # capped at 4
+            self.assertEqual(dl.validate_settings({**dl.DEFAULTS, "lots_until_proven": "x"})["lots_until_proven"], 1)
+
     def test_switches_are_off_in_the_test_suite_unless_turned_on(self) -> None:
         self.assertFalse(edge_gate.enforced())
         self.assertFalse(simple_exit.for_paper_practice())

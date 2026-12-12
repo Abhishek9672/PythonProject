@@ -48,13 +48,14 @@ DEFAULTS: dict[str, Any] = {
     "month_target_rs": 6000.0,    # once the month makes this much, lock it in like the day lock (0 = off)
     "month_keep_frac": 0.5,       # ... keeping this share of every rupee above the month target
     "month_cap_max_rs": 100000.0,  # sanity limit for the month loss cap
-    "real_money_mode": "learning",  # edge gate: "learning" (1 lot, drop clearly losing playbooks), "strict", "every"
+    "real_money_mode": "learning",  # edge gate: "learning" (drop clearly losing playbooks), "strict", "every"
+    "lots_until_proven": 1,        # real-money lots per trade until a playbook is proven (1-4)
 }
 
 REAL_MONEY_MODES = ("learning", "strict", "every")
 
 SAVED_KEYS = ("enabled", "target_rs", "keep_frac_above", "daily_loss_cap_rs", "trade_after_lock",
-              "month_loss_cap_rs", "month_target_rs", "month_keep_frac", "real_money_mode")
+              "month_loss_cap_rs", "month_target_rs", "month_keep_frac", "real_money_mode", "lots_until_proven")
 LIMIT_KEYS = ("enabled", "target_rs", "keep_frac_above", "daily_loss_cap_rs",
               "month_loss_cap_rs", "month_target_rs", "month_keep_frac")   # change the money limits
 
@@ -98,6 +99,11 @@ def validate_settings(s: dict[str, Any]) -> dict[str, Any]:
     out["month_keep_frac"] = min(1.0, max(0.0, float(out.get("month_keep_frac") or 0.0)))
     mode = str(out.get("real_money_mode") or "learning")
     out["real_money_mode"] = mode if mode in REAL_MONEY_MODES else "learning"
+    try:
+        lots = int(out.get("lots_until_proven") or 1)
+    except (TypeError, ValueError):
+        lots = 1
+    out["lots_until_proven"] = min(4, max(1, lots))
     return out
 
 

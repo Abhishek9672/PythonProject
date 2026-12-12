@@ -63,8 +63,13 @@ describe("Today desk and day lock bar", () => {
   it("shows the real-money mode switch with learning as the default", () => {
     const html = today(lock());
     expect(html).toContain("money-mode");
-    expect(html).toContain("Every playbook trades 1 lot from today");
-    expect(html).toContain("No mode can promise a profit");
+    expect(html).toContain("Every playbook trades real money from today");
+    expect(html).toContain("trial-lots");
+    expect(html).toContain("₹1,100 per losing trade");
+    const three = today(lock({ settings: { ...settings, lots_until_proven: 3 } }));
+    expect(three).toContain("₹3,300 per losing trade");
+    expect(three).toContain("at least ₹4,500");
+    expect(html).toContain("No setting can promise a profit");
     const strict = today(lock({ settings: { ...settings, real_money_mode: "strict" } }));
     expect(strict).toContain("Paper until a playbook");
   });
@@ -89,7 +94,7 @@ describe("Today desk and day lock bar", () => {
     const html = today(lock({ month, edge }));
     expect(html).toContain("Month profit locked");
     expect(html).toContain("7,000");
-    expect(html).toContain("Real money, 1 lot");
+    expect(html).toContain("Real money, trial size");
     expect(html).not.toContain("No playbook has a profitable paper record yet");
   });
 

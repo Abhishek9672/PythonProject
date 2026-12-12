@@ -494,6 +494,8 @@ export interface DayLockSettings {
   month_keep_frac?: number;
   /** Real money per playbook: learning (1 lot, drop clear losers), strict (proven only), every (1 lot always). */
   real_money_mode?: "learning" | "strict" | "every";
+  /** Real-money lots per trade until a playbook is proven (1-4). */
+  lots_until_proven?: number;
 }
 
 /** Month lock (server: day_lock.py month_update). Real money only; null until the first live reading. */

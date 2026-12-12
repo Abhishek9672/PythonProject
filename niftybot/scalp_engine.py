@@ -392,7 +392,7 @@ class ScalpPaper:
                 log.warning("[LIVE] Angel cash covers only %d of the %d selected lots - sending %d",
                             live_lots_mirror, int(self.live_adapter.pilot_max_lots), live_lots_mirror)
             if R.get("_live_probe"):
-                live_lots_mirror = min(live_lots_mirror, max(1, int(PROD_SCALP_CONFIG["live_probe_lots"])))
+                live_lots_mirror = min(live_lots_mirror, edge_gate.probe_lots())
         lock_live = bool(live_k)
         lock_paper = bool(self.live_adapter is None and kind in ("signal", "manual"))
         if self.day_lock is not None and (lock_live or lock_paper):
@@ -1561,7 +1561,7 @@ class ScalpEngine:
                 if not live_why and chk.get("live_probe"):
                     R_open = dict(R_open) if R_open is R else R_open
                     R_open["_live_probe"] = True
-                    chk["live_probe_note"] = f"probe size {int(PROD_SCALP_CONFIG['live_probe_lots'])} lot - {chk['live_probe']}"
+                    chk["live_probe_note"] = f"size until proven: {edge_gate.probe_lots()} lot(s) - {chk['live_probe']}"
                 if live_why:
                     R_open = dict(R_open) if R_open is R else R_open
                     R_open["_live_skip_by_learner"] = True       # existing flag: paper trade, no Angel order

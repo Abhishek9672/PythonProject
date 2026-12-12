@@ -2,27 +2,32 @@
 
 Every playbook ("trigger") trade still runs on paper. For each playbook, its last `window` closed paper trades since
 `since` are scored per lot, after estimated charges and a slippage haircut (paper fills are better than real ones).
-Levels: paper (no real money), probation (real money at the probe size, 1 lot), proven (the lots chosen in the
+Levels: paper (no real money), probation (real money at the "lots until proven" size, 1-4, default 1), proven (the lots chosen in the
 dashboard: at least `proven_trades` trades and average - proven_k x standard error above zero).
 
 Three modes, chosen on the Today desk (`real_money_mode` in day_lock_settings.json):
-- learning (default): every playbook trades real money at 1 lot from day one; once it has `min_trades` trades and its
+- learning (default): every playbook trades real money at the probation size from day one; once it has `min_trades` trades and its
   record is clearly losing (average + cut_k x standard error below zero) it drops to paper, and it comes back when the
   record recovers. Real trades start at once and the cost of finding out stays small.
 - strict: paper until the record is positive with confidence (average - k x standard error above zero).
-- every: every playbook at 1 lot whatever its record (only "proven" changes the size).
+- every: every playbook at the probation size whatever its record (only "proven" changes the size).
 
 1-year walk-forward test at 1 lot with the momentum gate, day and month locks (Dec 2025 - Dec 2026): learning about
 -Rs 12,000 to -13,000 on 63-92 trading days; strict Rs 0 (never traded); every (no edge gate) about -Rs 47,600.
+At 3-4 lots with the caps raised 3-4x: anywhere from about break-even to -Rs 60,000 a year depending on small rule
+choices, 3-14 days a year above +Rs 5,000, worst day about -Rs 4,000 to -6,000, worst month about -Rs 9,000 to -12,000.
 No mode creates an edge, and no setting here can promise a profit in any month.
 """
 from __future__ import annotations
 
+import logging
 import math
 from datetime import datetime
 from typing import Any
 
 import pandas as pd
+
+log = logging.getLogger("niftybot.edge_gate")
 
 PLAYBOOKS = ("momentum_impulse", "ema12_pullback", "orb_breakout", "range_mean_rev", "vwap_bounce",
              "day_hl_breakout", "pdh_pdl_break", "vwap_reclaim_brk")
@@ -58,6 +63,22 @@ def settings() -> dict[str, Any]:
     }
 
 
+def probe_lots() -> int:
+    """Real-money lots per trade until a playbook is proven: the Today desk setting (1-4), else live_probe_lots."""
+    try:
+        from . import config as _c
+        from . import day_lock as dl
+
+        path = _c.BASE_DIR / "day_lock_settings.json"
+        if path.exists():
+            return int(dl.load_settings(path)["lots_until_proven"])
+    except Exception as exc:
+        log.warning("edge gate: trial size setting unreadable, using live_probe_lots: %s", exc)
+    from .governance import PROD_SCALP_CONFIG
+
+    return max(1, int(PROD_SCALP_CONFIG["live_probe_lots"]))
+
+
 def _saved_mode() -> str:
     """The real-money mode chosen on the Today desk (saved with the day lock settings)."""
     try:
@@ -65,7 +86,8 @@ def _saved_mode() -> str:
         from . import day_lock as dl
 
         return str(dl.load_settings(_c.BASE_DIR / "day_lock_settings.json").get("real_money_mode") or "learning")
-    except Exception:
+    except Exception as exc:
+        log.warning("edge gate: real-money mode unreadable, using learning: %s", exc)
         return "learning"
 
 
@@ -115,7 +137,7 @@ def verdict(trades_df: Any, playbook: str, now: datetime, cfg: dict[str, Any] | 
         return out
     if n < c["min_trades"]:
         if mode in ("learning", "every"):
-            out.update(level="probation", reason=f"{playbook}: learning at 1 lot ({n} of {c['min_trades']} trades so far)")
+            out.update(level="probation", reason=f"{playbook}: learning ({n} of {c['min_trades']} trades so far)")
         else:
             out["reason"] = f"{playbook}: {n} of {c['min_trades']} paper trades since {c['since']} - not enough record yet"
         return out
@@ -128,20 +150,20 @@ def verdict(trades_df: Any, playbook: str, now: datetime, cfg: dict[str, Any] | 
         out.update(level="proven", reason=f"{playbook}: proven over {n} paper trades (Rs {avg:+,.0f}/lot after costs)")
         return out
     if mode == "every":
-        out.update(level="probation", reason=f"{playbook}: every-signal mode, 1 lot (record Rs {avg:+,.0f}/lot)")
+        out.update(level="probation", reason=f"{playbook}: every-signal mode (record Rs {avg:+,.0f}/lot)")
         return out
     if mode == "learning":
         if avg + float(c.get("cut_k", 1.0)) * se < 0:
             out["reason"] = (f"{playbook}: dropped to paper - last {n} trades lose Rs {avg:+,.0f}/lot after costs, "
                              "clearly below zero; it comes back when the record recovers")
         else:
-            out.update(level="probation", reason=f"{playbook}: learning at 1 lot (last {n} trades Rs {avg:+,.0f}/lot)")
+            out.update(level="probation", reason=f"{playbook}: learning (last {n} trades Rs {avg:+,.0f}/lot)")
         return out
     if low <= 0:
         out["reason"] = (f"{playbook}: last {n} paper trades average Rs {avg:+,.0f}/lot after costs; "
                          f"not reliably above zero (low estimate Rs {low:+,.0f})")
         return out
-    out.update(level="probation", reason=f"{playbook}: positive over {n} paper trades (Rs {avg:+,.0f}/lot) - 1 lot until proven")
+    out.update(level="probation", reason=f"{playbook}: positive over {n} paper trades (Rs {avg:+,.0f}/lot) - probation size until proven")
     return out
 
 

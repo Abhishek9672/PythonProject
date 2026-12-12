@@ -16,7 +16,7 @@ const rs = (n: number | null | undefined) => (n == null ? "—" : `₹${Math.rou
 
 const EDGE_LABEL: Record<EdgeVerdict["level"], string> = {
   paper: "Paper only",
-  probation: "Real money, 1 lot",
+  probation: "Real money, trial size",
   proven: "Real money, your lots",
 };
 
@@ -24,11 +24,11 @@ type Mode = NonNullable<DayLockSettings["real_money_mode"]>;
 
 const MODES: { key: Mode; label: string; note: string }[] = [
   { key: "learning", label: "Learning",
-    note: "Every playbook trades 1 lot from today. One that clearly loses after 20 trades goes back to paper and returns when its record recovers." },
+    note: "Every playbook trades real money from today at the trial size. One that clearly loses after 20 trades goes back to paper and returns when its record recovers." },
   { key: "strict", label: "Proven only",
     note: "Paper until a playbook's own record pays after costs." },
   { key: "every", label: "Every signal",
-    note: "1 lot on every signal that passes the safety checks, whatever its record." },
+    note: "Trial size on every signal that passes the safety checks, whatever its record." },
 ];
 
 /** This month's real money and which playbooks have earned real money from their own paper record. */
@@ -139,6 +139,22 @@ export function TodayWorkspace({ D, token, isLiveMoney, onSaved, openTrade }: To
     }
   };
 
+  const trialLots = s?.lots_until_proven ?? 1;
+  const setTrialLots = async (n: number) => {
+    setBusy(true);
+    setErr("");
+    try {
+      const { status, data } = await postJson<{ ok?: boolean; error?: string }>(
+        "/api/day_lock/settings", { lots_until_proven: n }, token);
+      if (status === 200 && data.ok) {
+        if (formState) setForm({ ...formState, lots_until_proven: n });
+        onSaved(`Trial size: ${n} lot${n > 1 ? "s" : ""}`);
+      } else setErr(data.error || "Could not change the setting");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const resume = async () => {
     setBusy(true);
     try {
@@ -239,9 +255,22 @@ export function TodayWorkspace({ D, token, isLiveMoney, onSaved, openTrade }: To
             ))}
           </div>
           <p className="td-muted">{MODES.find((x) => x.key === mode)?.note}</p>
+          <label className="td-field">
+            <span>Trial size: lots per trade until a playbook is proven</span>
+            <select value={trialLots} disabled={busy} data-testid="trial-lots"
+              onChange={(e) => void setTrialLots(Number(e.target.value))}>
+              {[1, 2, 3, 4].map((n) => <option key={n} value={n}>{n} lot{n > 1 ? "s" : ""}</option>)}
+            </select>
+          </label>
+          <p className="td-muted" data-testid="trial-risk">
+            {`Each lot risks about ₹1,100 at the 30-point stop, so ${trialLots} lot${trialLots > 1 ? "s risk" : " risks"} about ` +
+              `${rs(1100 * trialLots)} per losing trade. Raise the daily loss cap to at least ${rs(1500 * trialLots)} or the ` +
+              "day lock will cut the size. The lots chosen in the Angel switch must be at least this many."}
+          </p>
           <p className="td-muted">
             1-year test at 1 lot: Learning about −₹12,000, Proven only ₹0 (no trade qualified), Every signal about
-            −₹47,600. No mode can promise a profit.
+            −₹47,600. At 3–4 lots with caps raised to match: from about break-even to −₹60,000 a year, 3–14 days above
+            +₹5,000, worst month about −₹9,000 to −₹12,000. No setting can promise a profit.
           </p>
           <h3>Day lock settings</h3>
           <label className="td-check td-switch">
