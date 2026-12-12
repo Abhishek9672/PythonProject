@@ -99,6 +99,9 @@ class ProdScalpConfig(_FrozenConfigMapping):
     # Deterministic tick-level rupee stop, profit-only trail & dead-money scratch
     max_position_loss_rs: float = 2000.0      # hard net rupee stop per 1m scalp position
     live_mirror_min_ev_pts: float = 0.0       # practice trades copied to Angel need at least this expected value
+    live_learning_mode: bool = True           # below-EV practice trades still go to Angel, at probe size, so the bot learns
+    live_probe_lots: int = 1                  # lots for those learning trades (the day lock and loss cap still apply)
+    live_apply_learner: bool = True           # playbooks the 1-lot learner marks as losing stay on paper until they recover
     tf5m_risk_pct: float = 2.5                # max % of capital at ATR stop on 5m/15m scalps (₹2,500 on ₹1L)
     tf5m_max_position_loss_rs: float = 2500.0 # hard per-position stop budget for 5m/15m scalps
     trail_arm_net_rs: float = 2150.0          # arm ₹2,000 trail ONLY once net profit >= +₹2,150 (locks >= +₹150 net)

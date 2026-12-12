@@ -46,7 +46,7 @@ log = logging.getLogger("niftybot.api_server")
 
 FRONTEND_DIST_DIR = Path(_cfg.ROOT_DIR) / "frontend" / "dist"
 BOT_STOP_TIMEOUT_S = 30.0
-DEFAULT_ALLOWED_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
+DEFAULT_ALLOWED_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost", "::1", "ip-172-31-27-16.tail3dc429.ts.net")
 
 
 def _nb() -> Any:

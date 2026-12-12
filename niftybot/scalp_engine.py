@@ -390,6 +390,8 @@ class ScalpPaper:
             elif live_lots_mirror < int(self.live_adapter.pilot_max_lots):
                 log.warning("[LIVE] Angel cash covers only %d of the %d selected lots - sending %d",
                             live_lots_mirror, int(self.live_adapter.pilot_max_lots), live_lots_mirror)
+            if R.get("_live_probe"):
+                live_lots_mirror = min(live_lots_mirror, max(1, int(PROD_SCALP_CONFIG["live_probe_lots"])))
         lock_live = bool(live_k)
         lock_paper = bool(self.live_adapter is None and kind in ("signal", "manual"))
         if self.day_lock is not None and (lock_live or lock_paper):
@@ -1444,7 +1446,10 @@ class ScalpEngine:
         ev_pts = sd.get("ev_live", sd.get("ev"))
         min_ev = float(PROD_SCALP_CONFIG["live_mirror_min_ev_pts"])
         if ev_pts is not None and float(ev_pts) < min_ev:
-            return f"expected value {float(ev_pts):+.1f} pts is below {min_ev:+.1f} for real money"
+            why_ev = f"expected value {float(ev_pts):+.1f} pts is below {min_ev:+.1f} for real money"
+            if not bool(PROD_SCALP_CONFIG["live_learning_mode"]):
+                return why_ev
+            chk["live_probe"] = why_ev   # learning mode: take it with real money at probe size
         return None
 
     def try_practice(self, R: dict, now: datetime, oc: dict | None = None, intra_bar: bool = False, bar_elapsed_s: float = 60.0):
@@ -1511,6 +1516,12 @@ class ScalpEngine:
                 chk["live_learning"] = {k: v for k, v in learn.items() if k != "summary"}
                 # Not applied: every paper trade is mirrored to Angel 1:1 (10-Dec). The learner verdict is still shown.
                 live_why = self._live_mirror_block(chk, R_open, now)
+                if not live_why and bool(PROD_SCALP_CONFIG["live_apply_learner"]) and not learn.get("ok", True):
+                    live_why = "learner: " + str(learn.get("reason") or "playbook is losing")[:120]
+                if not live_why and chk.get("live_probe"):
+                    R_open = dict(R_open) if R_open is R else R_open
+                    R_open["_live_probe"] = True
+                    chk["live_probe_note"] = f"probe size {int(PROD_SCALP_CONFIG['live_probe_lots'])} lot - {chk['live_probe']}"
                 if live_why:
                     R_open = dict(R_open) if R_open is R else R_open
                     R_open["_live_skip_by_learner"] = True       # existing flag: paper trade, no Angel order
