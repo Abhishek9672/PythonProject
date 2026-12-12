@@ -116,6 +116,7 @@ class ProdScalpConfig(_FrozenConfigMapping):
     edge_proven_k: float = 1.5                # ... and average minus this many standard errors above zero: selected lots
     edge_charges_rs: float = 71.0             # brokerage and taxes per 1-lot round trip, taken off each paper trade
     edge_slip_pts: float = 1.0                # option points taken off each paper trade (real fills are worse)
+    edge_cut_k: float = 1.0                   # learning mode: drop a playbook to paper when average + this many standard errors < 0
     live_min_mom30_pts: float = 35.0         # real money only when NIFTY moved >= this many pts in the trade's direction over 30 min (0 = off)
     tf5m_risk_pct: float = 2.5                # max % of capital at ATR stop on 5m/15m scalps (₹2,500 on ₹1L)
     tf5m_max_position_loss_rs: float = 2500.0 # hard per-position stop budget for 5m/15m scalps

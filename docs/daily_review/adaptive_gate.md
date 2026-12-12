@@ -32,3 +32,10 @@ direction edge. On this year the gate's value was keeping the Rs 47,600 in the a
 - From 14-Dec, real money stays off until a playbook builds 20+ paper trades that pay after costs. That can take weeks,
   and may not happen at all with the current playbooks.
 - The Today desk shows the month's real P&L, the month lock, and each playbook's status.
+
+## Real-money modes (Today desk, saved as `real_money_mode`)
+| Mode | What it does | 1-year walk-forward, 1 lot, with day and month locks |
+|---|---|---|
+| Learning (default) | Every playbook trades 1 lot from day one; drops to paper once it clearly loses after 20 trades (average + 1 standard error below zero); returns when the record recovers | about -Rs 12,000 to -13,000; real trades on 63-92 of 250 days; 3-4 green months of 13 |
+| Proven only | Paper until the record is positive with confidence | Rs 0 (no playbook qualified) |
+| Every signal | 1 lot on every signal that passes the safety checks | about -Rs 47,600 (the run of commit c15644a) |

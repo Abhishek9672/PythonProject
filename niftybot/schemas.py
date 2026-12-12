@@ -78,6 +78,7 @@ class DayLockSettingsRequest(BaseModel):
     month_loss_cap_rs: Optional[float] = Field(default=None, ge=0, le=1_000_000)
     month_target_rs: Optional[float] = Field(default=None, ge=0, le=10_000_000)
     month_keep_frac: Optional[float] = Field(default=None, ge=0, le=1)
+    real_money_mode: Optional[Literal["learning", "strict", "every"]] = None
 
 
 class WatchdogResumeResponse(BaseModel):

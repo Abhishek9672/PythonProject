@@ -492,6 +492,8 @@ export interface DayLockSettings {
   /** Once the month makes this much, it is locked like the day target (0 = off). */
   month_target_rs?: number;
   month_keep_frac?: number;
+  /** Real money per playbook: learning (1 lot, drop clear losers), strict (proven only), every (1 lot always). */
+  real_money_mode?: "learning" | "strict" | "every";
 }
 
 /** Month lock (server: day_lock.py month_update). Real money only; null until the first live reading. */
@@ -512,6 +514,7 @@ export interface MonthLockState {
 export interface EdgeVerdict {
   playbook: string;
   level: "paper" | "probation" | "proven";
+  mode?: string;
   n: number;
   avg_rs: number | null;
   low_rs: number | null;

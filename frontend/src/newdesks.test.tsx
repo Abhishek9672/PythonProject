@@ -60,12 +60,21 @@ describe("Today desk and day lock bar", () => {
     expect(off).toContain("no new trades today");
   });
 
+  it("shows the real-money mode switch with learning as the default", () => {
+    const html = today(lock());
+    expect(html).toContain("money-mode");
+    expect(html).toContain("Every playbook trades 1 lot from today");
+    expect(html).toContain("No mode can promise a profit");
+    const strict = today(lock({ settings: { ...settings, real_money_mode: "strict" } }));
+    expect(strict).toContain("Paper until a playbook");
+  });
+
   it("shows the month panel and keeps every playbook on paper without a record", () => {
     const edge = [
       { playbook: "vwap_bounce", level: "paper" as const, n: 4, avg_rs: null, low_rs: null },
       { playbook: "orb_breakout", level: "paper" as const, n: 22, avg_rs: -180, low_rs: -260 },
     ];
-    const html = today(lock({ edge, month: null }));
+    const html = today(lock({ edge, month: null, settings: { ...settings, real_money_mode: "strict" } }));
     expect(html).toContain("month-panel");
     expect(html).toContain("Shows once the bot reads real money");
     expect(html).toContain("No playbook has a profitable paper record yet");

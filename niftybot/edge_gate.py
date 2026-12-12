@@ -1,20 +1,20 @@
-"""Edge gate: real money only for playbooks whose own recent paper record is profitable after costs.
+"""Edge gate: how much real money each playbook gets, from its own recent paper record after costs.
 
 Every playbook ("trigger") trade still runs on paper. For each playbook, its last `window` closed paper trades since
 `since` are scored per lot, after estimated charges and a slippage haircut (paper fills are better than real ones).
-The playbook may use real money only while that record is positive with some confidence:
+Levels: paper (no real money), probation (real money at the probe size, 1 lot), proven (the lots chosen in the
+dashboard: at least `proven_trades` trades and average - proven_k x standard error above zero).
 
-- paper:      fewer than `min_trades` trades, or (average - k x standard error) is not above zero
-- probation:  real money at the probe size (`live_probe_lots`, 1 lot)
-- proven:     at least `proven_trades` trades and (average - proven_k x standard error) above zero:
-              the lots chosen in the dashboard
+Three modes, chosen on the Today desk (`real_money_mode` in day_lock_settings.json):
+- learning (default): every playbook trades real money at 1 lot from day one; once it has `min_trades` trades and its
+  record is clearly losing (average + cut_k x standard error below zero) it drops to paper, and it comes back when the
+  record recovers. Real trades start at once and the cost of finding out stays small.
+- strict: paper until the record is positive with confidence (average - k x standard error above zero).
+- every: every playbook at 1 lot whatever its record (only "proven" changes the size).
 
-When a playbook stops working its record turns negative and it goes back to paper by itself; when it starts working
-it earns its way back. This keeps real money out when there is no edge. It cannot create an edge, and no setting
-here can promise a profit in any month.
-
-The 1-year test (Dec 2025 - Dec 2026) found no playbook that kept a positive record, so expect this gate to keep
-most or all real-money trades on paper until the forward paper record shows otherwise.
+1-year walk-forward test at 1 lot with the momentum gate, day and month locks (Dec 2025 - Dec 2026): learning about
+-Rs 12,000 to -13,000 on 63-92 trading days; strict Rs 0 (never traded); every (no edge gate) about -Rs 47,600.
+No mode creates an edge, and no setting here can promise a profit in any month.
 """
 from __future__ import annotations
 
@@ -53,7 +53,20 @@ def settings() -> dict[str, Any]:
         "proven_k": float(C.get("edge_proven_k", 1.5)),
         "charges_rs": float(C.get("edge_charges_rs", 71.0)),
         "slip_pts": float(C.get("edge_slip_pts", 1.0)),
+        "cut_k": float(C.get("edge_cut_k", 1.0)),
+        "mode": _saved_mode(),
     }
+
+
+def _saved_mode() -> str:
+    """The real-money mode chosen on the Today desk (saved with the day lock settings)."""
+    try:
+        from . import config as _c
+        from . import day_lock as dl
+
+        return str(dl.load_settings(_c.BASE_DIR / "day_lock_settings.json").get("real_money_mode") or "learning")
+    except Exception:
+        return "learning"
 
 
 def _lot() -> int:
@@ -93,28 +106,42 @@ def record(trades_df: Any, playbook: str, now: datetime, cfg: dict[str, Any] | N
 def verdict(trades_df: Any, playbook: str, now: datetime, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     """{'level': 'paper'|'probation'|'proven', 'n', 'avg_rs', 'low_rs', 'reason'} for one playbook."""
     c = cfg or settings()
+    mode = str(c.get("mode") or "strict")
     rec = record(trades_df, playbook, now, c)
     n = len(rec)
-    out: dict[str, Any] = {"playbook": playbook, "n": n, "avg_rs": None, "low_rs": None, "level": "paper"}
+    out: dict[str, Any] = {"playbook": playbook, "n": n, "avg_rs": None, "low_rs": None, "level": "paper", "mode": mode}
     if not c["on"]:
         out.update(level="proven", reason="edge gate off")
         return out
     if n < c["min_trades"]:
-        out["reason"] = f"{playbook}: {n} of {c['min_trades']} paper trades since {c['since']} - not enough record yet"
+        if mode in ("learning", "every"):
+            out.update(level="probation", reason=f"{playbook}: learning at 1 lot ({n} of {c['min_trades']} trades so far)")
+        else:
+            out["reason"] = f"{playbook}: {n} of {c['min_trades']} paper trades since {c['since']} - not enough record yet"
         return out
     avg = sum(rec) / n
     sd = math.sqrt(sum((v - avg) ** 2 for v in rec) / (n - 1)) if n > 1 else 0.0
     se = sd / math.sqrt(n)
     low = avg - c["k"] * se
     out.update(avg_rs=round(avg, 0), low_rs=round(low, 0))
+    if n >= c["proven_trades"] and avg - c["proven_k"] * se > 0:
+        out.update(level="proven", reason=f"{playbook}: proven over {n} paper trades (Rs {avg:+,.0f}/lot after costs)")
+        return out
+    if mode == "every":
+        out.update(level="probation", reason=f"{playbook}: every-signal mode, 1 lot (record Rs {avg:+,.0f}/lot)")
+        return out
+    if mode == "learning":
+        if avg + float(c.get("cut_k", 1.0)) * se < 0:
+            out["reason"] = (f"{playbook}: dropped to paper - last {n} trades lose Rs {avg:+,.0f}/lot after costs, "
+                             "clearly below zero; it comes back when the record recovers")
+        else:
+            out.update(level="probation", reason=f"{playbook}: learning at 1 lot (last {n} trades Rs {avg:+,.0f}/lot)")
+        return out
     if low <= 0:
         out["reason"] = (f"{playbook}: last {n} paper trades average Rs {avg:+,.0f}/lot after costs; "
                          f"not reliably above zero (low estimate Rs {low:+,.0f})")
         return out
-    if n >= c["proven_trades"] and avg - c["proven_k"] * se > 0:
-        out.update(level="proven", reason=f"{playbook}: proven over {n} paper trades (Rs {avg:+,.0f}/lot after costs)")
-    else:
-        out.update(level="probation", reason=f"{playbook}: positive over {n} paper trades (Rs {avg:+,.0f}/lot) - 1 lot until proven")
+    out.update(level="probation", reason=f"{playbook}: positive over {n} paper trades (Rs {avg:+,.0f}/lot) - 1 lot until proven")
     return out
 
 

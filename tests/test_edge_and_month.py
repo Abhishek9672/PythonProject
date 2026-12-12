@@ -74,6 +74,32 @@ class EdgeGateTests(unittest.TestCase):
         self.assertIn("momentum_impulse", names)
         self.assertEqual(len(names), len(edge_gate.PLAYBOOKS))
 
+    def test_learning_mode_trades_from_day_one_and_drops_clear_losers(self) -> None:
+        learn = {**CFG, "mode": "learning"}
+        self.assertEqual(edge_gate.verdict(None, "vwap_bounce", NOW, learn)["level"], "probation")
+        lose = _trades("orb_breakout", [-400.0, 100.0] * 12)
+        v = edge_gate.verdict(lose, "orb_breakout", NOW, learn)
+        self.assertEqual(v["level"], "paper")
+        self.assertIn("dropped to paper", v["reason"])
+        noisy = _trades("x", [1500.0, -1300.0] * 15)          # slightly negative but not clearly: keeps learning
+        self.assertEqual(edge_gate.verdict(noisy, "x", NOW, learn)["level"], "probation")
+        good = _trades("vwap_bounce", [700.0, 300.0, 500.0, 200.0, 600.0] * 9)
+        self.assertEqual(edge_gate.verdict(good, "vwap_bounce", NOW, learn)["level"], "proven")
+
+    def test_every_mode_never_drops_a_playbook(self) -> None:
+        every = {**CFG, "mode": "every"}
+        lose = _trades("orb_breakout", [-400.0, 100.0] * 12)
+        self.assertEqual(edge_gate.verdict(lose, "orb_breakout", NOW, every)["level"], "probation")
+
+    def test_saved_mode_defaults_to_learning_and_follows_the_settings_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(_cfg, "BASE_DIR", Path(td)):
+            self.assertEqual(edge_gate.settings()["mode"], "learning")
+            dl.save_settings(Path(td) / "day_lock_settings.json", {"real_money_mode": "strict"})
+            self.assertEqual(edge_gate.settings()["mode"], "strict")
+            dl.save_settings(Path(td) / "day_lock_settings.json", {"real_money_mode": "bogus"})
+            self.assertEqual(edge_gate.settings()["mode"], "learning")
+            self.assertIsNone(dl.settings_change_blocked({"real_money_mode": "strict"}, dl.DEFAULTS, live_position_open=True))
+
     def test_switches_are_off_in_the_test_suite_unless_turned_on(self) -> None:
         self.assertFalse(edge_gate.enforced())
         self.assertFalse(simple_exit.for_paper_practice())

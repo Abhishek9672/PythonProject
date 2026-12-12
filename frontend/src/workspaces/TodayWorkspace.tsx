@@ -20,6 +20,17 @@ const EDGE_LABEL: Record<EdgeVerdict["level"], string> = {
   proven: "Real money, your lots",
 };
 
+type Mode = NonNullable<DayLockSettings["real_money_mode"]>;
+
+const MODES: { key: Mode; label: string; note: string }[] = [
+  { key: "learning", label: "Learning",
+    note: "Every playbook trades 1 lot from today. One that clearly loses after 20 trades goes back to paper and returns when its record recovers." },
+  { key: "strict", label: "Proven only",
+    note: "Paper until a playbook's own record pays after costs." },
+  { key: "every", label: "Every signal",
+    note: "1 lot on every signal that passes the safety checks, whatever its record." },
+];
+
 /** This month's real money and which playbooks have earned real money from their own paper record. */
 function MonthPanel({ month, edge, s }: { month?: MonthLockState | null; edge?: EdgeVerdict[]; s: DayLockSettings }) {
   const live = (edge || []).filter((e) => e.level !== "paper");
@@ -41,7 +52,7 @@ function MonthPanel({ month, edge, s }: { month?: MonthLockState | null; edge?: 
         Month loss limit {rs(s.month_loss_cap_rs ?? 0)}, month goal {rs(s.month_target_rs ?? 0)}.
       </p>
       <h3>Real money by playbook</h3>
-      {live.length === 0 && (
+      {live.length === 0 && (s.real_money_mode ?? "learning") === "strict" && (
         <p className="td-muted" data-testid="edge-none">
           No playbook has a profitable paper record yet, so every trade stays on paper. Each one needs at least 20
           paper trades that pay after costs before it can use real money.
@@ -106,6 +117,22 @@ export function TodayWorkspace({ D, token, isLiveMoney, onSaved, openTrade }: To
       if (status === 200 && data.ok) {
         if (formState) setForm({ ...formState, trade_after_lock: on });
         onSaved(on ? "More trades allowed after the profit lock" : "No new trades once profit is locked");
+      } else setErr(data.error || "Could not change the setting");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const mode: Mode = s?.real_money_mode ?? "learning";
+  const setMode = async (m: Mode) => {
+    setBusy(true);
+    setErr("");
+    try {
+      const { status, data } = await postJson<{ ok?: boolean; error?: string }>(
+        "/api/day_lock/settings", { real_money_mode: m }, token);
+      if (status === 200 && data.ok) {
+        if (formState) setForm({ ...formState, real_money_mode: m });
+        onSaved(`Real money: ${MODES.find((x) => x.key === m)?.label}`);
       } else setErr(data.error || "Could not change the setting");
     } finally {
       setBusy(false);
@@ -202,6 +229,20 @@ export function TodayWorkspace({ D, token, isLiveMoney, onSaved, openTrade }: To
         </div>
 
         <div className="td-panel">
+          <h3>Real money</h3>
+          <div className="td-modes" role="radiogroup" aria-label="Real money mode" data-testid="money-mode">
+            {MODES.map((m) => (
+              <button key={m.key} type="button" role="radio" aria-checked={mode === m.key} disabled={busy}
+                className={`td-mode ${mode === m.key ? "on" : ""}`} onClick={() => void setMode(m.key)}>
+                {m.label}
+              </button>
+            ))}
+          </div>
+          <p className="td-muted">{MODES.find((x) => x.key === mode)?.note}</p>
+          <p className="td-muted">
+            1-year test at 1 lot: Learning about −₹12,000, Proven only ₹0 (no trade qualified), Every signal about
+            −₹47,600. No mode can promise a profit.
+          </p>
           <h3>Day lock settings</h3>
           <label className="td-check td-switch">
             <input type="checkbox" role="switch" aria-checked={afterLock} checked={afterLock} disabled={busy}
