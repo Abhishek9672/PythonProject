@@ -1450,7 +1450,30 @@ class ScalpEngine:
             if not bool(PROD_SCALP_CONFIG["live_learning_mode"]):
                 return why_ev
             chk["live_probe"] = why_ev   # learning mode: take it with real money at probe size
+        min_mom = float(PROD_SCALP_CONFIG["live_min_mom30_pts"])
+        if min_mom > 0:
+            mom = self._move_with_trade(side, 30)
+            chk["mom30_pts"] = None if mom is None else round(mom, 1)
+            if mom is None or mom < min_mom:
+                got = "unknown" if mom is None else f"{mom:+.0f}"
+                return f"30-min move with the trade {got} pts is below {min_mom:.0f} (1-year test: counter-momentum entries lose)"
         return None
+
+    def _move_with_trade(self, side: str, minutes: int) -> float | None:
+        """NIFTY points moved in the trade's direction over the last `minutes`, from the trigger-timeframe bars
+        (crosses into the previous session early in the day, as the 1-year test did). None when not available."""
+        fr = getattr(self, "_ma_frame", None)
+        if fr is None or not len(fr) or "Close" not in fr.columns:
+            return None
+        try:
+            last_t = fr.index[-1]
+            past = fr["Close"].loc[:last_t - pd.Timedelta(minutes=minutes)]
+            if past.empty:
+                return None
+            move = float(fr["Close"].iloc[-1]) - float(past.iloc[-1])
+        except (TypeError, KeyError, ValueError):
+            return None
+        return move if side == "CALL" else -move
 
     def try_practice(self, R: dict, now: datetime, oc: dict | None = None, intra_bar: bool = False, bar_elapsed_s: float = 60.0):
         """Practice scalp check on every bar & live tick (fast intra-bar discovery breakouts + post-stop cooldown)."""

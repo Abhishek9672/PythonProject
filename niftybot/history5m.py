@@ -42,7 +42,8 @@ def hist5_load(sym: str, folder: Path | None = None) -> pd.DataFrame | None:
         if bpath.exists():
             try:
                 with np.load(bpath) as z:
-                    if int(z["mtime"]) == st.st_mtime_ns and int(z["size"]) == st.st_size:
+                    # "unit" marks caches written in nanoseconds; older ones (pandas 3 wrote microseconds) are rebuilt
+                    if "unit" in z.files and int(z["mtime"]) == st.st_mtime_ns and int(z["size"]) == st.st_size:
                         idx = pd.DatetimeIndex(z["ts"], tz="UTC").tz_convert(IST)
                         out = pd.DataFrame(z["vals"], index=idx, columns=["Open", "High", "Low", "Close"])
                         if len(_HIST_MEM) > 64:
@@ -58,8 +59,8 @@ def hist5_load(sym: str, folder: Path | None = None) -> pd.DataFrame | None:
             try:
                 cdir.mkdir(parents=True, exist_ok=True)
                 tmp = cdir / f"{p.stem}.{os.getpid()}.tmp.npz"
-                np.savez(tmp, mtime=st.st_mtime_ns, size=st.st_size,
-                         ts=out.index.tz_convert("UTC").asi8, vals=out.to_numpy(np.float64))
+                np.savez(tmp, mtime=st.st_mtime_ns, size=st.st_size, unit="ns",
+                         ts=out.index.tz_convert("UTC").as_unit("ns").asi8, vals=out.to_numpy(np.float64))
                 os.replace(tmp, bpath)
             except Exception as e:
                 log.warning("Could not write fast binary cache %s: %s", bpath.name, e)

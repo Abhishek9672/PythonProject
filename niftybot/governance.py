@@ -102,6 +102,7 @@ class ProdScalpConfig(_FrozenConfigMapping):
     live_learning_mode: bool = True           # below-EV practice trades still go to Angel, at probe size, so the bot learns
     live_probe_lots: int = 3                  # lots for those learning trades (the day lock and loss cap still apply)
     live_apply_learner: bool = True           # playbooks the 1-lot learner marks as losing stay on paper until they recover
+    live_min_mom30_pts: float = 35.0         # real money only when NIFTY moved >= this many pts in the trade's direction over 30 min (0 = off)
     tf5m_risk_pct: float = 2.5                # max % of capital at ATR stop on 5m/15m scalps (₹2,500 on ₹1L)
     tf5m_max_position_loss_rs: float = 2500.0 # hard per-position stop budget for 5m/15m scalps
     trail_arm_net_rs: float = 2150.0          # arm ₹2,000 trail ONLY once net profit >= +₹2,150 (locks >= +₹150 net)
