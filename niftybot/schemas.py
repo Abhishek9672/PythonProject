@@ -75,6 +75,9 @@ class DayLockSettingsRequest(BaseModel):
     keep_frac_above: Optional[float] = Field(default=None, ge=0, le=1)
     daily_loss_cap_rs: Optional[float] = Field(default=None, ge=0, le=1_000_000)
     trade_after_lock: Optional[bool] = None
+    month_loss_cap_rs: Optional[float] = Field(default=None, ge=0, le=1_000_000)
+    month_target_rs: Optional[float] = Field(default=None, ge=0, le=10_000_000)
+    month_keep_frac: Optional[float] = Field(default=None, ge=0, le=1)
 
 
 class WatchdogResumeResponse(BaseModel):

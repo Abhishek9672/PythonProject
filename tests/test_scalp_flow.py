@@ -5,6 +5,7 @@ import datetime as dt
 import json
 import sys
 import types
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -620,6 +621,21 @@ class TestPracticeScalps(Base):
         self.assertTrue(b.s1_practice_check(self.reading(), None, "BUYERS IN CONTROL", None, now)["ok"])
         self.assertFalse(b.s1_practice_check(self.reading(), None, "SELLERS IN CONTROL", None, now)["ok"])
         self.assertFalse(b.s1_practice_check(self.reading(), None, "MIXED", None, now)["ok"])
+
+    def test_paper_playbook_trades_use_the_simple_exit_when_switched_on(self):
+        from niftybot import simple_exit
+
+        eng = b.ScalpEngine(None)
+        eng.view30 = lambda: "CALL"
+        now = dt.datetime(2026, 11, 26, 11, 0, 30, tzinfo=b.IST)
+        with mock.patch.object(simple_exit, "PAPER_PRACTICE", True):
+            self.assertTrue(eng.try_practice(self.reading(), now)["ok"])
+        pos = eng.practice.pos
+        self.assertTrue(pos["simple_exit"])
+        self.assertEqual(pos["stop"], round(float(pos["entry"]) - 30.0, 2))
+        self.assertEqual(pos["simple_exit_by"], "2026-11-26 11:30:30")
+        eng.practice.on_tick(float(pos["entry"]) - 31.0, now + dt.timedelta(minutes=2))
+        self.assertIsNone(eng.practice.pos)                              # closed on the 30-pt stop
 
     def test_engine_opens_practice_with_its_own_balance(self):
         eng = b.ScalpEngine(None)

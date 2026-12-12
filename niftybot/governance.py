@@ -107,6 +107,15 @@ class ProdScalpConfig(_FrozenConfigMapping):
     simple_trail_arm_pts: float = 15.0        # simple exit: start trailing once NIFTY moved this far in favour
     simple_trail_giveback: float = 0.40       # simple exit: give back this share of the best move
     simple_max_hold_min: float = 30.0         # simple exit: close after this many minutes (and by 15:10)
+    edge_gate_on: bool = True                 # real money only for playbooks with a positive forward paper record (edge_gate.py)
+    edge_since: str = "2026-12-14"            # paper trades from this date count (first day with the simple exit on paper)
+    edge_window: int = 40                     # score each playbook on its last this-many paper trades
+    edge_min_trades: int = 20                 # fewer paper trades than this: paper only
+    edge_k: float = 1.0                       # average minus k standard errors must be above zero for 1 lot
+    edge_proven_trades: int = 40              # at least this many trades ...
+    edge_proven_k: float = 1.5                # ... and average minus this many standard errors above zero: selected lots
+    edge_charges_rs: float = 71.0             # brokerage and taxes per 1-lot round trip, taken off each paper trade
+    edge_slip_pts: float = 1.0                # option points taken off each paper trade (real fills are worse)
     live_min_mom30_pts: float = 35.0         # real money only when NIFTY moved >= this many pts in the trade's direction over 30 min (0 = off)
     tf5m_risk_pct: float = 2.5                # max % of capital at ATR stop on 5m/15m scalps (₹2,500 on ₹1L)
     tf5m_max_position_loss_rs: float = 2500.0 # hard per-position stop budget for 5m/15m scalps

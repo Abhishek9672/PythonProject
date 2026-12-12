@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta
 
 import pandas as pd
 
-from . import simple_exit
+from . import edge_gate, simple_exit
 from .advisor import M5_OPTION_RULES
 from .config import CFG, IST, KILL_FILE, RISK_LOCK_FILE, today_ist
 from .context_filter import (
@@ -497,8 +497,9 @@ class ScalpPaper:
                     "live_skipped_reason": live_skip_note, **fill_meta}
         if live_k and live_lots_mirror > 0:
             self.pos["live_lots"] = int(live_lots_mirror)
-        if live_k and simple_exit.enabled():
-            # Real-money trade: fixed stop, trail and time limit instead of the strategy's exits (simple_exit.py).
+        if simple_exit.enabled() and (live_k or (kind == "practice" and simple_exit.for_paper_practice())):
+            # Real-money trades, and paper playbook trades so their record matches what real money would get:
+            # fixed stop, trail and time limit instead of the strategy's exits (simple_exit.py).
             simple_exit.arm(self.pos, now)
             self.pos["risk_rs"] = round((delta * float(self.pos["stop_pts"]) + R["cost_pts"]) * s1_account()["lot"] * lots, 0)
         log.info(
@@ -1539,8 +1540,9 @@ class ScalpEngine:
                     if "sides" in R_open and chk["side"] in R_open["sides"]:
                         R_open["sides"] = {**R_open["sides"], chk["side"]: {**R_open["sides"][chk["side"]], "trigger": chk["strategy"]}}
             if self.practice.live_adapter is not None and bool(getattr(self.practice.live_adapter, "mirror_practice", False)):
+                trades_all = ScalpPaper.trades()
                 learn = evaluate_live_playbook_learning(
-                    R_open, chk["side"], now, trades_df=ScalpPaper.trades(),
+                    R_open, chk["side"], now, trades_df=trades_all,
                     adj_score=chk.get("adj_score"), flow_confirmed=bool(fl and fl != "MIXED"),
                 )
                 chk["live_learning"] = {k: v for k, v in learn.items() if k != "summary"}
@@ -1548,6 +1550,14 @@ class ScalpEngine:
                 live_why = self._live_mirror_block(chk, R_open, now)
                 if not live_why and bool(PROD_SCALP_CONFIG["live_apply_learner"]) and not learn.get("ok", True):
                     live_why = "learner: " + str(learn.get("reason") or "playbook is losing")[:120]
+                if not live_why and edge_gate.enforced():
+                    # Real money only for playbooks whose own recent paper record pays after costs (edge_gate.py).
+                    eg = edge_gate.verdict(trades_all, str(chk.get("strategy") or ""), now)
+                    chk["edge"] = eg
+                    if eg["level"] == "paper":
+                        live_why = "edge gate: " + str(eg.get("reason") or "")[:160]
+                    elif eg["level"] == "probation":
+                        chk.setdefault("live_probe", str(eg.get("reason") or "probation"))
                 if not live_why and chk.get("live_probe"):
                     R_open = dict(R_open) if R_open is R else R_open
                     R_open["_live_probe"] = True

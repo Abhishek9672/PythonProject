@@ -487,6 +487,35 @@ export interface DayLockSettings {
   daily_loss_cap_rs: number;
   /** false: once profit is locked, no new trades start today (open trades stay protected). */
   trade_after_lock?: boolean;
+  /** Real money stops for the rest of the month at this month-to-date loss (0 = off). */
+  month_loss_cap_rs?: number;
+  /** Once the month makes this much, it is locked like the day target (0 = off). */
+  month_target_rs?: number;
+  month_keep_frac?: number;
+}
+
+/** Month lock (server: day_lock.py month_update). Real money only; null until the first live reading. */
+export interface MonthLockState {
+  month: string;
+  net_rs: number;
+  peak_rs: number;
+  floor_rs: number | null;
+  locked: boolean;
+  halted: boolean;
+  reason: string;
+  risk_budget_rs: number | null;
+  days_counted: number;
+  events: string[];
+}
+
+/** Per-playbook real-money permission from its own forward paper record (server: niftybot/edge_gate.py). */
+export interface EdgeVerdict {
+  playbook: string;
+  level: "paper" | "probation" | "proven";
+  n: number;
+  avg_rs: number | null;
+  low_rs: number | null;
+  reason?: string;
 }
 
 export interface DayLockState {
@@ -506,6 +535,8 @@ export interface DayLockState {
   paused_until: string;
   events: string[];
   updated?: string;
+  month?: MonthLockState | null;
+  edge?: EdgeVerdict[];
 }
 
 export interface ScalpState {

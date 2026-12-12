@@ -36,6 +36,19 @@ def enabled() -> bool:
     return settings()["mode"] == "simple"
 
 
+# Paper playbook trades use the simple exit too, so the edge gate (edge_gate.py) scores the exit real money gets.
+# The test suite's synthetic paper books keep the strategy exits unless a test turns this on.
+PAPER_PRACTICE: bool | None = None
+
+
+def for_paper_practice() -> bool:
+    if PAPER_PRACTICE is not None:
+        return bool(PAPER_PRACTICE)
+    from . import config as _c
+
+    return not _c.is_test_runner()
+
+
 def applies(pos: dict | None) -> bool:
     return pos is not None and bool(pos.get("simple_exit"))
 

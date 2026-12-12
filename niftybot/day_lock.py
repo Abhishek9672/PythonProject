@@ -44,10 +44,16 @@ DEFAULTS: dict[str, Any] = {
     "max_pnl_age_s": 60.0,        # broker P&L older than this blocks new live entries (fail closed)
     "trade_after_lock": True,     # False: once profit is locked, no new trades today (open ones stay protected)
     "loss_cap_max_rs": 25000.0,   # sanity limit: a daily loss cap above this is refused as a likely typo
+    "month_loss_cap_rs": 3000.0,  # real money stops for the rest of the month at this month-to-date loss (0 = off)
+    "month_target_rs": 6000.0,    # once the month makes this much, lock it in like the day lock (0 = off)
+    "month_keep_frac": 0.5,       # ... keeping this share of every rupee above the month target
+    "month_cap_max_rs": 100000.0,  # sanity limit for the month loss cap
 }
 
-SAVED_KEYS = ("enabled", "target_rs", "keep_frac_above", "daily_loss_cap_rs", "trade_after_lock")
-LIMIT_KEYS = ("enabled", "target_rs", "keep_frac_above", "daily_loss_cap_rs")   # change the day's money limits
+SAVED_KEYS = ("enabled", "target_rs", "keep_frac_above", "daily_loss_cap_rs", "trade_after_lock",
+              "month_loss_cap_rs", "month_target_rs", "month_keep_frac")
+LIMIT_KEYS = ("enabled", "target_rs", "keep_frac_above", "daily_loss_cap_rs",
+              "month_loss_cap_rs", "month_target_rs", "month_keep_frac")   # change the money limits
 
 _ENV = {
     "target_rs": "NIFTYBOT_DAY_TARGET_RS",
@@ -84,6 +90,9 @@ def validate_settings(s: dict[str, Any]) -> dict[str, Any]:
     out["keep_frac_above"] = min(1.0, max(0.0, float(out.get("keep_frac_above") or 0.0)))
     out["daily_loss_cap_rs"] = max(0.0, float(out.get("daily_loss_cap_rs") or 0.0))
     out["trade_after_lock"] = bool(out.get("trade_after_lock", True))
+    out["month_loss_cap_rs"] = max(0.0, float(out.get("month_loss_cap_rs") or 0.0))
+    out["month_target_rs"] = max(0.0, float(out.get("month_target_rs") or 0.0))
+    out["month_keep_frac"] = min(1.0, max(0.0, float(out.get("month_keep_frac") or 0.0)))
     return out
 
 
@@ -93,6 +102,10 @@ def check_new_settings(new: dict[str, Any], settings: dict[str, Any] | None = No
     cap = new.get("daily_loss_cap_rs")
     if cap is not None and float(cap) > lim:
         return f"daily loss cap Rs {float(cap):,.0f} is above the Rs {lim:,.0f} limit - check for a typo"
+    mlim = float((settings or DEFAULTS).get("month_cap_max_rs") or DEFAULTS["month_cap_max_rs"])
+    mcap = new.get("month_loss_cap_rs")
+    if mcap is not None and float(mcap) > mlim:
+        return f"monthly loss cap Rs {float(mcap):,.0f} is above the Rs {mlim:,.0f} limit - check for a typo"
     return None
 
 
@@ -298,3 +311,104 @@ def replay(trade_rs: list[float], settings: dict[str, Any] | None = None, charge
         dec = update(st, net, now, s)
     return {"net": round(net, 2), "peak": st.peak_net, "floor": st.floor, "halted": st.halted,
             "reason": st.halt_reason, "trades_taken": taken, "trades_skipped": skipped}
+
+
+# ---- month lock: the same idea as the day lock, over the calendar month ----------------------------------------
+# Real (broker) net P&L for the month = the finished days' final readings saved in day_lock_<date>.json (days the
+# lock read from Angel; paper days are skipped) + today's live reading. Before the month target, real money stops
+# for the rest of the month at -month_loss_cap_rs; once the month reaches month_target_rs, a floor keeps the target
+# plus month_keep_frac of everything above it, and falling back to the floor stops real money for the month.
+# New live trades may risk only what is left above the month's floor (or above the month loss cap).
+
+@dataclass
+class MonthState:
+    month: str
+    peak_net: float = 0.0
+    floor: float | None = None
+    halted: bool = False
+    halt_reason: str = ""
+    last_net: float = 0.0
+    events: list[str] = field(default_factory=list)
+
+    @classmethod
+    def load(cls, path: Path, month: str) -> MonthState:
+        if path.exists():
+            try:
+                js = json.loads(path.read_text())
+                if js.get("month") == month:
+                    return cls(**{k: js[k] for k in cls.__dataclass_fields__ if k in js})
+            except Exception as exc:
+                log.warning("month lock: state file unreadable, starting the month fresh: %s", exc)
+        return cls(month=month)
+
+    def save(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(asdict(self)))
+        os.replace(tmp, path)
+
+
+@dataclass
+class MonthDecision:
+    net: float
+    floor: float | None
+    halted: bool
+    flatten: bool
+    reason: str
+    risk_budget_rs: float
+
+
+def month_net_before(base_dir: Path, day: date) -> tuple[float, int]:
+    """Real net of this month's finished days, from the day lock's own state files (broker readings only)."""
+    total, days = 0.0, 0
+    for f in sorted(base_dir.glob(f"day_lock_{day:%Y-%m}-*.json")):
+        d = f.stem[len("day_lock_"):]
+        if d >= str(day):
+            continue
+        try:
+            js = json.loads(f.read_text())
+        except Exception as exc:
+            log.warning("month lock: %s unreadable, counted as 0: %s", f.name, exc)
+            continue
+        if str(js.get("last_source") or "") != "broker":
+            continue
+        total += float(js.get("last_net") or 0.0)
+        days += 1
+    return round(total, 2), days
+
+
+def month_update(st: MonthState, net: float, now: datetime, settings: dict[str, Any]) -> MonthDecision:
+    net = round(float(net), 2)
+    st.last_net = net
+    st.peak_net = max(st.peak_net, net)
+    target = float(settings.get("month_target_rs") or 0.0)
+    keep = float(settings.get("month_keep_frac") or 0.0)
+    cap = float(settings.get("month_loss_cap_rs") or 0.0)
+    if target > 0 and st.peak_net >= target:
+        new_floor = round(target + keep * (st.peak_net - target), 2)
+        if st.floor is None:
+            st.events.append(f"{now:%d-%b %H:%M} month target Rs {target:,.0f} reached: Rs {new_floor:,.0f} locked")
+        if st.floor is None or new_floor > st.floor:
+            st.floor = new_floor
+    flatten = False
+    if not st.halted:
+        if st.floor is not None and net < st.floor:
+            st.halted, flatten = True, True
+            st.halt_reason = f"month profit lock: month net Rs {net:,.0f} fell to the Rs {st.floor:,.0f} floor"
+        elif st.floor is None and cap > 0 and net <= -cap:
+            st.halted, flatten = True, True
+            st.halt_reason = f"monthly loss cap: month net Rs {net:,.0f} reached -Rs {cap:,.0f}"
+        if st.halted:
+            st.events.append(f"{now:%d-%b %H:%M} real money stopped for the month ({st.halt_reason})")
+    if st.halted:
+        return MonthDecision(net, st.floor, True, flatten, st.halt_reason, 0.0)
+    if st.floor is not None:
+        budget = max(0.0, net - st.floor)
+        why = f"month: Rs {st.floor:,.0f} locked; risking only the Rs {budget:,.0f} above it"
+    elif cap > 0:
+        budget = max(0.0, net + cap)
+        why = ""
+    else:
+        budget, why = float("inf"), ""
+    return MonthDecision(net, st.floor, False, False, why, budget)
+

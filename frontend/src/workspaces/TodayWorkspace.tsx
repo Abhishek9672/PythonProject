@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { postJson } from "../api";
 import { fmtRs, pnlCls } from "../gates";
-import type { DayLockSettings, DayLockState, ScalpState } from "../types";
+import type { DayLockSettings, DayLockState, EdgeVerdict, MonthLockState, ScalpState } from "../types";
 import "../today.css";
 
 interface TodayProps {
@@ -13,6 +13,54 @@ interface TodayProps {
 }
 
 const rs = (n: number | null | undefined) => (n == null ? "—" : `₹${Math.round(n).toLocaleString("en-IN")}`);
+
+const EDGE_LABEL: Record<EdgeVerdict["level"], string> = {
+  paper: "Paper only",
+  probation: "Real money, 1 lot",
+  proven: "Real money, your lots",
+};
+
+/** This month's real money and which playbooks have earned real money from their own paper record. */
+function MonthPanel({ month, edge, s }: { month?: MonthLockState | null; edge?: EdgeVerdict[]; s: DayLockSettings }) {
+  const live = (edge || []).filter((e) => e.level !== "paper");
+  return (
+    <div className="td-panel" data-testid="month-panel">
+      <h3>This month</h3>
+      {month ? (
+        <ul className="td-list">
+          <li><span>Real money this month</span><strong className={`tabular ${pnlCls(month.net_rs)}`}>{fmtRs(month.net_rs)}</strong></li>
+          <li><span>Best this month</span><strong className="tabular">{rs(month.peak_rs)}</strong></li>
+          <li><span>Locked for the month</span><strong className="tabular">{month.floor_rs == null ? "Not yet" : rs(month.floor_rs)}</strong></li>
+          <li><span>Status</span><strong>{month.halted ? "Stopped for the month" : month.locked ? "Month profit locked" : "Trading"}</strong></li>
+        </ul>
+      ) : (
+        <p className="td-muted">Shows once the bot reads real money from Angel.</p>
+      )}
+      {month?.reason && <p className="td-reason">{month.reason}</p>}
+      <p className="td-muted">
+        Month loss limit {rs(s.month_loss_cap_rs ?? 0)}, month goal {rs(s.month_target_rs ?? 0)}.
+      </p>
+      <h3>Real money by playbook</h3>
+      {live.length === 0 && (
+        <p className="td-muted" data-testid="edge-none">
+          No playbook has a profitable paper record yet, so every trade stays on paper. Each one needs at least 20
+          paper trades that pay after costs before it can use real money.
+        </p>
+      )}
+      <ul className="td-list" data-testid="edge-list">
+        {(edge || []).map((e) => (
+          <li key={e.playbook} title={e.reason || ""}>
+            <span>{e.playbook.replace(/_/g, " ")}</span>
+            <strong className={e.level === "paper" ? "" : "up"}>
+              {EDGE_LABEL[e.level]}
+              <em className="td-muted"> ({e.n} trades{e.avg_rs == null ? "" : `, ${fmtRs(e.avg_rs)}/lot`})</em>
+            </strong>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
 
 /** Home desk: today's money first. How far to the goal, what is locked, what can still be risked, and why. */
 export function TodayWorkspace({ D, token, isLiveMoney, onSaved, openTrade }: TodayProps) {
@@ -182,6 +230,16 @@ export function TodayWorkspace({ D, token, isLiveMoney, onSaved, openTrade }: To
             <input type="number" min={0} step={100} value={form.daily_loss_cap_rs}
               onChange={(e) => setForm({ ...form, daily_loss_cap_rs: Number(e.target.value) })} />
           </label>
+          <label className="td-field">
+            <span>Stop real money for the month at this loss (₹)</span>
+            <input type="number" min={0} step={500} value={form.month_loss_cap_rs ?? 0}
+              onChange={(e) => setForm({ ...form, month_loss_cap_rs: Number(e.target.value) })} />
+          </label>
+          <label className="td-field">
+            <span>Lock the month once it makes (₹)</span>
+            <input type="number" min={0} step={500} value={form.month_target_rs ?? 0}
+              onChange={(e) => setForm({ ...form, month_target_rs: Number(e.target.value) })} />
+          </label>
           <label className="td-check">
             <input type="checkbox" checked={form.enabled} onChange={(e) => setForm({ ...form, enabled: e.target.checked })} />
             <span>Day lock on</span>
@@ -196,6 +254,8 @@ export function TodayWorkspace({ D, token, isLiveMoney, onSaved, openTrade }: To
             gap can close it a little below the kept amount, and no setting can promise a profit.
           </p>
         </div>
+
+        <MonthPanel month={lock.month} edge={lock.edge} s={s} />
 
         <div className="td-panel">
           <h3>Today's log</h3>

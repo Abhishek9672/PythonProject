@@ -60,6 +60,30 @@ describe("Today desk and day lock bar", () => {
     expect(off).toContain("no new trades today");
   });
 
+  it("shows the month panel and keeps every playbook on paper without a record", () => {
+    const edge = [
+      { playbook: "vwap_bounce", level: "paper" as const, n: 4, avg_rs: null, low_rs: null },
+      { playbook: "orb_breakout", level: "paper" as const, n: 22, avg_rs: -180, low_rs: -260 },
+    ];
+    const html = today(lock({ edge, month: null }));
+    expect(html).toContain("month-panel");
+    expect(html).toContain("Shows once the bot reads real money");
+    expect(html).toContain("No playbook has a profitable paper record yet");
+    expect(html).toContain("vwap bounce");
+    expect(html).toContain("Paper only");
+  });
+
+  it("shows month money, the month lock and playbooks cleared for real money", () => {
+    const month = { month: "2026-12", net_rs: 7200, peak_rs: 8000, floor_rs: 7000, locked: true, halted: false,
+      reason: "", risk_budget_rs: 200, days_counted: 9, events: [] };
+    const edge = [{ playbook: "vwap_bounce", level: "probation" as const, n: 25, avg_rs: 240, low_rs: 90 }];
+    const html = today(lock({ month, edge }));
+    expect(html).toContain("Month profit locked");
+    expect(html).toContain("7,000");
+    expect(html).toContain("Real money, 1 lot");
+    expect(html).not.toContain("No playbook has a profitable paper record yet");
+  });
+
   it("offers a resume button when the day is stopped", () => {
     const html = today(lock({ net_rs: 3690, floor_rs: 3700, locked: true, halted: true, risk_budget_rs: 0, reason: "profit lock" }));
     expect(html).toContain("Stopped for today");

@@ -37,6 +37,11 @@ class DayLockMonitor:
         self.enforce = not _c.is_test_runner()
         self._alerted: set[str] = set()      # one-off alerts already sent (keys include the day)
         self._started_check_done = False
+        self.month: dl.MonthState | None = None
+        self.month_decision: dl.MonthDecision | None = None
+        self._month_base: tuple[str, float, int] | None = None   # (day, net of the month's finished days, days counted)
+        self._edge: list[dict[str, Any]] = []
+        self._edge_t = 0.0
 
     # ---- files -------------------------------------------------------------------------------------------
     @staticmethod
@@ -44,6 +49,12 @@ class DayLockMonitor:
         from . import config as _c
 
         return _c.BASE_DIR / "day_lock_settings.json"
+
+    @staticmethod
+    def _month_file(month: str):
+        from . import config as _c
+
+        return _c.BASE_DIR / f"month_lock_{month}.json"
 
     @staticmethod
     def _state_file(day: Any):
@@ -109,13 +120,48 @@ class DayLockMonitor:
                 st.save(self._state_file(now.date()))
             except OSError as exc:
                 log.warning("day lock: state not saved: %s", exc)
+            mdec = self._month_tick(now, float(pnl["net_rs"])) if str(pnl.get("source") or "") == "broker" else None
         if dec.flatten:
             self.flatten(now, dec.reason)
+        elif mdec is not None and mdec.flatten:
+            self.flatten(now, mdec.reason)
+        self._refresh_edge(now)
         try:
             self.watch(now)
         except Exception as exc:
             log.warning("day lock: watch checks failed: %s", exc)
         return dec
+
+    # ---- month lock ----------------------------------------------------------------------------------------
+    def _month_tick(self, now: datetime, today_net: float) -> dl.MonthDecision:
+        """Month-to-date real net = finished days of this month (day lock files) + today's broker reading."""
+        day, month = str(now.date()), now.strftime("%Y-%m")
+        if self._month_base is None or self._month_base[0] != day:
+            from . import config as _c
+
+            tot, n = dl.month_net_before(_c.BASE_DIR, now.date())
+            self._month_base = (day, tot, n)
+        if self.month is None or self.month.month != month:
+            self.month = dl.MonthState.load(self._month_file(month), month)
+        mdec = dl.month_update(self.month, self._month_base[1] + today_net, now, self.settings)
+        self.month_decision = mdec
+        try:
+            self.month.save(self._month_file(month))
+        except OSError as exc:
+            log.warning("month lock: state not saved: %s", exc)
+        return mdec
+
+    def _refresh_edge(self, now: datetime, every_s: float = 60.0) -> None:
+        """Per-playbook edge status for the dashboard (edge_gate.py), refreshed once a minute."""
+        if time.monotonic() - self._edge_t < every_s and self._edge:
+            return
+        self._edge_t = time.monotonic()
+        try:
+            from . import edge_gate
+
+            self._edge = edge_gate.summary(self.engine.paper.trades(), now)
+        except Exception as exc:
+            log.warning("edge gate summary unavailable: %s", exc)
 
     # ---- watch: alerts and the end-of-day flat check ------------------------------------------------------
     FLAT_CHECK_FROM = "15:11"
@@ -222,6 +268,23 @@ class DayLockMonitor:
                 return True
         return False
 
+    def _month_public(self) -> dict[str, Any] | None:
+        m, md = self.month, self.month_decision
+        if m is None:
+            return None
+        return {
+            "month": m.month,
+            "net_rs": m.last_net,
+            "peak_rs": m.peak_net,
+            "floor_rs": m.floor,
+            "locked": m.floor is not None,
+            "halted": m.halted,
+            "reason": (md.reason if md is not None else m.halt_reason) or m.halt_reason,
+            "risk_budget_rs": None if md is None or md.risk_budget_rs == float("inf") else round(md.risk_budget_rs, 0),
+            "days_counted": (self._month_base or ("", 0.0, 0))[2] + 1,
+            "events": m.events[-5:],
+        }
+
     def on_live_close(self, rs: float, now: datetime) -> None:
         with self._mu:
             st = self._ensure_state(now)
@@ -240,16 +303,25 @@ class DayLockMonitor:
                 # The account holds a position this bot did not open: another machine, or a manual trade.
                 return 0, "the Angel account already has an open option position this bot did not open"
             dec = self.decision
-            if dec is None:
-                return int(wanted_lots), ""
-            why = dl.entry_block_reason(dec)
-            if why:
-                return 0, why
-            n = dl.lots_within_budget(dec, risk_per_lot_rs, wanted_lots)
-            if n < int(wanted_lots):
-                return n, (f"day risk budget Rs {dec.risk_budget_rs:,.0f} allows {n} lot(s) "
-                           f"at Rs {risk_per_lot_rs:,.0f} risk per lot")
-            return n, ""
+            n, why_n = int(wanted_lots), ""
+            if dec is not None:
+                why = dl.entry_block_reason(dec)
+                if why:
+                    return 0, why
+                n = dl.lots_within_budget(dec, risk_per_lot_rs, wanted_lots)
+                if n < int(wanted_lots):
+                    why_n = (f"day risk budget Rs {dec.risk_budget_rs:,.0f} allows {n} lot(s) "
+                             f"at Rs {risk_per_lot_rs:,.0f} risk per lot")
+            md = self.month_decision
+            if live and md is not None:
+                if md.halted:
+                    return 0, f"stopped for the month: {md.reason}"
+                if md.risk_budget_rs != float("inf") and risk_per_lot_rs > 0:
+                    n_m = max(0, int(md.risk_budget_rs // float(risk_per_lot_rs)))
+                    if n_m < n:
+                        n, why_n = n_m, (f"month risk budget Rs {md.risk_budget_rs:,.0f} allows {n_m} lot(s) "
+                                         f"at Rs {risk_per_lot_rs:,.0f} risk per lot")
+            return n, why_n
 
     def resume(self, now: datetime | None = None) -> dict[str, Any]:
         """Clear today's stop by hand. The floor and peak stay, so a second fall to the floor stops the day again."""
@@ -260,6 +332,11 @@ class DayLockMonitor:
             st.events.append(f"{now:%H:%M} resumed by hand")
             st.save(self._state_file(now.date()))
             self.decision = None
+            if self.month is not None and self.month.halted:
+                self.month.halted, self.month.halt_reason = False, ""
+                self.month.events.append(f"{now:%d-%b %H:%M} month resumed by hand")
+                self.month.save(self._month_file(self.month.month))
+                self.month_decision = None
         return self.public(now)
 
     def public(self, now: datetime | None = None) -> dict[str, Any]:
@@ -284,4 +361,6 @@ class DayLockMonitor:
                 "paused_until": st.pause_until,
                 "events": st.events[-8:],
                 "updated": time.strftime("%H:%M:%S"),
+                "month": self._month_public(),
+                "edge": list(self._edge),
             }
