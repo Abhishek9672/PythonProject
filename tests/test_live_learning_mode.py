@@ -59,7 +59,7 @@ class LiveLearningModeTests(unittest.TestCase):
     def test_defaults_are_on(self) -> None:
         self.assertTrue(PROD_SCALP_CONFIG["live_learning_mode"])
         self.assertTrue(PROD_SCALP_CONFIG["live_apply_learner"])
-        self.assertEqual(PROD_SCALP_CONFIG["live_probe_lots"], 3)
+        self.assertEqual(PROD_SCALP_CONFIG["live_probe_lots"], 1)
 
     def test_negative_ev_is_taken_as_a_probe(self) -> None:
         chk = {"side": "CALL"}

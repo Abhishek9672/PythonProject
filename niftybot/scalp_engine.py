@@ -11,6 +11,7 @@ from datetime import date, datetime, timedelta
 
 import pandas as pd
 
+from . import simple_exit
 from .advisor import M5_OPTION_RULES
 from .config import CFG, IST, KILL_FILE, RISK_LOCK_FILE, today_ist
 from .context_filter import (
@@ -396,7 +397,9 @@ class ScalpPaper:
         lock_paper = bool(self.live_adapter is None and kind in ("signal", "manual"))
         if self.day_lock is not None and (lock_live or lock_paper):
             # Day profit lock / real-money loss cap: the planned stop loss of the new trade must fit today's budget.
-            risk_per_lot = (delta * abs(float(st["stop_pts"])) + float(R["cost_pts"])) * s1_account()["lot"]
+            stop_for_risk = (simple_exit.settings()["stop_pts"] if (lock_live and simple_exit.enabled())
+                             else abs(float(st["stop_pts"])))
+            risk_per_lot = (delta * stop_for_risk + float(R["cost_pts"])) * s1_account()["lot"]
             want_l = live_lots_mirror if mirror_prac else lots
             allowed_l, lock_why = self.day_lock.entry_check(risk_per_lot, want_l, now, live=lock_live)
             if allowed_l < want_l:
@@ -494,6 +497,10 @@ class ScalpPaper:
                     "live_skipped_reason": live_skip_note, **fill_meta}
         if live_k and live_lots_mirror > 0:
             self.pos["live_lots"] = int(live_lots_mirror)
+        if live_k and simple_exit.enabled():
+            # Real-money trade: fixed stop, trail and time limit instead of the strategy's exits (simple_exit.py).
+            simple_exit.arm(self.pos, now)
+            self.pos["risk_rs"] = round((delta * float(self.pos["stop_pts"]) + R["cost_pts"]) * s1_account()["lot"] * lots, 0)
         log.info(
             "SCALP_ENTRY_DIAG side=%s kind=%s regime=%s d_vwap_atr=%+.2f entry_iv=%s iv_chg=%s vix_jump_30m=%s put_iv_jump_30m=%s trigger=%s",
             side, kind, R.get("regime"), vwap_dist_atr, self.pos["entry_iv"], self.pos["entry_iv_chg"],
@@ -1212,7 +1219,7 @@ class ScalpEngine:
                         rescore_prac_tr = None
                         px_bar = float(self.last_px or R["price"])
                         with self.lock:
-                            if self.paper.pos is not None:
+                            if self.paper.pos is not None and not simple_exit.applies(self.paper.pos):
                                 st_p = self.paper.status(px_bar, (M or {}).get("delta", 0.5), now, oc_live, persist_disk=False)
                                 why_rs = rescore_open_position(self.paper.pos, R, now, px_bar, net_rs=float((st_p or {}).get("rs") or 0.0))
                                 if why_rs:
@@ -1220,7 +1227,7 @@ class ScalpEngine:
                                         px_bar, now, why_rs, self._live_delta(self.paper.pos["side"]), chain_pub=oc_live
                                     )
                                     self.invalidate_today()
-                            if self.practice.pos is not None:
+                            if self.practice.pos is not None and not simple_exit.applies(self.practice.pos):
                                 st_pr = self.practice.status(px_bar, (M or {}).get("delta", 0.5), now, oc_live, persist_disk=False)
                                 why_pr = rescore_open_position(self.practice.pos, R, now, px_bar, net_rs=float((st_pr or {}).get("rs") or 0.0))
                                 if why_pr:
@@ -1324,7 +1331,7 @@ class ScalpEngine:
                     rescore_paper_1m = None
                     px_now = float(self.last_px or R_l["price"])
                     with self.lock:
-                        if self.paper.pos is not None:
+                        if self.paper.pos is not None and not simple_exit.applies(self.paper.pos):
                             st_p = self.paper.status(px_now, (M or {}).get("delta", 0.5), now, oc_live, persist_disk=False)
                             why_rs = rescore_open_position(self.paper.pos, self.live_R, now, px_now, net_rs=float((st_p or {}).get("rs") or 0.0))
                             if why_rs:

@@ -197,6 +197,16 @@ def manage_scalp_tick(
     peak_opt = max(float(pos.get("peak_opt_pts", -1e9)), opt_pts)
     pos["peak_opt_pts"] = peak_opt
 
+    from . import simple_exit
+
+    if simple_exit.applies(pos):
+        # Real-money scalp on the simple exit: fixed stop, trail and time limit only (see simple_exit.py).
+        why_s = simple_exit.tick(pos, float(price), now)
+        backstop_rs = 1.5 * max(float(pos.get("risk_rs") or 0.0), 1.0)
+        if why_s is None and float(pos.get("risk_rs") or 0.0) > 0 and net_rs <= -backstop_rs:
+            why_s = "rupee_stop"
+        return why_s, net_rs, opt_pts
+
     max_loss_rs = float(PROD_SCALP_CONFIG["max_position_loss_rs"])
     # Item #17: ATR stop is primary; rupee backstop scales cleanly with planned `risk_rs` when multi-lot,
     # and caps tighter on 1-lot Angel One real trades so IV spikes cannot turn a 1-lot scalp into a Rs 2,000 wipeout.

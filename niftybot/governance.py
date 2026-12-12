@@ -100,8 +100,13 @@ class ProdScalpConfig(_FrozenConfigMapping):
     max_position_loss_rs: float = 2000.0      # hard net rupee stop per 1m scalp position
     live_mirror_min_ev_pts: float = 0.0       # practice trades copied to Angel need at least this expected value
     live_learning_mode: bool = True           # below-EV practice trades still go to Angel, at probe size, so the bot learns
-    live_probe_lots: int = 3                  # lots for those learning trades (the day lock and loss cap still apply)
+    live_probe_lots: int = 1                  # lots for those learning trades (the day lock and loss cap still apply)
     live_apply_learner: bool = True           # playbooks the 1-lot learner marks as losing stay on paper until they recover
+    live_exit_mode: str = "simple"            # "simple": real-money scalps use niftybot/simple_exit.py; "strategy": the strategy's exits
+    simple_stop_pts: float = 30.0             # simple exit: stop this many NIFTY pts from entry
+    simple_trail_arm_pts: float = 15.0        # simple exit: start trailing once NIFTY moved this far in favour
+    simple_trail_giveback: float = 0.40       # simple exit: give back this share of the best move
+    simple_max_hold_min: float = 30.0         # simple exit: close after this many minutes (and by 15:10)
     live_min_mom30_pts: float = 35.0         # real money only when NIFTY moved >= this many pts in the trade's direction over 30 min (0 = off)
     tf5m_risk_pct: float = 2.5                # max % of capital at ATR stop on 5m/15m scalps (₹2,500 on ₹1L)
     tf5m_max_position_loss_rs: float = 2500.0 # hard per-position stop budget for 5m/15m scalps
