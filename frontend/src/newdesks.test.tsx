@@ -50,6 +50,16 @@ describe("Today desk and day lock bar", () => {
     expect(html).toContain("3,700");
   });
 
+  it("shows the keep-trading-after-lock switch in both positions", () => {
+    const on = today(lock());
+    expect(on).toContain("Keep trading after profit is locked");
+    expect(on).toContain("More trades after lock: on");
+    const off = today(lock({ settings: { ...settings, trade_after_lock: false }, net_rs: 3200, peak_rs: 3200,
+      floor_rs: 3100, locked: true, risk_budget_rs: 0 }));
+    expect(off).toContain("More trades after lock: off");
+    expect(off).toContain("no new trades today");
+  });
+
   it("offers a resume button when the day is stopped", () => {
     const html = today(lock({ net_rs: 3690, floor_rs: 3700, locked: true, halted: true, risk_budget_rs: 0, reason: "profit lock" }));
     expect(html).toContain("Stopped for today");

@@ -567,12 +567,20 @@ def create_app(
     ) -> JSONResponse:
         if not _verify_same_origin(request, hosts) or not _verify_csrf_token(x_token):
             return JSONResponse(status_code=403, content={"error": "forbidden"})
-        from .day_lock import save_settings
+        from .day_lock import check_new_settings, save_settings, settings_change_blocked
         from .day_lock_engine import DayLockMonitor
 
         nb = _nb()
-        saved = save_settings(DayLockMonitor._settings_file(), req.model_dump(exclude_none=True))
+        new = req.model_dump(exclude_none=True)
         sc = getattr(nb, "_ACTIVE_SCALP", None)
+        why = check_new_settings(new)
+        if why:
+            return JSONResponse(status_code=400, content={"ok": False, "error": why})
+        if sc is not None:
+            why = settings_change_blocked(new, sc.day_lock.settings, sc.day_lock.has_open_live_position())
+            if why:
+                return JSONResponse(status_code=409, content={"ok": False, "error": why})
+        saved = save_settings(DayLockMonitor._settings_file(), new)
         if sc is not None:
             sc.day_lock.tick()
             nb._scalp_set(sc.state())

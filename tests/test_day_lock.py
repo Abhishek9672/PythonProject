@@ -106,6 +106,33 @@ class TestDayLockRules(unittest.TestCase):
             self.assertEqual(out["daily_loss_cap_rs"], 0.0)
             self.assertEqual(dl.load_settings(f)["target_rs"], 2500)
 
+    def test_trade_after_lock_off_stops_new_entries_once_locked(self) -> None:
+        s_off = {**S, "trade_after_lock": False}
+        st = dl.DayLockState(day=str(T0.date()))
+        d = dl.update(st, 5000, _at(0), s_off)
+        self.assertEqual(d.floor, 4000)
+        self.assertEqual(d.risk_budget_rs, 0)
+        self.assertFalse(d.halted)                     # open trades stay protected by the floor
+        self.assertIn("no risk budget", dl.entry_block_reason(d) or "")
+        d_on = dl.update(dl.DayLockState(day=str(T0.date())), 5000, _at(0), S)
+        self.assertEqual(d_on.risk_budget_rs, 1000)    # switched on: the cushion above the floor can be risked
+
+    def test_settings_sanity_and_mid_trade_guard(self) -> None:
+        self.assertIn("typo", dl.check_new_settings({"daily_loss_cap_rs": 150000}) or "")
+        self.assertIsNone(dl.check_new_settings({"daily_loss_cap_rs": 3000}))
+        cur = dict(S)
+        self.assertIsNotNone(dl.settings_change_blocked({"keep_frac_above": 1.0}, cur, live_position_open=True))
+        self.assertIsNone(dl.settings_change_blocked({"trade_after_lock": False}, cur, live_position_open=True))
+        self.assertIsNone(dl.settings_change_blocked({"keep_frac_above": 1.0}, cur, live_position_open=False))
+        self.assertIsNone(dl.settings_change_blocked({"target_rs": cur["target_rs"]}, cur, live_position_open=True))
+
+    def test_trade_after_lock_round_trips_through_the_settings_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "s.json"
+            self.assertTrue(dl.load_settings(f)["trade_after_lock"])
+            dl.save_settings(f, {"trade_after_lock": False})
+            self.assertFalse(dl.load_settings(f)["trade_after_lock"])
+
     def test_replay_skips_trades_after_stop(self) -> None:
         r = dl.replay([2000, 1500, -600, -800, 500], {"giveback_rs": 0})
         # peak 3,500 -> floor 3,250; -600 takes net to 2,900 -> stop; the last two trades are skipped
@@ -245,6 +272,44 @@ class TestDayLockEngine(unittest.TestCase):
         self.assertFalse(pub["halted"])
         self.assertEqual(pub["floor_rs"], 3300)
         self.assertTrue(mon.tick(_at(3)).halted)       # still below the floor: stops again
+
+
+    def test_flat_check_at_1511_closes_and_alerts_once(self) -> None:
+        ad = _Adapter({"ok": True, "net_rs": 200.0, "age_s": 0.0, "source": "broker", "open_qty": 0})
+        live_pos = {"kind": "practice", "side": "CALL", "entry": 25000.0, "live_opened": True}
+        eng = _Engine(_Book(), _Book(pos=live_pos), adapter=ad)
+        mon = self._monitor(eng)
+        mon.tick(_at(0))
+        self.assertEqual(eng.notes, [])                # flat at start-up: no alert
+        ad.pnl = {**ad.pnl, "open_qty": 65}
+        t1511 = T0.replace(hour=15, minute=11)
+        mon.tick(t1511)
+        self.assertIsNone(eng.practice.pos)            # the bot's own live position is closed
+        self.assertTrue(any("FLAT CHECK" in n for n in eng.notes))
+        n_before = len(eng.notes)
+        mon.tick(t1511 + timedelta(seconds=3))
+        self.assertTrue(any("not one the bot" in n for n in eng.notes[n_before:]))   # still open, untracked
+        n_mid = len(eng.notes)
+        mon.tick(t1511 + timedelta(seconds=6))
+        self.assertEqual(len(eng.notes), n_mid)        # each alert goes out once
+
+    def test_alerts_on_startup_with_open_position_and_unknown_entry(self) -> None:
+        ad = _Adapter({"ok": True, "net_rs": 0.0, "age_s": 0.0, "source": "broker", "open_qty": 65}, own_open=True)
+        pos = {"kind": "practice", "side": "PUT", "entry": 25000.0, "live_entry_unknown": True, "entry_time": "x"}
+        eng = _Engine(_Book(), _Book(pos=pos), adapter=ad)
+        mon = self._monitor(eng)
+        mon.tick(_at(0))
+        mon.tick(_at(1))
+        self.assertEqual(sum("STARTED WITH AN OPEN" in n for n in eng.notes), 1)
+        self.assertEqual(sum("STATUS UNKNOWN" in n for n in eng.notes), 1)
+        self.assertTrue(mon.has_open_live_position())
+
+    def test_paper_mode_sends_no_live_alerts(self) -> None:
+        eng = _Engine(_Book(), _Book())
+        mon = self._monitor(eng)
+        mon.tick(T0.replace(hour=15, minute=12))
+        self.assertEqual(eng.notes, [])
+        self.assertFalse(mon.has_open_live_position())
 
 
 if __name__ == "__main__":

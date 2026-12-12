@@ -35,6 +35,8 @@ class DayLockMonitor:
         from . import config as _c
 
         self.enforce = not _c.is_test_runner()
+        self._alerted: set[str] = set()      # one-off alerts already sent (keys include the day)
+        self._started_check_done = False
 
     # ---- files -------------------------------------------------------------------------------------------
     @staticmethod
@@ -109,7 +111,55 @@ class DayLockMonitor:
                 log.warning("day lock: state not saved: %s", exc)
         if dec.flatten:
             self.flatten(now, dec.reason)
+        try:
+            self.watch(now)
+        except Exception as exc:
+            log.warning("day lock: watch checks failed: %s", exc)
         return dec
+
+    # ---- watch: alerts and the end-of-day flat check ------------------------------------------------------
+    FLAT_CHECK_FROM = "15:11"
+    FLAT_CHECK_UNTIL = "15:30"
+
+    def _alert_once(self, key: str, msg: str) -> bool:
+        if key in self._alerted:
+            return False
+        self._alerted.add(key)
+        log.warning(msg)
+        try:
+            self.engine._notify_scalp_event(msg, "WARNING")
+        except Exception as exc:
+            log.warning("day lock: alert not sent: %s", exc)
+        return True
+
+    def watch(self, now: datetime) -> None:
+        """Live-only checks on every tick: an open position found at start-up, an entry whose outcome is unknown,
+        and the 15:11 check that the Angel account is flat (closes the bot's own positions and alerts)."""
+        ad = self._live()
+        if ad is None:
+            return
+        day = str(now.date())
+        open_qty = int((self.pnl or {}).get("open_qty") or 0)
+        if not self._started_check_done and self.pnl.get("net_rs") is not None:
+            self._started_check_done = True
+            if open_qty > 0:
+                self._alert_once(f"{day}:startup", f"SERVER STARTED WITH AN OPEN OPTION POSITION at Angel "
+                                                   f"(qty {open_qty}). Check it in the Angel app.")
+        for book in (self.engine.paper, self.engine.practice):
+            pos = book.pos
+            if pos is not None and pos.get("live_entry_unknown"):
+                self._alert_once(f"{day}:unknown:{pos.get('entry_time')}",
+                                 f"LIVE ENTRY STATUS UNKNOWN ({pos.get('side')} {pos.get('live_tradingsymbol') or ''}). "
+                                 "Check the Angel order book.")
+        hhmm = now.strftime("%H:%M")
+        if self.FLAT_CHECK_FROM <= hhmm < self.FLAT_CHECK_UNTIL and open_qty > 0:
+            if self._alert_once(f"{day}:flat", f"15:11 FLAT CHECK: Angel still shows an open option position "
+                                               f"(qty {open_qty}). Closing the bot's positions now."):
+                self.flatten(now, "15:11 flat check: position still open")
+            elif not self.has_open_live_position():
+                # Checked again on the next reading: still open at Angel, and nothing the bot tracks is left to close.
+                self._alert_once(f"{day}:flat-foreign", "15:11 FLAT CHECK: the open position is not one the bot "
+                                                        "is tracking. Square it off in the Angel app.")
 
     def start(self, interval_s: float = 3.0) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -163,6 +213,15 @@ class DayLockMonitor:
             log.warning("day lock: notification failed: %s", exc)
         return closed
 
+    def has_open_live_position(self) -> bool:
+        if self._live() is None:
+            return False
+        for book in (self.engine.paper, self.engine.practice):
+            pos = book.pos
+            if pos is not None and (pos.get("live_opened") or pos.get("live_entry_unknown")) and not pos.get("live_closed"):
+                return True
+        return False
+
     def on_live_close(self, rs: float, now: datetime) -> None:
         with self._mu:
             st = self._ensure_state(now)
@@ -209,7 +268,7 @@ class DayLockMonitor:
             st = self._ensure_state(now)
             dec = self.decision
             return {
-                "settings": {k: self.settings[k] for k in ("enabled", "target_rs", "keep_frac_above", "daily_loss_cap_rs")},
+                "settings": {k: self.settings[k] for k in dl.SAVED_KEYS},
                 "net_rs": (self.pnl or {}).get("net_rs"),
                 "gross_rs": (self.pnl or {}).get("gross_rs"),
                 "charges_rs": (self.pnl or {}).get("charges_rs"),

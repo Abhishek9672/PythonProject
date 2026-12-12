@@ -73,3 +73,7 @@
   .td-net { font-size: 34px; }
   .td-hero { padding: 16px; }
 }
+.td-switch { align-items: flex-start; padding: 10px 12px; margin-bottom: 10px; border: 1px solid var(--line, rgba(255,255,255,.12)); border-radius: 8px; }
+.td-switch input { margin-top: 3px; }
+.td-switch span { display: flex; flex-direction: column; gap: 2px; }
+.td-switch em { font-style: normal; font-size: 12px; }

@@ -485,6 +485,8 @@ export interface DayLockSettings {
   target_rs: number;
   keep_frac_above: number;
   daily_loss_cap_rs: number;
+  /** false: once profit is locked, no new trades start today (open trades stay protected). */
+  trade_after_lock?: boolean;
 }
 
 export interface DayLockState {

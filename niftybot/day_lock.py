@@ -42,7 +42,12 @@ DEFAULTS: dict[str, Any] = {
     "charges_per_order_rs": 24.0,  # brokerage Rs 20 + 18% GST, per executed order (estimate)
     "charges_turnover_frac": 0.0015,  # STT on sells + exchange fees + stamp duty, on turnover (estimate)
     "max_pnl_age_s": 60.0,        # broker P&L older than this blocks new live entries (fail closed)
+    "trade_after_lock": True,     # False: once profit is locked, no new trades today (open ones stay protected)
+    "loss_cap_max_rs": 25000.0,   # sanity limit: a daily loss cap above this is refused as a likely typo
 }
+
+SAVED_KEYS = ("enabled", "target_rs", "keep_frac_above", "daily_loss_cap_rs", "trade_after_lock")
+LIMIT_KEYS = ("enabled", "target_rs", "keep_frac_above", "daily_loss_cap_rs")   # change the day's money limits
 
 _ENV = {
     "target_rs": "NIFTYBOT_DAY_TARGET_RS",
@@ -64,7 +69,7 @@ def load_settings(settings_file: Path | None = None) -> dict[str, Any]:
     if settings_file is not None and settings_file.exists():
         try:
             saved = json.loads(settings_file.read_text())
-            for k in ("enabled", "target_rs", "keep_frac_above", "daily_loss_cap_rs"):
+            for k in SAVED_KEYS:
                 if k in saved:
                     out[k] = saved[k]
         except Exception as exc:
@@ -78,18 +83,39 @@ def validate_settings(s: dict[str, Any]) -> dict[str, Any]:
     out["target_rs"] = max(0.0, float(out.get("target_rs") or 0.0))
     out["keep_frac_above"] = min(1.0, max(0.0, float(out.get("keep_frac_above") or 0.0)))
     out["daily_loss_cap_rs"] = max(0.0, float(out.get("daily_loss_cap_rs") or 0.0))
+    out["trade_after_lock"] = bool(out.get("trade_after_lock", True))
     return out
+
+
+def check_new_settings(new: dict[str, Any], settings: dict[str, Any] | None = None) -> str | None:
+    """Reason to refuse a settings change from the dashboard, or None."""
+    lim = float((settings or DEFAULTS).get("loss_cap_max_rs") or DEFAULTS["loss_cap_max_rs"])
+    cap = new.get("daily_loss_cap_rs")
+    if cap is not None and float(cap) > lim:
+        return f"daily loss cap Rs {float(cap):,.0f} is above the Rs {lim:,.0f} limit - check for a typo"
+    return None
+
+
+def settings_change_blocked(new: dict[str, Any], current: dict[str, Any], live_position_open: bool) -> str | None:
+    """While a real-money position is open the money limits stay as they are; the on/off for trading after the
+    lock may still change, since it only affects new entries."""
+    if not live_position_open:
+        return None
+    changed = [k for k in LIMIT_KEYS if k in new and new[k] is not None and new[k] != current.get(k)]
+    if changed:
+        return "a live position is open - change the target, keep share, loss cap or on/off after it closes"
+    return None
 
 
 def save_settings(settings_file: Path, new: dict[str, Any]) -> dict[str, Any]:
     cur = load_settings(settings_file)
-    for k in ("enabled", "target_rs", "keep_frac_above", "daily_loss_cap_rs"):
+    for k in SAVED_KEYS:
         if k in new and new[k] is not None:
             cur[k] = new[k]
     cur = validate_settings(cur)
     settings_file.parent.mkdir(parents=True, exist_ok=True)
     tmp = settings_file.with_suffix(".tmp")
-    tmp.write_text(json.dumps({k: cur[k] for k in ("enabled", "target_rs", "keep_frac_above", "daily_loss_cap_rs")}))
+    tmp.write_text(json.dumps({k: cur[k] for k in SAVED_KEYS}))
     os.replace(tmp, settings_file)
     return cur
 
@@ -215,7 +241,10 @@ def update(state: DayLockState, net: float, now: datetime, settings: dict[str, A
                 reasons.append(f"losing streak pause until {state.pause_until[11:16]}")
         except ValueError:
             state.pause_until = ""
-    if floor is not None:
+    if floor is not None and not settings.get("trade_after_lock", True):
+        budget = 0.0
+        reasons.insert(0, f"Rs {floor:,.0f} locked; new trades are off after the lock (switch on to keep trading)")
+    elif floor is not None:
         reasons.insert(0, f"Rs {floor:,.0f} locked; risking only the Rs {max(0.0, net - floor):,.0f} above it")
     return Decision(net, state.peak_net, state.floor, locked, False, False, "; ".join(reasons),
                     0.0 if paused else budget, risk_mult, paused)

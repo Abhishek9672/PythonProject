@@ -48,6 +48,22 @@ export function TodayWorkspace({ D, token, isLiveMoney, onSaved, openTrade }: To
     }
   };
 
+  const afterLock = s?.trade_after_lock !== false;
+  const setAfterLock = async (on: boolean) => {
+    setBusy(true);
+    setErr("");
+    try {
+      const { status, data } = await postJson<{ ok?: boolean; error?: string }>(
+        "/api/day_lock/settings", { trade_after_lock: on }, token);
+      if (status === 200 && data.ok) {
+        if (formState) setForm({ ...formState, trade_after_lock: on });
+        onSaved(on ? "More trades allowed after the profit lock" : "No new trades once profit is locked");
+      } else setErr(data.error || "Could not change the setting");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const resume = async () => {
     setBusy(true);
     try {
@@ -73,7 +89,7 @@ export function TodayWorkspace({ D, token, isLiveMoney, onSaved, openTrade }: To
   const headline = lock.halted
     ? "Stopped for today"
     : lock.locked
-      ? `${rs(lock.floor_rs)} is locked in`
+      ? `${rs(lock.floor_rs)} is locked in${afterLock ? "" : ", no new trades today"}`
       : net >= 0
         ? `${rs(Math.max(0, target - net))} to today's goal`
         : `${rs(s.daily_loss_cap_rs + net)} before today's loss limit`;
@@ -90,6 +106,9 @@ export function TodayWorkspace({ D, token, isLiveMoney, onSaved, openTrade }: To
           <div className="td-badges">
             <span className={`td-badge ${lock.halted ? "bad" : lock.locked ? "ok" : "idle"}`}>
               {lock.halted ? "No new trades" : lock.locked ? "Profit locked" : "Trading"}
+            </span>
+            <span className={`td-badge ${afterLock ? "idle" : "warn"}`} data-testid="after-lock-badge">
+              {afterLock ? "More trades after lock: on" : "More trades after lock: off"}
             </span>
             {!lock.pnl_ok && lock.source === "broker" && <span className="td-badge bad">Angel P&L not updating</span>}
             {lock.risk_mult < 1 && !lock.halted && <span className="td-badge warn">Half risk after a give-back</span>}
@@ -136,6 +155,18 @@ export function TodayWorkspace({ D, token, isLiveMoney, onSaved, openTrade }: To
 
         <div className="td-panel">
           <h3>Day lock settings</h3>
+          <label className="td-check td-switch">
+            <input type="checkbox" role="switch" aria-checked={afterLock} checked={afterLock} disabled={busy}
+              data-testid="after-lock-switch" onChange={(e) => void setAfterLock(e.target.checked)} />
+            <span>
+              <strong>Keep trading after profit is locked</strong>
+              <em className="td-muted">
+                {afterLock
+                  ? "On: after the goal, new trades may risk only the profit above the kept amount."
+                  : "Off: once the goal is reached, no new trades start today. Open trades stay protected."}
+              </em>
+            </span>
+          </label>
           <label className="td-field">
             <span>Lock in this much once made (₹)</span>
             <input type="number" min={0} step={100} value={form.target_rs}
